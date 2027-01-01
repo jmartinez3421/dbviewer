@@ -87,6 +87,7 @@ fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
             vec![Arc::new(engine)],
             stores.workspace.clone(),
             stores.secrets.clone(),
+            stores.workspace.clone(),
             common::results(Limits::default()),
         );
         cx.new(|cx| Shell::new(connections, None, cx))
@@ -413,4 +414,63 @@ fn the_definition_opens_in_its_own_tab(cx: &mut TestAppContext) {
     f.wait_status("Sin ejecutar");
     f.click("run");
     f.wait_status("Orden desconocida");
+}
+
+#[gpui_kit::test]
+fn past_queries_are_found_and_opened_again(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    for (text, status) in [
+        ("rows 3", "3 filas"),
+        ("nada", "desconocida"),
+        ("rows 5", "5 filas"),
+    ] {
+        f.write("editor", text);
+        f.click("run");
+        f.wait_status(status);
+    }
+    f.click("history");
+    f.wait("las tres", |f| f.exists(("past", 2_usize)));
+    assert!(f.shows("nada, ahora, falló"));
+    f.write("search", "rows 3");
+    f.wait("solo una", |f| !f.exists(("past", 1_usize)));
+    f.click(("past", 0_usize));
+    // Se abre en otra pestaña y no se ejecuta sola.
+    f.wait_status("Sin ejecutar");
+    assert!(f.exists(("tab", 1_usize)));
+    f.click("run");
+    f.wait_status("3 filas");
+
+    f.click("history");
+    f.click("clear-history");
+    f.click("keep-history");
+    f.wait("sigue todo", |f| f.exists(("past", 2_usize)));
+    f.click("clear-history");
+    f.click("confirm-clear");
+    f.wait("vacío", |f| {
+        f.shows("Aquí aparecerán las consultas que ejecutes.")
+    });
+    f.click("history");
+    f.wait_status("3 filas");
+}
+
+#[gpui_kit::test]
+fn a_connection_can_keep_no_history(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    create(&mut f, true);
+    f.click(("edit", 0_usize));
+    scroll_form(&mut f);
+    f.click("history");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(!stores.workspace.list().unwrap()[0].history);
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    f.write("editor", "rows 3");
+    f.click("run");
+    f.wait_status("3 filas");
+    f.click("history");
+    f.wait("el motivo", |f| {
+        f.shows("Esta conexión no guarda el historial.")
+    });
 }

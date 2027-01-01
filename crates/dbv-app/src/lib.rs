@@ -2,6 +2,5 @@
 
 pub mod connections;
 pub mod explorer;
+pub mod history;
 pub mod tab;
-
-use dbv_sql as _;

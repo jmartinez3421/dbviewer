@@ -122,7 +122,7 @@ impl Fixture {
 
     fn run_script(&self, statements: &[&str]) {
         let statements = statements.iter().map(|text| (*text).to_owned());
-        assert!(self.tab.run_script(statements.collect()));
+        assert!(self.tab.run_script("", statements.collect()));
     }
 
     fn opened(&self) -> usize {

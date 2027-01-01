@@ -8,7 +8,7 @@ use gpui_kit::{
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         resizable::{h_resizable, resizable_panel},
     },
@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
+    history::{Chosen, HistoryView},
     query::QueryView,
 };
 
@@ -42,6 +43,8 @@ pub struct Workbench {
     explorer: Entity<ExplorerView>,
     tabs: Vec<Tab>,
     active: usize,
+    /// A la vista en lugar de la pestaña activa.
+    history: Option<(Entity<HistoryView>, Subscription)>,
     /// Cierre que espera confirmación, porque revertiría una transacción.
     closing: Option<Closing>,
     /// Algo que se pidió desde el árbol y no se pudo hacer.
@@ -80,6 +83,7 @@ impl Workbench {
             explorer,
             tabs: Vec::new(),
             active: 0,
+            history: None,
             closing: None,
             failure: None,
             _events: events,
@@ -95,8 +99,25 @@ impl Workbench {
             query: cx.new(|cx| QueryView::new(tab, text, window, cx)),
         });
         self.active = self.tabs.len() - 1;
+        self.history = None;
         self.closing = None;
         self.failure = None;
+        cx.notify();
+    }
+
+    fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history = match self.history.take() {
+            Some(_) => None,
+            None => {
+                let history = self.source.history().clone();
+                let view = cx.new(|cx| HistoryView::new(history, window, cx));
+                let chosen = cx.subscribe_in(&view, window, |bench, _, chosen, window, cx| {
+                    let Chosen(text) = chosen;
+                    bench.add("Consulta", text, window, cx);
+                });
+                Some((view, chosen))
+            }
+        };
         cx.notify();
     }
 
@@ -124,6 +145,7 @@ impl Workbench {
             self.closing = Some(closing);
             if let Closing::Tab(index) = closing {
                 self.active = index;
+                self.history = None;
             }
             cx.notify();
             return;
@@ -206,7 +228,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let active = index == self.active;
+                let active = index == self.active && self.history.is_none();
                 div()
                     .id(("tab", index))
                     .role(Role::Tab)
@@ -229,6 +251,7 @@ impl Workbench {
                     .when(!active, |tab| tab.text_color(muted))
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
+                        bench.history = None;
                         bench.closing = None;
                         bench.failure = None;
                         cx.notify();
@@ -256,13 +279,30 @@ impl Workbench {
                         bench.add("Consulta", "", window, cx);
                     })),
             )
+            .child(div().flex_1())
+            .child(
+                Button::new("history")
+                    .ghost()
+                    .small()
+                    .label("Historial")
+                    .selected(self.history.is_some())
+                    .on_click(cx.listener(|bench, _, window, cx| {
+                        bench.toggle_history(window, cx);
+                    })),
+            )
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
-        let query = self.tabs.get(self.active).map(|tab| tab.query.clone());
+        let content = match &self.history {
+            Some((history, _)) => Some(history.clone().into_any_element()),
+            None => {
+                let tab = self.tabs.get(self.active);
+                tab.map(|tab| tab.query.clone().into_any_element())
+            }
+        };
         div()
             .size_full()
             .flex()
@@ -296,7 +336,7 @@ impl Render for Workbench {
                                     .flex()
                                     .flex_col()
                                     .child(self.render_tabs(cx))
-                                    .child(div().flex_1().min_h_0().children(query)),
+                                    .child(div().flex_1().min_h_0().children(content)),
                             ),
                         ),
                 ),

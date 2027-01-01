@@ -11,6 +11,7 @@ use dbv_core::{
         TestReport,
     },
     error::{DbError, ErrorKind},
+    history::HistoryStore,
     profile::{
         PasswordMode, Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError,
     },
@@ -18,7 +19,11 @@ use dbv_core::{
 };
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
-use crate::{explorer::Explorer, tab::Tab};
+use crate::{
+    explorer::Explorer,
+    history::{History, Queue},
+    tab::Tab,
+};
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +34,7 @@ pub struct Connections {
     connectors: Arc<[Arc<dyn Connector>]>,
     profiles: Arc<dyn ProfileStore>,
     secrets: Arc<dyn SecretStore>,
+    history: Queue,
     results: Arc<ResultStore>,
 }
 
@@ -74,6 +80,7 @@ pub struct Source {
     connector: Arc<dyn Connector>,
     target: Target,
     credentials: Credentials,
+    history: History,
     results: Arc<ResultStore>,
 }
 
@@ -87,6 +94,12 @@ impl Source {
             self.credentials.clone(),
             self.results.clone(),
         )
+        .with_history(self.history.clone())
+    }
+
+    /// Consultas que se ejecutaron en sus pestañas.
+    pub fn history(&self) -> &History {
+        &self.history
     }
 
     /// Conecta y lee el primer nivel de objetos.
@@ -111,9 +124,11 @@ impl Connections {
         connectors: Vec<Arc<dyn Connector>>,
         profiles: Arc<dyn ProfileStore>,
         secrets: Arc<dyn SecretStore>,
+        history: Arc<dyn HistoryStore>,
         results: Arc<ResultStore>,
     ) -> Self {
         Self {
+            history: Queue::new(&runtime, history),
             runtime,
             connectors: connectors.into(),
             profiles,
@@ -219,6 +234,7 @@ impl Connections {
                     connector,
                     target: profile.target,
                     credentials,
+                    history: History::new(this.history.clone(), profile.id, profile.history),
                     results: this.results.clone(),
                 })),
             })

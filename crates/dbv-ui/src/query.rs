@@ -147,32 +147,38 @@ impl QueryView {
     pub fn run(&mut self, cx: &mut Context<Self>) {
         let editor = self.editor.read(cx);
         let (text, selected) = (editor.value(), editor.selected_range());
-        let statements = match text.get(selected.clone()) {
-            Some(part) if !part.trim().is_empty() => split::statements(part, self.tab.syntax())
-                .into_iter()
-                .map(|range| range.start + selected.start..range.end + selected.start)
-                .collect(),
+        let (source, statements) = match text.get(selected.clone()) {
+            Some(part) if !part.trim().is_empty() => {
+                let found = split::statements(part, self.tab.syntax()).into_iter();
+                let moved =
+                    |range: Range<_>| range.start + selected.start..range.end + selected.start;
+                (selected.clone(), found.map(moved).collect())
+            }
             _ => {
                 let all = split::statements(&text, self.tab.syntax());
                 let chosen = split::at(&all, editor.cursor());
-                chosen.map(|index| all[index].clone()).into_iter().collect()
+                let Some(chosen) = chosen.map(|index| all[index].clone()) else {
+                    return;
+                };
+                (chosen.clone(), vec![chosen])
             }
         };
-        self.start(Script { text, statements }, cx);
+        self.start(source, Script { text, statements }, cx);
     }
 
     fn run_all(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         let statements = split::statements(&text, self.tab.syntax());
-        self.start(Script { text, statements }, cx);
+        self.start(0..text.len(), Script { text, statements }, cx);
     }
 
-    fn start(&mut self, script: Script, cx: &mut Context<Self>) {
+    /// `source` es la parte del texto que se pidió ejecutar.
+    fn start(&mut self, source: Range<usize>, script: Script, cx: &mut Context<Self>) {
         let statements = script.statements.iter();
         let statements: Vec<_> = statements
             .map(|range| script.text[range.clone()].to_owned())
             .collect();
-        if !statements.is_empty() && self.tab.run_script(statements) {
+        if !statements.is_empty() && self.tab.run_script(&script.text[source], statements) {
             self.script = script;
             self.shown = 0;
             self.sync(cx);

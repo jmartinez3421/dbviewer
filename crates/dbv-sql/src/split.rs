@@ -64,6 +64,20 @@ pub fn at(statements: &[Range<usize>], cursor: usize) -> Option<usize> {
     (!statements.is_empty()).then(|| count.saturating_sub(1))
 }
 
+/// Palabras de un texto, sin las de comentarios ni las entrecomilladas.
+pub(crate) fn words<'a>(text: &'a str, syntax: &'a Syntax) -> impl Iterator<Item = &'a str> {
+    let mut lexer = Lexer {
+        text,
+        bytes: text.as_bytes(),
+        syntax,
+        at: 0,
+    };
+    std::iter::from_fn(move || lexer.next()).filter_map(|token| match token {
+        Token::Word(word) => Some(word),
+        Token::Space | Token::Symbol => None,
+    })
+}
+
 enum Token<'a> {
     /// Espacios o un comentario.
     Space,

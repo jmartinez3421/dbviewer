@@ -6,6 +6,7 @@
 pub mod capabilities;
 pub mod connector;
 pub mod error;
+pub mod history;
 pub mod page;
 pub mod profile;
 pub mod results;

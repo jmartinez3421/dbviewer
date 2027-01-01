@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use dbv_app::{
     connections::{Connections, Opened, Passwords},
-    tab::{Outcome, Phase},
+    tab::{Outcome, Phase, Snapshot},
 };
 use dbv_core::{
     capabilities::Syntax,
@@ -13,13 +13,14 @@ use dbv_core::{
         TestReport, Tunnel, TunnelAuth,
     },
     error::{DbError, ErrorKind},
+    history::Ending,
     page::Page,
     profile::{PasswordMode, Profile, ProfileStore as _},
     results::{Limits, ResultStore, Spill, SpillFactory, SpillRef, StoreError},
 };
 use dbv_driver_mock::{
     MockConnector, Profile as Engine,
-    memory::{MemoryProfiles, MemorySecrets},
+    memory::{MemoryHistory, MemoryProfiles, MemorySecrets},
 };
 use tokio::runtime::Handle;
 
@@ -102,6 +103,7 @@ fn fixture_with(latency: Duration) -> Fixture {
         vec![Arc::new(Strict(engine))],
         profiles.clone(),
         secrets.clone(),
+        Arc::new(MemoryHistory::default()),
         Arc::new(ResultStore::new(Limits::default(), Box::new(NoDisk))),
     );
     Fixture {
@@ -122,6 +124,7 @@ fn profile(password: PasswordMode) -> Profile {
         engine: "strict".into(),
         target: Target::default(),
         password,
+        history: true,
     }
 }
 
@@ -320,6 +323,38 @@ async fn the_tunnel_secret_is_asked_too() {
     assert!(works(open(both("clave", "paso")).await.unwrap()).await);
     let test = f.connections.test(profile.clone(), both("clave", "paso"));
     assert!(test.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn what_runs_is_remembered_except_passwords() {
+    let f = fixture();
+    let profile = profile(PasswordMode::Ask);
+    let opened = f.connections.open(profile, secret("clave"));
+    let Opened::Ready(source) = opened.await.unwrap() else {
+        panic!("pidió la contraseña");
+    };
+    let tab = source.tab();
+    let run = async |source: &str, statements: &[&str]| {
+        let statements = statements.iter().map(|text| (*text).to_owned());
+        assert!(tab.run_script(source, statements.collect()));
+        let mut changes = tab.changes();
+        let done = |snapshot: &Snapshot| matches!(snapshot.phase, Phase::Finished(_));
+        changes.wait_for(done).await.unwrap();
+    };
+    run("rows 1; rows 2;", &["rows 1", "rows 2"]).await;
+    let secret = "create user ana identified by 'x'";
+    run("rows 1; create user…", &["rows 1", secret]).await;
+    run("nada", &["nada"]).await;
+    let found = source.history().search("").await.unwrap();
+    let found: Vec<_> = found
+        .iter()
+        .map(|past| (past.text.as_str(), past.ending.map(|(ending, _)| ending)))
+        .collect();
+    let expected = [
+        ("nada", Some(Ending::Failed)),
+        ("rows 1; rows 2;", Some(Ending::Done)),
+    ];
+    assert_eq!(found, expected);
 }
 
 #[test]

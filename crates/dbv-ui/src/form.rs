@@ -92,6 +92,7 @@ pub struct ConnectionForm {
     engine: usize,
     tls: usize,
     remember: bool,
+    history: bool,
     messages: Vec<Message>,
     /// Prueba o guardado en curso. Al descartarla se ignora su resultado.
     working: Option<Task<()>>,
@@ -118,6 +119,7 @@ impl ConnectionForm {
                 ..Target::default()
             },
             password: PasswordMode::Saved,
+            history: true,
         });
         let target = &profile.target;
         let option = |name: &str| target.options.get(name).cloned().unwrap_or_default();
@@ -154,6 +156,7 @@ impl ConnectionForm {
             engine: position(&ENGINES, |engine| engine.id == profile.engine),
             tls: position(&TLS, |(id, _)| *id == option("tls")),
             remember: profile.password == PasswordMode::Saved,
+            history: profile.history,
             messages: Vec::new(),
             working: None,
             connections,
@@ -230,6 +233,8 @@ impl ConnectionForm {
             true => PasswordMode::Saved,
             false => PasswordMode::Ask,
         };
+
+        profile.history = self.history;
 
         let typed = |input: &Entity<InputState>, kind| {
             // Se toma tal cual: los espacios cuentan.
@@ -537,7 +542,16 @@ impl Render for ConnectionForm {
                                 cx.notify();
                             })),
                     )
-                    .when(self.tunnelled, |form| form.child(self.render_tunnel(cx))),
+                    .when(self.tunnelled, |form| form.child(self.render_tunnel(cx)))
+                    .child(
+                        Checkbox::new("history")
+                            .label("Guardar el historial de consultas en este equipo")
+                            .checked(self.history)
+                            .on_change(cx.listener(|form, checked, _, cx| {
+                                form.history = *checked;
+                                cx.notify();
+                            })),
+                    ),
             );
         // Siempre a la vista, por largo que sea el formulario.
         let footer = div()

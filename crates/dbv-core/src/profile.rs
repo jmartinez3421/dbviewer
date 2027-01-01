@@ -19,6 +19,13 @@ pub struct Profile {
     pub engine: String,
     pub target: Target,
     pub password: PasswordMode,
+    /// Se guardan las consultas que se ejecutan.
+    #[serde(default = "enabled")]
+    pub history: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Profile {
@@ -80,7 +87,7 @@ pub trait ProfileStore: Send + Sync {
     /// Crea la conexión o sustituye la que tenga el mismo identificador.
     fn save(&self, profile: &Profile) -> Result<(), StorageError>;
 
-    /// Borrar una que no existe no es un error.
+    /// Borra también su historial. Borrar una que no existe no es un error.
     fn delete(&self, id: &ProfileId) -> Result<(), StorageError>;
 }
 
@@ -118,6 +125,7 @@ mod tests {
                     ..Target::default()
                 },
                 password: PasswordMode::Ask,
+                history: true,
             };
             assert!(profile.saved().is_empty());
             profile.needs().contains(&SecretKind::Tunnel)

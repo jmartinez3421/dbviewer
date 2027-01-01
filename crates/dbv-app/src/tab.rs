@@ -19,6 +19,7 @@ use dbv_core::{
     error::{DbError, ErrorKind},
     results::{ResultSet, ResultStore, Status, StoreError},
 };
+use dbv_sql::secret::defines_secret;
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
@@ -28,6 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::connections::connect;
+use crate::history::{Entry, History};
 
 /// Filas que se leen por delante de la última visible.
 const AHEAD: u64 = 1_000;
@@ -87,6 +89,7 @@ pub struct Snapshot {
 
 /// Al descartarla se abandona la consulta y se cierra la sesión.
 pub struct Tab {
+    history: Option<History>,
     syntax: Syntax,
     jobs: mpsc::UnboundedSender<Job>,
     current: Mutex<Run>,
@@ -110,6 +113,7 @@ struct Run {
 }
 
 struct Job {
+    entry: Option<Entry>,
     run: Run,
     statements: Vec<String>,
 }
@@ -150,12 +154,19 @@ impl Tab {
         };
         runtime.spawn(worker.work(queue));
         Self {
+            history: None,
             syntax,
             jobs,
             current: Mutex::new(run),
             visible,
             snapshot,
         }
+    }
+
+    /// Apunta en `history` lo que se ejecute.
+    pub fn with_history(mut self, history: History) -> Self {
+        self.history = Some(history);
+        self
     }
 
     /// Cómo se escriben los scripts de este motor.
@@ -166,13 +177,13 @@ impl Tab {
     /// Ejecuta una sentencia y descarta los resultados anteriores. Devuelve
     /// `false`, sin hacer nada, si hay otra en marcha.
     pub fn run(&self, text: &str) -> bool {
-        self.run_script(vec![text.to_owned()])
+        self.run_script(text, vec![text.to_owned()])
     }
 
     /// Ejecuta varias sentencias en orden y se detiene en la primera que falla. Los
     /// resultados se leen enteros antes de seguir, salvo el de la última, que se lee
-    /// a medida que se muestra.
-    pub fn run_script(&self, statements: Vec<String>) -> bool {
+    /// a medida que se muestra. `source` es el texto del que salieron.
+    pub fn run_script(&self, source: &str, statements: Vec<String>) -> bool {
         let mut current = self.current();
         let previous = self.snapshot();
         if !previous.phase.is_runnable() {
@@ -199,10 +210,17 @@ impl Tab {
             session: previous.session,
         });
         let job = Job {
+            entry: self.record(source, &statements),
             run: current.clone(),
             statements,
         };
         self.jobs.send(job).is_ok()
+    }
+
+    fn record(&self, source: &str, statements: &[String]) -> Option<Entry> {
+        let secret = |text: &String| defines_secret(text, &self.syntax);
+        let history = self.history.as_ref()?;
+        (!statements.iter().any(secret)).then(|| history.start(source))?
     }
 
     /// Pide detener la consulta. La instantánea lo refleja en el acto.
@@ -291,11 +309,15 @@ struct Worker {
 impl Worker {
     async fn work(self, mut queue: mpsc::UnboundedReceiver<Job>) {
         let mut slot: Option<Box<dyn Session>> = None;
-        while let Some(job) = queue.recv().await {
+        while let Some(mut job) = queue.recv().await {
             if job.run.abandon.is_cancelled() {
                 continue;
             }
             let outcome = self.execute(&mut slot, &job).await;
+            // Si otra la sustituyó a media lectura, no se sabe cómo habría acabado.
+            if let Some(entry) = job.entry.take_if(|_| !job.run.abandon.is_cancelled()) {
+                entry.finish(&outcome);
+            }
             let session = slot.as_ref().map(|session| session.state());
             self.update(&job.run, |snapshot| {
                 snapshot.phase = Phase::Finished(outcome);
