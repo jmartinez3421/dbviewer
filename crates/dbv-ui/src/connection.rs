@@ -89,6 +89,7 @@ mod tests {
         let port = |address| parse(address, "").unwrap().target.port;
         assert_eq!(port("postgresql://ana@localhost"), 5432);
         assert_eq!(port("mysql://ana@localhost/tienda"), 3306);
+        assert_eq!(port("mongodb://localhost/tienda"), 27017);
     }
 
     #[test]
@@ -98,9 +99,12 @@ mod tests {
 
     #[test]
     fn the_password_is_not_accepted_in_the_address() {
-        let error = parse("mysql://ana:secreta@localhost", "").err().unwrap();
-        assert!(error.contains("DBV_PASSWORD"));
-        assert!(!error.contains("secreta"));
+        for engine in ["mysql", "mongodb"] {
+            let address = format!("{engine}://ana:secreta@localhost");
+            let error = parse(&address, "").err().unwrap();
+            assert!(error.contains("DBV_PASSWORD"));
+            assert!(!error.contains("secreta"));
+        }
     }
 
     #[test]
