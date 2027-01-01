@@ -70,6 +70,7 @@ mod tests {
             IconName::RefreshCw,
             IconName::SquareFunction,
             IconName::SquareTerminal,
+            IconName::Star,
             IconName::Table,
             IconName::Table2,
             IconName::Undo2,

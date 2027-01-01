@@ -14,6 +14,7 @@ use dbv_core::{
         TestReport, Tunnel, TunnelAuth,
     },
     error::{DbError, ErrorKind},
+    favorites::{Favorite, Naming},
     history::Ending,
     page::Page,
     profile::{PasswordMode, Profile, ProfileStore as _},
@@ -412,4 +413,38 @@ async fn open_tabs_come_back_without_passwords() {
     assert_eq!(open().await.restored().unwrap().0, []);
     let reopened = source.drafts().reopen().await.unwrap();
     assert_eq!(reopened.unwrap().key, tab.key);
+}
+
+#[tokio::test]
+async fn a_favorite_needs_a_name_and_has_no_passwords() {
+    let f = fixture();
+    let opened = f
+        .connections
+        .open(profile(PasswordMode::Ask), secret("clave"));
+    let Opened::Ready(source) = opened.await.unwrap() else {
+        panic!("pidió la contraseña");
+    };
+    let favorites = source.favorites();
+    for (name, text, reason) in [
+        (" ", "rows 1", "nombre"),
+        ("uno", " \n", "vacía"),
+        ("uno", "rows 1;\nset password = 'reservada'", "contraseña"),
+    ] {
+        let error = favorites.save(name, text, true).await.unwrap_err();
+        assert!(error.0.contains(reason), "{}", error.0);
+    }
+    let saved = favorites.save(" uno ", "rows 1", false).await;
+    assert_eq!(saved.unwrap(), Naming::Done);
+    let again = favorites.save("uno", "rows 2", false).await;
+    assert_eq!(again.unwrap(), Naming::Taken);
+    assert!(favorites.rename("uno", "").await.is_err());
+    let renamed = favorites.rename("uno", "dos").await;
+    assert_eq!(renamed.unwrap(), Naming::Done);
+    let expected = Favorite {
+        name: "dos".into(),
+        text: "rows 1".into(),
+    };
+    assert_eq!(favorites.list().await.unwrap(), [expected]);
+    favorites.delete("dos").await.unwrap();
+    assert!(favorites.list().await.unwrap().is_empty());
 }

@@ -14,6 +14,7 @@ use dbv_core::{
     },
     edit::ChangeSql,
     error::{DbError, ErrorKind},
+    favorites::{Favorite, FavoriteStore as _},
     panes::PaneStore as _,
     profile::{ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
@@ -22,8 +23,9 @@ use dbv_core::{
 use dbv_driver_mock::{MockConnector, Profile, memory::MemorySecrets};
 use dbv_storage::workspace::Workspace;
 use dbv_ui::{
+    query::RUN_KEYS,
     shell::{self, Shell},
-    workbench::{REOPEN_KEYS, SAVE_DELAY},
+    workbench::{FAVORITE_KEYS, REOPEN_KEYS, SAVE_DELAY},
 };
 use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, px, test::TestWindowExt as _};
 
@@ -515,6 +517,96 @@ fn a_connection_can_keep_no_history(cx: &mut TestAppContext) {
     f.wait("el motivo", |f| {
         f.shows("Esta conexión no guarda el historial.")
     });
+}
+
+#[gpui_kit::test]
+fn a_query_is_kept_as_a_favorite_and_changed_later(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    let saved = || {
+        let all = stores.workspace.favorites(&id).unwrap();
+        let pairs = all
+            .into_iter()
+            .map(|favorite| (favorite.name, favorite.text));
+        pairs.collect::<Vec<_>>()
+    };
+    let pair = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    f.write("editor", "rows 3");
+    f.click("save-favorite");
+    f.click("confirm-favorite");
+    f.wait("el motivo", |f| f.shows("Escribe un nombre."));
+    f.write("favorite-name", "Tres filas");
+    f.press("enter");
+    f.wait("la pestaña con su nombre", |f| f.shows("Tres filas"));
+    f.wait("que se cierre", |f| !f.exists("favorite-name"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 3")]);
+
+    // El mismo nombre pregunta antes de sustituirlo.
+    f.write("editor", "rows 4");
+    f.press(FAVORITE_KEYS);
+    f.click("confirm-favorite");
+    f.wait("la pregunta", |f| f.exists("replace-favorite"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 3")]);
+    f.click("replace-favorite");
+    f.wait("que se cierre", |f| !f.exists("favorite-name"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 4")]);
+    // Con otro nombre ya no hay nada que sustituir.
+    f.press(FAVORITE_KEYS);
+    f.click("confirm-favorite");
+    f.wait("la pregunta", |f| f.exists("replace-favorite"));
+    f.write("favorite-name", "Otra");
+    assert!(!f.exists("replace-favorite"));
+    f.press("escape");
+    assert!(!f.exists("favorite-name"));
+    assert_eq!(saved().len(), 1);
+
+    f.click("favorites");
+    f.wait("el favorito", |f| f.shows("Tres filas: rows 4"));
+    f.write("search", "ROWS 9");
+    f.wait("nada", |f| f.shows("Ningún favorito coincide."));
+    f.write("search", "tres");
+    f.click(("favorite", 0_usize));
+    // Se abre en otra pestaña y no se ejecuta solo.
+    f.wait_status("Sin ejecutar");
+    assert!(f.exists(("tab", 1_usize)));
+    f.press(RUN_KEYS);
+    f.wait_status("4 filas");
+}
+
+#[gpui_kit::test]
+fn favorites_are_renamed_and_deleted(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    f.click("favorites");
+    f.wait("la ayuda", |f| f.exists("favorites-message"));
+    f.click("favorites");
+    for (name, text) in [("altas", "rows 1"), ("bajas", "rows 2")] {
+        let (name, text) = (name.into(), text.into());
+        let favorite = Favorite { name, text };
+        let saved = stores.workspace.save_favorite(&id, &favorite, false);
+        saved.unwrap();
+    }
+    f.click("favorites");
+    f.wait("los dos", |f| f.exists(("favorite", 1_usize)));
+    f.click(("rename-favorite", 1_usize));
+    f.write("new-name", "ALTAS");
+    f.click("confirm-rename");
+    f.wait("el motivo", |f| {
+        f.shows("Ya hay un favorito con ese nombre.")
+    });
+    f.write("new-name", "ceses");
+    f.press("enter");
+    f.wait("el nombre nuevo", |f| f.shows("ceses: rows 2"));
+
+    f.click(("delete-favorite", 0_usize));
+    f.click("keep-favorite");
+    assert!(f.shows("altas: rows 1"));
+    f.click(("delete-favorite", 0_usize));
+    f.click("confirm-delete-favorite");
+    f.wait("solo uno", |f| !f.exists(("favorite", 1_usize)));
+    assert!(f.shows("ceses: rows 2"));
 }
 
 fn saved_texts(stores: &Stores) -> Vec<String> {
