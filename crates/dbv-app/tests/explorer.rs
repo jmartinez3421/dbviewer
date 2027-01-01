@@ -21,6 +21,7 @@ struct Counting {
     inner: MockConnector,
     opened: AtomicUsize,
     failures: usize,
+    internal: bool,
 }
 
 impl Connector for Counting {
@@ -38,6 +39,10 @@ impl Connector for Counting {
 
     fn namespace(&self, target: &Target) -> Vec<String> {
         self.inner.namespace(target)
+    }
+
+    fn is_internal(&self, _: &[String]) -> bool {
+        self.internal
     }
 
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
@@ -62,10 +67,16 @@ fn mock() -> MockConnector {
 }
 
 fn explore(inner: MockConnector, failures: usize) -> (Explorer, Arc<Counting>) {
+    explore_as(inner, failures, false)
+}
+
+/// Con `internal`, todos los esquemas son internos del motor.
+fn explore_as(inner: MockConnector, failures: usize, internal: bool) -> (Explorer, Arc<Counting>) {
     let connector = Arc::new(Counting {
         inner,
         opened: AtomicUsize::new(0),
         failures,
+        internal,
     });
     let (target, credentials) = (Target::default(), Credentials::default());
     let explorer = Explorer::open(&Handle::current(), connector.clone(), target, credentials);
@@ -212,11 +223,48 @@ async fn the_filter_keeps_matching_objects_and_their_parents() {
 }
 
 #[tokio::test]
-async fn the_filter_does_not_hide_levels_that_were_never_opened() {
+async fn the_filter_reads_levels_that_were_never_opened() {
     let (explorer, _) = explore(mock(), 0);
     settled(&explorer).await;
-    explorer.filter("tabla");
+    explorer.filter("tabla_249");
+    assert_eq!(draw(&explorer.rows()), ["-principal", "  …"]);
+    let found = ["-principal", "  +tabla_249"];
+    assert_eq!(draw(&settled(&explorer).await), found);
+
+    // También después de actualizar, y no los deja abiertos.
+    explorer.refresh();
+    assert_eq!(draw(&settled(&explorer).await), found);
+    explorer.filter("");
     assert_eq!(draw(&explorer.rows()), ["+principal"]);
+}
+
+#[tokio::test]
+async fn the_filter_does_not_read_internal_levels_nor_hide_them() {
+    let (explorer, _) = explore_as(mock(), 0, true);
+    settled(&explorer).await;
+    explorer.filter("tabla_249");
+    assert_eq!(draw(&explorer.rows()), ["+principal"]);
+    explorer.toggle(&path(&["principal"]));
+    let found = ["-principal", "  +tabla_249"];
+    assert_eq!(draw(&settled(&explorer).await), found);
+}
+
+#[tokio::test]
+async fn clearing_the_filter_abandons_the_search() {
+    let slow = mock()
+        .with_tables(10_000)
+        .with_latency(Duration::from_millis(20));
+    let (explorer, _) = explore(slow, 0);
+    settled(&explorer).await;
+    explorer.filter("tabla_9999");
+    let mut changes = explorer.changes();
+    changes.changed().await.unwrap();
+    explorer.filter("");
+    // Al abrirlo se lee desde el principio, sin repetir ni perder nada.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    explorer.toggle(&path(&["principal"]));
+    assert_eq!(draw(&explorer.rows()), ["-principal", "  …"]);
+    assert_eq!(settled(&explorer).await.len(), 10_001);
 }
 
 #[tokio::test]

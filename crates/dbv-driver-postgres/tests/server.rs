@@ -880,3 +880,10 @@ async fn routines_and_triggers_are_read_and_recreated() {
     let missing = [schema[0].clone(), "nada()".to_owned()];
     assert!(s.source(function, &missing).await.is_err());
 }
+
+#[test]
+fn only_the_engine_schemas_are_internal() {
+    let internal = |name: &str| PostgresConnector.is_internal(&[name.to_owned()]);
+    assert!(internal("pg_catalog") && internal("information_schema"));
+    assert!(!internal("public"));
+}

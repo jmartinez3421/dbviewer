@@ -777,3 +777,10 @@ async fn routines_and_triggers_are_read_and_recreated() {
     let missing = ["dbv_programas".to_owned(), "nada".to_owned()];
     assert!(s.source(function, &missing).await.is_err());
 }
+
+#[test]
+fn only_the_engine_schemas_are_internal() {
+    let internal = |name: &str| MySqlConnector.is_internal(&[name.to_owned()]);
+    assert!(internal("sys") && internal("information_schema"));
+    assert!(!internal("ventas"));
+}

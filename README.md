@@ -48,6 +48,10 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 - Los favoritos también están ahí, sin cifrar. Una consulta que define una contraseña no se puede guardar como favorito. Al borrar una conexión se borran los suyos.
 - Fuera de macOS las contraseñas no se guardan: hay que desmarcar la casilla y se piden al abrir.
 
+## Filtrar objetos
+
+El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la conexión abierta: lee en segundo plano los esquemas o bases de datos que falten. En los internos del motor, como `pg_catalog`, solo busca si los abres.
+
 ## Funciones, procedimientos y disparadores
 
 - Las funciones y los procedimientos están en dos carpetas al final de cada esquema, o de cada base de datos en MySQL. Si no hay, la carpeta no aparece.

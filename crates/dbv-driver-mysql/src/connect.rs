@@ -45,6 +45,11 @@ impl Connector for MySqlConnector {
         database.cloned().into_iter().collect()
     }
 
+    fn is_internal(&self, container: &[String]) -> bool {
+        const INTERNAL: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
+        matches!(container, [name] if INTERNAL.contains(&name.to_lowercase().as_str()))
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,

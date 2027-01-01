@@ -1,7 +1,8 @@
-//! Exportar e importar contra servidores reales.
+//! Exportar, importar y filtrar el árbol contra servidores reales.
 //!
 //! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
-//! MySQL en `127.0.0.1:3306`. Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
+//! MySQL en `127.0.0.1:3306`. El filtro usa además el MongoDB de `127.0.0.1:27017`.
+//! Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
 
 use std::{
     fs,
@@ -13,6 +14,7 @@ use std::{
 };
 
 use dbv_app::{
+    explorer::{Content, Explorer},
     export::{self, Format},
     import::{End, Importer, Open, Rows},
     tab::{Outcome, Phase, Tab},
@@ -21,6 +23,7 @@ use dbv_core::{
     connector::{Connector, Credentials, Secret, Target},
     results::{Limits, ResultStore},
 };
+use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use dbv_storage::{export::ExportFile, spill::EncryptedSpills};
@@ -37,8 +40,6 @@ fn server(connector: Arc<dyn Connector>, target: Target, password: &str) -> Serv
         password: Secret::new(password),
         ..Credentials::default()
     };
-    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
-    let store = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
     let runtime = Handle::current();
     let importer = Importer::new(
         &runtime,
@@ -48,9 +49,25 @@ fn server(connector: Arc<dyn Connector>, target: Target, password: &str) -> Serv
     );
     Server {
         importer: importer.unwrap(),
-        tab: Tab::open(&runtime, connector, target, credentials, store),
+        tab: tab(connector, target, credentials),
         directory: tempfile::tempdir().unwrap(),
     }
+}
+
+fn tab(connector: Arc<dyn Connector>, target: Target, credentials: Credentials) -> Tab {
+    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
+    let store = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
+    Tab::open(&Handle::current(), connector, target, credentials, store)
+}
+
+async fn run(tab: &Tab, text: &str) {
+    assert!(tab.run(text));
+    let mut changes = tab.changes();
+    let ended = changes.wait_for(|s| matches!(s.phase, Phase::Finished(_) | Phase::Paused));
+    let ended = timeout(Duration::from_secs(30), ended).await.unwrap();
+    let phase = ended.unwrap().phase.clone();
+    let done = matches!(phase, Phase::Paused | Phase::Finished(Outcome::Done { .. }));
+    assert!(done, "{text}: {phase:?}");
 }
 
 fn target(host: &str, port: u16, user: &str, database: &str, tls: &str) -> Target {
@@ -90,13 +107,7 @@ fn open(path: &Path) -> Open {
 
 impl Server {
     async fn run(&self, text: &str) {
-        assert!(self.tab.run(text));
-        let mut changes = self.tab.changes();
-        let ended = changes.wait_for(|s| matches!(s.phase, Phase::Finished(_) | Phase::Paused));
-        let ended = timeout(Duration::from_secs(30), ended).await.unwrap();
-        let phase = ended.unwrap().phase.clone();
-        let done = matches!(phase, Phase::Paused | Phase::Finished(Outcome::Done { .. }));
-        assert!(done, "{text}: {phase:?}");
+        run(&self.tab, text).await;
     }
 
     async fn export(&self, query: &str, format: Format) -> PathBuf {
@@ -354,4 +365,82 @@ fn dumped(command: &mut Command, server: &Server) -> PathBuf {
     let path = server.directory.path().join("volcado.sql");
     fs::write(&path, output.stdout).unwrap();
     path
+}
+
+/// Filtra el árbol sin abrir nada y devuelve los objetos que enseña.
+async fn filtered(connector: Arc<dyn Connector>, target: Target, password: &str) -> Vec<String> {
+    let credentials = Credentials {
+        password: Secret::new(password),
+        ..Credentials::default()
+    };
+    let explorer = Explorer::open(&Handle::current(), connector, target, credentials);
+    let mut changes = explorer.changes();
+    for text in ["", "dbv_escondida"] {
+        explorer.filter(text);
+        let loading = |row: &dbv_app::explorer::Row| row.content == Content::Loading;
+        let ready = changes.wait_for(|_| !explorer.rows().iter().any(loading));
+        let ready = timeout(Duration::from_secs(30), ready).await.unwrap();
+        ready.unwrap();
+    }
+    let rows = explorer.rows().into_iter();
+    rows.map(|row| row.path.join(".")).collect()
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL y MySQL"]
+async fn the_filter_finds_a_table_nobody_has_opened() {
+    let s = postgres();
+    s.run("create schema if not exists dbv_filtro").await;
+    s.run("create table if not exists dbv_filtro.dbv_escondida (id int)")
+        .await;
+    let place = target("localhost", 5432, "postgres", "postgres", "disable");
+    let found = filtered(Arc::new(PostgresConnector), place, "postgres").await;
+    let expected = [
+        "dbv_filtro",
+        "dbv_filtro.dbv_escondida",
+        "information_schema",
+        "pg_catalog",
+    ];
+    assert_eq!(found, expected);
+
+    let s = mysql("dbv_filtro").await;
+    s.run("create table dbv_escondida (id int)").await;
+    // Conectado a otra base de datos.
+    let place = target("127.0.0.1", 3306, "root", "mysql", "require");
+    let found = filtered(Arc::new(MySqlConnector), place, "root").await;
+    let expected = [
+        "dbv_filtro",
+        "dbv_filtro.dbv_escondida",
+        "information_schema",
+        "mysql",
+        "performance_schema",
+        "sys",
+    ];
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+#[ignore = "necesita MongoDB"]
+async fn the_filter_finds_a_collection_nobody_has_opened() {
+    let place = target("127.0.0.1", 27017, "", "dbv_filtro", "disable");
+    let setup = tab(
+        Arc::new(MongoConnector),
+        place.clone(),
+        Credentials::default(),
+    );
+    run(&setup, "db.dbv_escondida.insertOne({ a: 1 })").await;
+    // Conectado a otra base de datos.
+    let place = Target {
+        database: "test".into(),
+        ..place
+    };
+    let found = filtered(Arc::new(MongoConnector), place, "").await;
+    let expected = [
+        "admin",
+        "config",
+        "dbv_filtro",
+        "dbv_filtro.dbv_escondida",
+        "local",
+    ];
+    assert_eq!(found, expected);
 }
