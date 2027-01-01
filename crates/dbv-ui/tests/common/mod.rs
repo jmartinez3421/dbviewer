@@ -74,6 +74,10 @@ impl Fixture<'_> {
             .unwrap()
     }
 
+    pub fn app(&self) -> &TestAppContext {
+        self.cx
+    }
+
     /// Adelanta el reloj de la interfaz.
     pub fn advance(&mut self, time: Duration) {
         self.cx.executor().advance_clock(time);

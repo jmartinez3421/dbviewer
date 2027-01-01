@@ -7,7 +7,7 @@ use dbv_app::{
     export::{self, Export, Format as FileFormat, Progress},
     tab::{End, Outcome, Phase, Snapshot, Tab},
 };
-use dbv_core::{capabilities::Syntax, connector::SessionState, export::Output};
+use dbv_core::{capabilities::Syntax, connector::SessionState, export::Output, results::Cell};
 use dbv_sql::{
     effect::{Danger, commits_silently, danger},
     format::format,
@@ -23,15 +23,19 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, InputEvent, ShowCompletions},
-        resizable::{resizable_panel, v_resizable},
-        table::{DataTable, TableState},
+        resizable::{h_resizable, resizable_panel, v_resizable},
+        table::{DataTable, TableEvent, TableState},
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
 
-use crate::{complete::Suggest, grid::Grid};
+use crate::{
+    complete::Suggest,
+    grid::Grid,
+    inspect::{self, Inspector},
+};
 
 actions!(query, [Format, Run, RunAll]);
 
@@ -148,14 +152,23 @@ pub struct QueryView {
     choosing: Option<Task<()>>,
     failure: Option<SharedString>,
     _changes: Task<()>,
+    /// A la vista si existe.
+    inspector: Option<(Entity<Inspector>, Subscription)>,
+    /// El valor que se inspecciona está en disco.
+    awaiting: bool,
     _edits: Subscription,
+    _selection: Subscription,
 }
 
 impl QueryView {
     pub fn new(tab: Tab, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tab = Rc::new(tab);
         let text = SharedString::from(text.to_owned());
-        let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value(text)
+        });
         let edits = cx.subscribe(&editor, |view: &mut Self, editor, event, cx| match event {
             InputEvent::Change => {
                 let text = editor.read(cx).value();
@@ -166,13 +179,25 @@ impl QueryView {
             InputEvent::Blur => cx.emit(EditorEvent::Blurred),
             _ => {}
         });
-        let table = cx.new(|cx| TableState::new(Grid::new(tab.clone()), window, cx));
+        let table =
+            cx.new(|cx| TableState::new(Grid::new(tab.clone()), window, cx).cell_selectable(true));
+        let selection = cx.subscribe_in(&table, window, |view, _, event, window, cx| match event {
+            TableEvent::DoubleClickedCell(..) => view.open_inspector(window, cx),
+            TableEvent::SelectCell(..) | TableEvent::ClearSelection => view.inspect(window, cx),
+            _ => {}
+        });
         let mut changes = tab.changes();
-        let listen = cx.spawn(async move |view, cx| {
+        let listen = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
                 // Varios cambios seguidos se atienden juntos.
                 changes.borrow_and_update();
-                if view.update(cx, Self::sync).is_err() {
+                let synced = view.update_in(cx, |view, window, cx| {
+                    view.sync(cx);
+                    if view.awaiting {
+                        view.inspect(window, cx);
+                    }
+                });
+                if synced.is_err() {
                     break;
                 }
             }
@@ -193,7 +218,10 @@ impl QueryView {
             choosing: None,
             failure: None,
             _changes: listen,
+            inspector: None,
+            awaiting: false,
             _edits: edits,
+            _selection: selection,
         }
     }
 
@@ -345,6 +373,64 @@ impl QueryView {
             self.shown = 0;
             self.sync(cx);
         }
+    }
+
+    fn open_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.is_none() {
+            let inspector = cx.new(|cx| Inspector::new(window, cx));
+            let closed = cx.subscribe(&inspector, |view: &mut Self, _, _: &inspect::Close, cx| {
+                view.inspector = None;
+                cx.notify();
+            });
+            self.inspector = Some((inspector, closed));
+        }
+        self.inspect(window, cx);
+    }
+
+    fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.inspector.take() {
+            Some(_) => cx.notify(),
+            None => self.open_inspector(window, cx),
+        }
+    }
+
+    /// Lleva al inspector la celda elegida.
+    fn inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting = false;
+        let Some((inspector, _)) = &self.inspector else {
+            return;
+        };
+        let table = self.table.clone();
+        self.awaiting = inspector.update(cx, |inspector, cx| {
+            // Se copia la referencia al resultado para no retener la tabla.
+            let (cell, grid) = {
+                let table = table.read(cx);
+                (table.selected_cell(), table.delegate().clone())
+            };
+            let found = cell.and_then(|(row, column)| {
+                let shown = grid.column_at(column)?;
+                Some((row, column, shown))
+            });
+            let Some((row, index, column)) = found else {
+                inspector.clear("Elige una celda.", window, cx);
+                return false;
+            };
+            grid.read(row, index, |cell| match cell {
+                Some(Cell::Loaded(value)) => {
+                    inspector.show(column, row, value, window, cx);
+                    false
+                }
+                Some(Cell::Pending) => {
+                    inspector.clear("Leyendo el valor del disco…", window, cx);
+                    true
+                }
+                None => {
+                    inspector.clear("Elige una celda.", window, cx);
+                    false
+                }
+            })
+        });
+        cx.notify();
     }
 
     /// Pregunta dónde guardar el resultado que se ve.
@@ -631,6 +717,22 @@ impl QueryView {
         )
     }
 
+    fn render_rows(&self) -> gpui_kit::AnyElement {
+        let table = DataTable::new(&self.table).bordered(false);
+        match &self.inspector {
+            None => table.into_any_element(),
+            Some((inspector, _)) => h_resizable("inspected")
+                .child(resizable_panel().child(table))
+                .child(
+                    resizable_panel()
+                        .size(px(380.))
+                        .size_range(px(160.)..px(1200.))
+                        .child(inspector.clone()),
+                )
+                .into_any_element(),
+        }
+    }
+
     /// Avance o final de la última exportación.
     fn render_export(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let exporting = self.exporting.as_ref();
@@ -778,12 +880,7 @@ impl Render for QueryView {
                                     )
                                     .children(self.render_pending(cx))
                                     .children(self.render_results(cx))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .child(DataTable::new(&self.table).bordered(false)),
-                                    ),
+                                    .child(div().flex_1().min_h_0().child(self.render_rows())),
                             ),
                         ),
                 ),
@@ -838,6 +935,17 @@ impl Render for QueryView {
                         div()
                             .flex()
                             .flex_shrink_0()
+                            .child(
+                                Button::new("inspect")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Inspector")
+                                    .tooltip("Ver entera la celda elegida. También con doble clic")
+                                    .selected(self.inspector.is_some())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.toggle_inspector(window, cx);
+                                    })),
+                            )
                             .child(export("export-csv", "Exportar CSV", FileFormat::Csv))
                             .child(export("export-json", "Exportar JSON", FileFormat::Json))
                     }))
