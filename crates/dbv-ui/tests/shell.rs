@@ -9,8 +9,8 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, SessionState, Stage,
+        Target, TestReport, TunnelAuth,
     },
     edit::ChangeSql,
     error::{DbError, ErrorKind},
@@ -90,10 +90,10 @@ struct Stores {
 }
 
 fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
-    open_engine(cx, MockConnector::new(Profile::Relational))
+    open_with(cx, MockConnector::new(Profile::Relational))
 }
 
-fn open_engine(cx: &mut TestAppContext, engine: MockConnector) -> (Fixture<'_>, Stores) {
+fn open_with(cx: &mut TestAppContext, engine: MockConnector) -> (Fixture<'_>, Stores) {
     let stores = Stores {
         workspace: Arc::new(Workspace::in_memory()),
         secrets: Arc::default(),
@@ -437,6 +437,28 @@ fn the_definition_opens_in_its_own_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn routines_and_triggers_open_their_code(cx: &mut TestAppContext) {
+    let engine = MockConnector::new(Profile::Relational)
+        .with_tables(1)
+        .with_program(ProgramKind::Function, "total()", "integer")
+        .with_program(ProgramKind::Trigger, "avisar", "after insert");
+    let (mut f, _stores) = open_with(cx, engine);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("la carpeta", |f| f.shows("Funciones, 1"));
+    f.click(("node", 2_usize));
+    f.wait("la función", |f| f.shows("total(), función integer"));
+    f.click(("source", 3_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de total()"));
+    f.click(("node", 1_usize));
+    f.wait("el disparador", |f| {
+        f.shows("avisar, disparador after insert")
+    });
+    f.click(("source", 5_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de avisar"));
+}
+
+#[gpui_kit::test]
 fn past_queries_are_found_and_opened_again(cx: &mut TestAppContext) {
     let (mut f, _stores) = open(cx);
     enter(&mut f);
@@ -703,7 +725,7 @@ fn choose(
 fn rows_are_imported_into_a_table(cx: &mut TestAppContext) {
     // La única que el motor simulado sabe describir.
     let engine = MockConnector::new(Profile::Relational).with_table("tabla", &["id"], &[]);
-    let (mut f, _) = open_engine(cx, engine);
+    let (mut f, _) = open_with(cx, engine);
     enter(&mut f);
     f.wait("los esquemas", |f| f.exists(("node", 0_usize)));
     f.click(("node", 0_usize));

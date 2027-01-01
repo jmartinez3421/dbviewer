@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     capabilities::{Capabilities, Syntax},
     edit::{ChangeSql, Table},
-    error::DbError,
+    error::{DbError, ErrorKind},
     page::Page,
     value::{Column, LogicalType},
 };
@@ -204,6 +204,27 @@ pub trait Session: Send {
     /// Texto que crea el objeto, o lo más parecido que ofrezca el motor.
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>>;
 
+    /// Funciones y procedimientos guardados en un contenedor, por nombre.
+    fn routines<'a>(&'a mut self, _parent: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Disparadores de un objeto, por nombre.
+    fn triggers<'a>(&'a mut self, _object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Texto que crea un programa. Su ruta es la de donde se listó, más su nombre.
+    fn source<'a>(
+        &'a mut self,
+        _kind: ProgramKind,
+        _path: &'a [String],
+    ) -> BoxFuture<'a, DbResult<String>> {
+        let message = "Este motor no guarda funciones, procedimientos ni disparadores.";
+        let error = DbError::new(ErrorKind::Unsupported, message, self.state());
+        Box::pin(async { Err(error) })
+    }
+
     /// Cierra de forma ordenada. Descartar la sesión también libera la conexión,
     /// pero sin despedirse del servidor.
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
@@ -345,6 +366,26 @@ pub enum KeyKind {
     Unique,
     Foreign,
     Index,
+}
+
+/// Código guardado en el servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// No se repite entre los de su clase. Si el motor admite varios con el mismo nombre,
+    /// incluye los parámetros que los distinguen.
+    pub name: String,
+    pub kind: ProgramKind,
+    /// Parámetros, resultado o momento en que se ejecuta, como los escribe el motor.
+    pub detail: String,
+    /// Un disparador puede existir y no ejecutarse.
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProgramKind {
+    Function,
+    Procedure,
+    Trigger,
 }
 
 #[cfg(test)]

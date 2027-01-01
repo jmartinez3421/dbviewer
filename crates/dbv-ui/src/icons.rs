@@ -11,7 +11,21 @@ use gpui_kit::{
 icon_assets!(
     Own,
     [
-        Code, Database, FileUp, Files, KeyRound, Link, ListTree, Table, Table2, Undo2, Upload, X
+        Code,
+        Database,
+        FileUp,
+        Files,
+        KeyRound,
+        Link,
+        ListTree,
+        SquareFunction,
+        SquareTerminal,
+        Table,
+        Table2,
+        Undo2,
+        Upload,
+        X,
+        Zap,
     ]
 );
 
@@ -54,11 +68,14 @@ mod tests {
             IconName::ListTree,
             IconName::Plus,
             IconName::RefreshCw,
+            IconName::SquareFunction,
+            IconName::SquareTerminal,
             IconName::Table,
             IconName::Table2,
             IconName::Undo2,
             IconName::Upload,
             IconName::X,
+            IconName::Zap,
         ] {
             let path = icon.path();
             assert!(matches!(Icons.load(&path), Ok(Some(_))), "{path}");

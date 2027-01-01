@@ -6,7 +6,7 @@ use dbv_app::{
     complete::Completer,
     explorer::{Content, Explorer, Path, Row},
 };
-use dbv_core::connector::{DbResult, KeyKind, ObjectKind};
+use dbv_core::connector::{DbResult, KeyKind, ObjectKind, Program, ProgramKind};
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
@@ -108,8 +108,12 @@ impl ExplorerView {
         }
     }
 
-    fn define(&mut self, path: Path, cx: &mut Context<Self>) {
-        let definition = self.explorer.definition(&path);
+    /// Lee el DDL de un objeto o, si se indica su clase, de un programa.
+    fn define(&mut self, path: Path, program: Option<ProgramKind>, cx: &mut Context<Self>) {
+        let definition = match program {
+            Some(kind) => self.explorer.source(&path, kind),
+            None => self.explorer.definition(&path),
+        };
         self.defining = Some(cx.spawn(async move |view, cx| {
             let definition = definition.await;
             let _ = view.update(cx, |_, cx| {
@@ -173,7 +177,7 @@ impl ExplorerView {
                                     .tooltip("Ver el DDL")
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         cx.stop_propagation();
-                                        view.define(definition.clone(), cx);
+                                        view.define(definition.clone(), None, cx);
                                     })),
                             )
                         },
@@ -247,6 +251,75 @@ impl ExplorerView {
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
                     .into_any_element()
             }
+            Content::Folder { kind, count, open } => {
+                let (path, open) = (row.path.clone(), *open);
+                let name = match kind {
+                    ProgramKind::Function => "Funciones",
+                    ProgramKind::Procedure => "Procedimientos",
+                    ProgramKind::Trigger => "Disparadores",
+                };
+                let arrow = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                line.aria_label(SharedString::from(format!("{name}, {count}")))
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .hover(|line| line.bg(hover))
+                    .on_click(cx.listener(move |view, _, _, _| view.explorer.toggle(&path)))
+                    .child(Icon::new(arrow).xsmall().text_color(muted))
+                    .child(Icon::new(program_icon(*kind)).xsmall().text_color(muted))
+                    .child(name)
+                    .child(div().text_color(muted).child(count.to_string()))
+                    .into_any_element()
+            }
+            Content::Program(program) => {
+                let Program { name, kind, .. } = program;
+                let (kind, text) = (*kind, SharedString::from(describe_program(program)));
+                let (path, same) = (row.path.clone(), row.path.clone());
+                line.aria_label(text.clone())
+                    .hover(|line| line.bg(hover))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            view.define(path.clone(), Some(kind), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .child(Icon::new(program_icon(kind)).xsmall().text_color(muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.7))
+                            .truncate()
+                            .when(!program.enabled, |name| name.text_color(muted))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(muted)
+                            .child(program_detail(program)),
+                    )
+                    .child(
+                        Button::new(("source", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Code)
+                            .tooltip("Ver el DDL")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.define(same.clone(), Some(kind), cx);
+                            })),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .into_any_element()
+            }
             Content::Loading => line
                 .aria_label("Cargando")
                 .text_color(muted)
@@ -285,6 +358,31 @@ fn describe_key(kind: KeyKind) -> &'static str {
         KeyKind::Unique => "clave única",
         KeyKind::Foreign => "clave ajena",
         KeyKind::Index => "índice",
+    }
+}
+
+fn program_detail(program: &Program) -> String {
+    match program.enabled {
+        true => program.detail.clone(),
+        false => format!("desactivado, {}", program.detail),
+    }
+}
+
+fn describe_program(program: &Program) -> String {
+    let kind = match program.kind {
+        ProgramKind::Function => "función",
+        ProgramKind::Procedure => "procedimiento",
+        ProgramKind::Trigger => "disparador",
+    };
+    let text = format!("{}, {kind} {}", program.name, program_detail(program));
+    text.trim_end().to_owned()
+}
+
+fn program_icon(kind: ProgramKind) -> IconName {
+    match kind {
+        ProgramKind::Function => IconName::SquareFunction,
+        ProgramKind::Procedure => IconName::SquareTerminal,
+        ProgramKind::Trigger => IconName::Zap,
     }
 }
 
