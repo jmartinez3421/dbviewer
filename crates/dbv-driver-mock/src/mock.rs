@@ -34,6 +34,7 @@ pub enum Profile {
 /// | --- | --- |
 /// | `rows N` | Devuelve N filas, o N documentos de forma variable |
 /// | `sleep MS` | Tarda MS milisegundos y termina sin filas |
+/// | `stuck` | No responde nunca, ni siquiera al cancelar |
 /// | `write` | Afecta a una fila |
 /// | `die` | Corta la conexión |
 ///
@@ -242,6 +243,7 @@ impl Session for MockSession {
                 step: match command {
                     Command::Rows(total) => Step::Start { total },
                     Command::Sleep(time) => Step::Sleep(tokio::time::Instant::now() + time),
+                    Command::Stuck => Step::Stuck,
                     Command::Write => Step::Done { affected: Some(1) },
                     Command::Die => Step::Die,
                 },
@@ -342,6 +344,7 @@ impl Session for MockSession {
 enum Command {
     Rows(u64),
     Sleep(Duration),
+    Stuck,
     Write,
     Die,
 }
@@ -352,6 +355,7 @@ impl Command {
         match words[..] {
             ["rows", n] => n.parse().ok().map(Self::Rows),
             ["sleep", ms] => ms.parse().ok().map(Duration::from_millis).map(Self::Sleep),
+            ["stuck"] => Some(Self::Stuck),
             ["write"] => Some(Self::Write),
             ["die"] => Some(Self::Die),
             _ => None,
@@ -363,6 +367,7 @@ enum Step {
     Start { total: u64 },
     Rows { sent: u64, total: u64 },
     Sleep(tokio::time::Instant),
+    Stuck,
     Die,
     Done { affected: Option<u64> },
     Finished,
@@ -384,6 +389,7 @@ impl MockStream<'_> {
                 self.step = Step::Finished;
                 Ok(done(None, &mut self.step))
             }
+            Step::Stuck => std::future::pending().await,
             Step::Start { total } => {
                 self.step = Step::Rows { sent: 0, total };
                 Ok(StreamEvent::SetStart {
@@ -429,7 +435,7 @@ impl ResultStream for MockStream<'_> {
     fn next(&mut self, demand: Demand) -> BoxFuture<'_, DbResult<StreamEvent>> {
         Box::pin(async move {
             let cancelled = self.cancelled.clone();
-            if matches!(self.step, Step::Finished) {
+            if matches!(self.step, Step::Finished | Step::Stuck) {
                 return self.advance(demand).await;
             }
             tokio::select! {

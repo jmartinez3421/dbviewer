@@ -1,37 +1,70 @@
-//! Interfaz GPUI y raíz de composición.
+//! Raíz de composición.
+//!
+//! `dbv-ui [motor://usuario@servidor:puerto/base]`, con la contraseña en
+//! `DBV_PASSWORD`. Sin dirección usa el motor simulado.
 
-use dbv_app as _;
-use dbv_core as _;
-use dbv_driver_mock as _;
-use dbv_driver_mysql as _;
-use dbv_driver_postgres as _;
-use dbv_sql as _;
-use dbv_storage as _;
-use dbv_transport as _;
-use gpui_kit::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, TaskExt as _,
-    Window, WindowOptions, div,
+use std::{process::ExitCode, sync::Arc};
+
+use dbv_app::tab::Tab;
+use dbv_core::{
+    connector::{Credentials, Target},
+    results::{Limits, ResultStore},
 };
+use dbv_driver_mock::{MockConnector, Profile};
+use dbv_sql as _;
+use dbv_storage::spill::EncryptedSpills;
+use dbv_transport as _;
+use dbv_ui::{
+    connection::{self, Connection},
+    query::{self, QueryView},
+};
+use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions};
 
-struct Shell;
-
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child("DBViewer")
+fn connection() -> Result<Connection, String> {
+    match std::env::args().nth(1) {
+        Some(address) => {
+            let password = std::env::var("DBV_PASSWORD").unwrap_or_default();
+            connection::parse(&address, &password)
+        }
+        None => Ok(Connection {
+            connector: Arc::new(MockConnector::new(Profile::Relational)),
+            target: Target::default(),
+            credentials: Credentials::default(),
+        }),
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
+    let connection = match connection() {
+        Ok(connection) => connection,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("no se pudieron crear los hilos");
+    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
+    let store = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
+    let text = match connection.connector.id() {
+        "mock" => "rows 1000000",
+        _ => "select 1",
+    };
+    let tab = Tab::open(
+        runtime.handle(),
+        connection.connector,
+        connection.target,
+        connection.credentials,
+        store,
+    );
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Shell))
-                .detach_and_log_err(cx);
+            query::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| QueryView::new(tab, text, window, cx))
+            })
+            .detach_and_log_err(cx);
         });
+    ExitCode::SUCCESS
 }

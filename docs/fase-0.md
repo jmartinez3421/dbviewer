@@ -149,3 +149,22 @@ El cliente oficial `mysql` tarda 3,2 s en la misma lectura.
 - mysql_async permite varias sentencias en un mismo envío. Separarlas será tarea del editor.
 - `~/.ssh/config`, los saltos entre varios servidores SSH y los certificados SSH.
 - La autenticación SSH con contraseña no tiene prueba automática. El agente se probó a mano.
+
+## Recorrido completo
+
+Una pestaña va del botón de ejecutar a la tabla, pasando por el coordinador (`crates/dbv-app`), el conector y el almacén. Las pruebas de `crates/dbv-ui/tests` pulsan los botones y comprueban lo que se ve, con el conector simulado. Además se probó a mano en Linux con PostgreSQL y MySQL reales: leer, desplazarse, cancelar, ejecutar otra consulta y ver un error.
+
+### Cómo queda
+
+1. **Una tarea por pestaña es la única dueña de la sesión.** La interfaz le manda órdenes que nunca esperan y lee una instantánea del estado.
+2. **Se lee hasta 1 000 filas por delante de lo visible** y ahí la lectura se detiene hasta que alguien se desplaza.
+3. **Cancelar se ve en el acto.** Si el servidor no lo confirma en 5 segundos, se cierra la conexión y se avisa.
+4. **Una conexión perdida se abre de nuevo con la siguiente consulta**, nunca repitiendo la anterior.
+5. **Las filas visibles que pasaron a disco se recuperan solas.** Solo se atiende a la última posición, así que un desplazamiento rápido no acumula lecturas.
+
+### Pendiente
+
+- Ejecutar otra consulta con una lectura en pausa la descarta. Fuera de una transacción, eso deshace lo que esa sentencia hubiera escrito, por ejemplo un `update … returning` largo. Hay que avisar antes cuando la sentencia pueda escribir.
+- Una lectura en pausa mantiene la consulta abierta en el servidor.
+- Solo se muestra el primer resultado de cada ejecución.
+- La tabla aún se posiciona por píxeles absolutos, con la pérdida de precisión descrita arriba.

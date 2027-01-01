@@ -12,3 +12,9 @@ workspace = true
 [dependencies]
 dbv-core.workspace = true
 dbv-sql.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+dbv-driver-mock.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

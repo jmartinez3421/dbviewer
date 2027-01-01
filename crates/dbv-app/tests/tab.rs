@@ -1,0 +1,346 @@
+//! Comportamiento de una pestaña contra el conector simulado.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
+use dbv_core::{
+    connector::{
+        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
+        TestReport,
+    },
+    error::ErrorKind,
+    page::{Page, ValueRef},
+    results::{
+        Cell, Limits, ResultStore, Spill, SpillFactory, SpillRef, Status, StoreError, Window,
+    },
+};
+use dbv_driver_mock::{MockConnector, Profile};
+use tokio::{runtime::Handle, time::timeout};
+
+/// Cuenta cuántas veces se abre una conexión.
+struct Counting {
+    inner: MockConnector,
+    opened: AtomicUsize,
+}
+
+impl Connector for Counting {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
+        self.inner.test(t, c)
+    }
+
+    fn open<'a>(
+        &'a self,
+        target: &'a Target,
+        credentials: &'a Credentials,
+    ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        self.inner.open(target, credentials)
+    }
+}
+
+/// Disco en memoria. Si está lleno, rechaza todas las páginas.
+#[derive(Clone, Copy)]
+struct FakeDisk {
+    full: bool,
+}
+
+struct FakeSpill(bool, Mutex<Vec<Page>>);
+
+impl SpillFactory for FakeDisk {
+    fn create(&self) -> Result<Box<dyn Spill>, StoreError> {
+        Ok(Box::new(FakeSpill(self.full, Mutex::default())))
+    }
+}
+
+impl Spill for FakeSpill {
+    fn write(&self, page: &Page) -> Result<SpillRef, StoreError> {
+        if self.0 {
+            return Err(StoreError::DiskLimit);
+        }
+        let mut pages = self.1.lock().unwrap();
+        pages.push(page.clone());
+        let offset = pages.len() as u64 - 1;
+        Ok(SpillRef { offset, len: 1 })
+    }
+
+    fn read(&self, at: SpillRef) -> Result<Page, StoreError> {
+        Ok(self.1.lock().unwrap()[at.offset as usize].clone())
+    }
+}
+
+struct Fixture {
+    tab: Tab,
+    connector: Arc<Counting>,
+}
+
+fn open_with(inner: MockConnector, limits: Limits, disk: FakeDisk) -> Fixture {
+    let connector = Arc::new(Counting {
+        inner,
+        opened: AtomicUsize::new(0),
+    });
+    let tab = Tab::open(
+        &Handle::current(),
+        connector.clone(),
+        Target::default(),
+        Credentials::default(),
+        Arc::new(ResultStore::new(limits, Box::new(disk))),
+    );
+    Fixture { tab, connector }
+}
+
+fn mock() -> MockConnector {
+    MockConnector::new(Profile::Relational)
+}
+
+fn open() -> Fixture {
+    open_with(mock(), Limits::default(), FakeDisk { full: false })
+}
+
+impl Fixture {
+    fn run(&self, text: &str) {
+        assert!(self.tab.run(text));
+    }
+
+    fn opened(&self) -> usize {
+        self.connector.opened.load(Ordering::Relaxed)
+    }
+
+    async fn until(&self, condition: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let mut changes = self.tab.changes();
+        let found = timeout(Duration::from_secs(60), changes.wait_for(|s| condition(s))).await;
+        let Ok(found) = found else {
+            panic!("no llegó; fase actual: {:?}", self.tab.snapshot().phase);
+        };
+        found.unwrap().clone()
+    }
+
+    async fn finished(&self) -> (Snapshot, Outcome) {
+        let snapshot = self
+            .until(|snapshot| matches!(snapshot.phase, Phase::Finished(_)))
+            .await;
+        let Phase::Finished(outcome) = snapshot.phase.clone() else {
+            unreachable!()
+        };
+        (snapshot, outcome)
+    }
+
+    async fn paused(&self) -> Snapshot {
+        self.until(|snapshot| snapshot.phase == Phase::Paused).await
+    }
+}
+
+fn window(snapshot: &Snapshot) -> Window {
+    snapshot.results[0].view(0..1)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_result_is_read_to_the_end() {
+    let f = open();
+    f.run("rows 10");
+    let (snapshot, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Done { affected: None, .. }));
+    assert_eq!(snapshot.session, Some(SessionState::Ready));
+    assert_eq!(window(&snapshot).total_rows, 10);
+    assert_eq!(window(&snapshot).status, Status::Complete);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_result_is_read_as_it_is_shown() {
+    let f = open();
+    f.run("rows 100000");
+    let first = window(&f.paused().await);
+    assert!((500..5_000).contains(&first.total_rows));
+    assert_eq!(first.status, Status::Paused);
+
+    f.tab.show(0, 20_000..20_060);
+    let more = f
+        .until(|s| s.phase == Phase::Paused && window(s).total_rows > 20_060)
+        .await;
+    assert!(window(&more).total_rows < 25_000);
+
+    f.tab.show(0, 99_000..u64::MAX);
+    let (all, _) = f.finished().await;
+    assert_eq!(window(&all).total_rows, 100_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_shows_at_once_and_keeps_the_session() {
+    let f = open();
+    f.run("sleep 600000");
+    f.until(|s| s.phase == Phase::Running).await;
+    f.tab.cancel();
+    assert_eq!(f.tab.snapshot().phase, Phase::Cancelling);
+    assert_eq!(f.finished().await.1, Outcome::Cancelled);
+
+    f.run("rows 1");
+    assert!(matches!(f.finished().await.1, Outcome::Done { .. }));
+    assert_eq!(f.opened(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_right_after_running_is_not_lost() {
+    let f = open();
+    f.run("rows 1");
+    f.finished().await;
+    for _ in 0..50 {
+        f.run("sleep 600000");
+        f.tab.cancel();
+        assert_eq!(f.finished().await.1, Outcome::Cancelled);
+    }
+    assert_eq!(f.opened(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_paused_read_keeps_its_rows() {
+    let f = open();
+    f.run("rows 100000");
+    let rows = window(&f.paused().await).total_rows;
+    f.tab.cancel();
+    let (snapshot, outcome) = f.finished().await;
+    assert_eq!(outcome, Outcome::Cancelled);
+    // Puede quedar alguna página ya enviada.
+    assert!((rows..rows + 1_000).contains(&window(&snapshot).total_rows));
+    assert!(matches!(window(&snapshot).status, Status::Partial(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_while_connecting_gives_up() {
+    let slow = mock().with_latency(Duration::from_secs(3600));
+    let f = open_with(slow, Limits::default(), FakeDisk { full: false });
+    f.run("rows 1");
+    f.until(|s| s.phase == Phase::Connecting).await;
+    f.tab.cancel();
+    assert_eq!(f.finished().await.1, Outcome::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ignores_the_cancel_loses_the_session() {
+    let f = open();
+    f.run("stuck");
+    f.until(|s| s.phase == Phase::Running).await;
+    f.tab.cancel();
+    let (snapshot, outcome) = f.finished().await;
+    assert_eq!(outcome, Outcome::Cancelled);
+    assert_eq!(snapshot.session, Some(SessionState::Lost));
+    assert_eq!(snapshot.notices.len(), 1);
+
+    f.run("rows 1");
+    f.finished().await;
+    assert_eq!(f.opened(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_does_not_prevent_the_next_run() {
+    let f = open();
+    f.run("nada");
+    let (_, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::Syntax));
+    f.run("write");
+    let (_, outcome) = f.finished().await;
+    assert!(matches!(
+        outcome,
+        Outcome::Done {
+            affected: Some(1),
+            ..
+        }
+    ));
+    assert_eq!(f.opened(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_is_reopened_by_the_next_run() {
+    let f = open();
+    f.run("die");
+    let (snapshot, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::ConnectionLost));
+    assert_eq!(snapshot.session, Some(SessionState::Lost));
+    f.run("rows 1");
+    assert!(matches!(f.finished().await.1, Outcome::Done { .. }));
+    assert_eq!(f.opened(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_connection_is_reported() {
+    let failing = mock().failing_at(Stage::Network);
+    let f = open_with(failing, Limits::default(), FakeDisk { full: false });
+    f.run("rows 1");
+    let (snapshot, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::Connect(Stage::Network)));
+    assert_eq!(snapshot.session, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_paused_read_can_be_replaced() {
+    let f = open();
+    f.run("sleep 1000");
+    assert!(!f.tab.run("rows 1"));
+    f.finished().await;
+
+    f.run("rows 100000");
+    f.paused().await;
+    f.run("rows 3");
+    let (snapshot, _) = f.finished().await;
+    assert_eq!(snapshot.results.len(), 1);
+    assert_eq!(window(&snapshot).total_rows, 3);
+    assert_eq!(f.opened(), 1);
+}
+
+const SMALL: Limits = Limits {
+    per_result: 100_000,
+    total: 1_000_000,
+};
+
+#[tokio::test(start_paused = true)]
+async fn rows_on_disk_come_back_when_shown() {
+    let f = open_with(mock(), SMALL, FakeDisk { full: false });
+    f.run("rows 20000");
+    f.tab.show(0, 0..20_000);
+    let (snapshot, _) = f.finished().await;
+    let set = &snapshot.results[0];
+    assert!(set.memory() <= SMALL.per_result);
+    assert_eq!(set.view(100..101).get(100, 0), Some(Cell::Pending));
+
+    f.tab.show(0, 100..101);
+    let id = Cell::Loaded(ValueRef::UInt(100));
+    f.until(|s| s.results[0].view(100..101).get(100, 0) == Some(id))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_disk_stops_the_read() {
+    let f = open_with(mock(), SMALL, FakeDisk { full: true });
+    f.run("rows 100000");
+    f.tab.show(0, 0..100_000);
+    let (snapshot, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Stopped(_)));
+    assert!(matches!(window(&snapshot).status, Status::Partial(_)));
+    f.run("rows 1");
+    assert!(matches!(f.finished().await.1, Outcome::Done { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_the_tab_ends_its_work() {
+    for text in ["sleep 600000", "rows 100000"] {
+        let f = open();
+        f.run(text);
+        f.until(|s| matches!(s.phase, Phase::Running | Phase::Paused))
+            .await;
+        drop(f.tab);
+        let released = async {
+            while Arc::strong_count(&f.connector) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(1), released).await.unwrap();
+    }
+}

@@ -14,11 +14,14 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en la fase 0
 
 | Comando | Qué hace |
 | --- | --- |
-| `cargo run -p dbv-ui` | Abre la aplicación, por ahora una ventana vacía |
+| `cargo run -p dbv-ui` | Abre la aplicación con un motor simulado, que entiende órdenes como `rows 1000000` |
+| `cargo run -p dbv-ui -- postgres://usuario@servidor/base` | La abre contra un servidor real, también con `mysql://` |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |
 | `cargo run --release -p spike-grid` | Abre la prueba de la tabla con un millón de filas |
 | `cargo run --release -p spike-grid -- --bench` | Mide esa tabla; tarda alrededor de un minuto |
+
+La contraseña se lee de la variable `DBV_PASSWORD`. Para un servidor local sin certificado, añade `?tls=disable` a la dirección.
 
 ## Estructura
 

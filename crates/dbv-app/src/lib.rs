@@ -1,3 +1,5 @@
 //! Coordinador: comandos, estado por pestaña e instantáneas.
-use dbv_core as _;
+
+pub mod tab;
+
 use dbv_sql as _;

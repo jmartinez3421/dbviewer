@@ -19,3 +19,9 @@ dbv-sql.workspace = true
 dbv-storage.workspace = true
 dbv-transport.workspace = true
 gpui-kit.workspace = true
+percent-encoding.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+url.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
