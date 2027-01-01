@@ -6,6 +6,7 @@ use dbv_core::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
     },
+    edit::ChangeSql,
     error::{DbError, ErrorKind},
 };
 use dbv_transport::route::Route;
@@ -13,6 +14,7 @@ use mysql_async::{Conn, OptsBuilder, SslOpts};
 use rustls::crypto::aws_lc_rs;
 
 use crate::{
+    edit::MyChanges,
     error::translate_startup,
     session::{MySession, quote},
 };
@@ -32,6 +34,10 @@ impl Connector for MySqlConnector {
     fn preview(&self, object: &[String]) -> String {
         let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
         format!("select * from {}", path.join("."))
+    }
+
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        Some(&MyChanges)
     }
 
     fn namespace(&self, target: &Target) -> Vec<String> {
@@ -136,6 +142,9 @@ impl Access {
                 .pass(Some(credentials.password.expose()))
                 .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
                 .ssl_opts(tls)
+                // Un `update` cuenta las filas que encuentra, aunque ya tuvieran ese valor,
+                // como en los demás motores.
+                .client_found_rows(true)
                 // Por defecto, al ver una dirección local se pasaría al socket del
                 // MySQL de esta máquina, que con un túnel no es el servidor pedido.
                 .prefer_socket(false),

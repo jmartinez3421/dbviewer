@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas y ejecuta consultas y scripts en varias pestañas, con autocompletado, formato, historial, transacciones manuales y exportación a CSV y JSON.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con autocompletado, formato, historial, transacciones manuales y exportación a CSV y JSON.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -32,6 +32,15 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 - El historial de consultas está en el mismo archivo que las conexiones, sin cifrar. Las sentencias que definen contraseñas, como `create role … password`, no se apuntan, pero sí cualquier otro dato que escribas en el SQL. Se puede desactivar al editar la conexión.
 - El texto de las pestañas se guarda ahí mientras escribes, con la misma excepción para las contraseñas. Una pestaña cerrada se puede recuperar durante 7 días.
 - Fuera de macOS las contraseñas no se guardan: hay que desmarcar la casilla y se piden al abrir.
+
+## Editar filas
+
+Una consulta sobre una sola tabla se puede editar si el resultado incluye su clave primaria, o una clave única sin nulos. Si no se puede, la aplicación dice por qué.
+
+- Doble clic, `Intro` o `F2` editan la celda; `Tab` pasa a la siguiente y `Cmd+Z` deshace.
+- Nada se escribe en la base hasta que pulsas «Revisar cambios», ves el SQL y lo aplicas. Ese SQL es exactamente el que se ejecuta.
+- Se aplican todos los cambios o ninguno. Si alguien tocó una de las filas desde que se leyó, no se escribe nada y se señala cuál.
+- En modo manual, los cambios quedan en tu transacción hasta que la confirmes.
 
 ## Estructura
 

@@ -9,6 +9,7 @@ use dbv_core::{
         BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
         Request, ResultStream, Session, SessionState, Transaction,
     },
+    edit::Table,
     error::{DbError, ErrorKind},
 };
 use mysql_async::{Conn, Error, Row, consts::StatusFlags, prelude::Queryable};
@@ -17,6 +18,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use crate::{
     cancel::{Control, MyCanceller},
     connect::Access,
+    edit,
     error::translate,
     stream, values,
 };
@@ -150,7 +152,11 @@ impl MySession {
             .unwrap_or_else(|_| Err(DbError::connection_lost()))
     }
 
-    async fn rows(&mut self, text: &str, parameters: Vec<String>) -> DbResult<Vec<[String; 3]>> {
+    pub(crate) async fn rows(
+        &mut self,
+        text: &str,
+        parameters: Vec<String>,
+    ) -> DbResult<Vec<[String; 3]>> {
         self.call(text.to_owned(), |conn, text| {
             Box::pin(async move {
                 let rows: Vec<(String, String, String)> = conn.exec(text, parameters).await?;
@@ -306,6 +312,10 @@ impl Session for MySession {
             keys.sort_by_key(|key| key.kind);
             Ok(keys)
         })
+    }
+
+    fn table<'a>(&'a mut self, origin: &'a [String]) -> BoxFuture<'a, DbResult<Table>> {
+        Box::pin(edit::table(self, origin))
     }
 
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {

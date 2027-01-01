@@ -14,6 +14,7 @@ use dbv_core::{
         Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
         Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
+    edit::{Change, NewValue, statement},
     error::{DbError, ErrorKind},
     page::ValueRef,
     value::{Column, LogicalType, TemporalKind, Value},
@@ -650,4 +651,111 @@ async fn a_late_failure_is_not_taken_for_a_commit() {
     assert_eq!(error.session, SessionState::FailedTransaction);
     let state = session.transaction(Transaction::Rollback).await;
     assert_eq!(state, Ok(SessionState::Ready));
+}
+
+async fn one(session: &mut dyn Session, text: &str) -> Output {
+    let output = run(session, text).await;
+    output.unwrap_or_else(|error| panic!("{text}: {error}"))
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn rows_are_changed_from_a_result() {
+    let mut session = open().await;
+    let s = &mut *session;
+    let sql = PostgresConnector.change_sql().unwrap();
+    for text in [
+        "create extension if not exists citext",
+        "create schema if not exists dbv_editar",
+        "drop table if exists dbv_editar.\"Mi 'tabla'\" cascade",
+        "create table dbv_editar.\"Mi 'tabla'\" (
+            id uuid primary key, n int8, d numeric(10, 2), f real, g float8, b bool, t text,
+            c char(5), y bytea, j json, jb jsonb, a int[], ts timestamptz, i interval,
+            x citext, r int4range, p point, calc int generated always as (1) stored)",
+    ] {
+        one(s, text).await;
+    }
+    one(
+        s,
+        r#"insert into dbv_editar."Mi 'tabla'" values ('6f1c1f5e-1c2f-4a58-9d3b-0c6a5b1f0a11', 5,
+            1.50, 0.1, 1e300, true, E'it''s \\ \n ñ', 'ab', '\x00ff', '{"a":  1}', '{"b": 1}',
+            '{1,2}', '2026-01-02 03:04:05.678+00', '1 day 02:00', 'Hola', '[1,5)', '(1,2)')"#,
+    )
+    .await;
+    let select = r#"select * from dbv_editar."Mi 'tabla'""#;
+    let output = one(s, select).await;
+    let origin = output.columns[0].origin.clone().unwrap();
+    let table = s.table(&origin.table).await.unwrap();
+    assert_eq!(table.path, ["dbv_editar", "Mi 'tabla'"]);
+    assert_eq!(table.keys, [[0]]);
+    assert!(!table.columns[17].writable && table.columns[1].writable);
+    let ids = output
+        .columns
+        .iter()
+        .map(|c| &c.origin.as_ref().unwrap().column);
+    assert!(ids.eq(table.columns.iter().map(|column| &column.id)));
+
+    // Cada valor leído se vuelve a encontrar.
+    let before: Vec<_> = output.rows[0].iter().cloned().enumerate().collect();
+    let key = vec![before[0].clone()];
+    let after = [
+        (1, NewValue::Text("-7".into())),
+        (6, NewValue::Text(r"a\'b".into())),
+        (8, NewValue::Text("0x01".into())),
+        (11, NewValue::Text("{3}".into())),
+        (12, NewValue::Null),
+        (9, NewValue::Default),
+    ];
+    let update = Change::Update {
+        key: key.clone(),
+        before: before.clone(),
+        after: after.into(),
+    };
+    let update = statement(sql, &table, &update).unwrap();
+    assert_eq!(one(s, &update).await.affected, Some(1), "{update}");
+    assert_eq!(one(s, &update).await.affected, Some(0), "ya cambió");
+    let output = one(s, select).await;
+    let row = &output.rows[0];
+    assert_eq!(row[1], Value::Int(-7));
+    assert_eq!(row[6], Value::Text(r"a\'b".into()));
+    assert_eq!(row[8], Value::Bytes(vec![1]));
+    assert_eq!((&row[9], &row[12]), (&Value::Null, &Value::Null));
+
+    let before = row.iter().cloned().enumerate().collect();
+    let delete = statement(sql, &table, &Change::Delete { key, before }).unwrap();
+    assert_eq!(one(s, &delete).await.affected, Some(1), "{delete}");
+    let id = NewValue::Text("6f1c1f5e-1c2f-4a58-9d3b-0c6a5b1f0a12".into());
+    let insert = Change::Insert {
+        values: vec![(0, id)],
+    };
+    let insert = statement(sql, &table, &insert).unwrap();
+    assert_eq!(one(s, &insert).await.affected, Some(1));
+    one(s, "drop schema dbv_editar cascade").await;
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn only_tables_with_a_safe_key_can_be_edited() {
+    let mut session = open().await;
+    let s = &mut *session;
+    for text in [
+        "create temp table claves (a int, b int not null, c int not null, d int not null)",
+        "create unique index on claves (a)",
+        "create unique index on claves (b) where b > 0",
+        "create unique index on claves ((c + 1))",
+        "create unique index on claves (d, c) include (a)",
+        "create temp view vista as select * from claves",
+    ] {
+        one(s, text).await;
+    }
+    let output = one(s, "select d, a + 1 from claves").await;
+    assert!(output.columns[1].origin.is_none());
+    let origin = output.columns[0].origin.clone().unwrap();
+    assert_eq!(s.table(&origin.table).await.unwrap().keys, [[3, 2]]);
+    let output = one(s, "select * from vista").await;
+    let origin = output.columns[0].origin.clone().unwrap();
+    let error = s.table(&origin.table).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    let error = s.table(&["1".to_owned()]).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
 }

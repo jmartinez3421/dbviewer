@@ -93,9 +93,10 @@ pub struct Column {
     pub origin: Option<ColumnOrigin>,
 }
 
+/// De dónde sale una columna, con los identificadores que use el motor. Solo los entiende
+/// [`Session::table`](crate::connector::Session::table).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnOrigin {
-    /// Ruta de la tabla, de fuera hacia dentro: catálogo, esquema, tabla.
     pub table: Vec<String>,
     pub column: String,
 }

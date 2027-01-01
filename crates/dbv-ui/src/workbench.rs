@@ -320,10 +320,13 @@ impl Workbench {
         }
     }
 
-    /// Cerrar eso revertiría alguna transacción.
+    /// Cerrar eso revertiría alguna transacción o perdería cambios de una tabla.
     fn any_open(&self, closing: Closing, cx: &App) -> bool {
         let mut closed = self.closed_by(closing).iter();
-        closed.any(|tab| tab.query.read(cx).in_transaction())
+        closed.any(|tab| {
+            let query = tab.query.read(cx);
+            query.in_transaction() || query.has_changes(cx)
+        })
     }
 
     /// Confirma las transacciones de lo que se va a cerrar y después lo cierra. Si
@@ -412,10 +415,24 @@ impl Workbench {
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let warning = self.closing.map(|closing| {
-            let question = match closing {
-                Closing::Tab(_) => "La pestaña tiene una transacción abierta.",
-                Closing::Everything(_) => "Hay pestañas con una transacción abierta.",
+            let closed = self.closed_by(closing).iter().map(|tab| tab.query.read(cx));
+            let (mut open, mut changed) = (false, false);
+            for query in closed {
+                open |= query.in_transaction();
+                changed |= query.has_changes(cx);
+            }
+            let question = match (closing, open, changed) {
+                (Closing::Tab(_), _, false) => "La pestaña tiene una transacción abierta.",
+                (Closing::Everything(_), _, false) => "Hay pestañas con una transacción abierta.",
+                (_, false, true) => "Hay cambios en la tabla sin aplicar.",
+                (_, true, true) => "Hay una transacción abierta y cambios en la tabla sin aplicar.",
             };
+            let leave = match open {
+                true => "Revertir y cerrar",
+                false => "Descartar y cerrar",
+            };
+            // Confirmar la transacción no aplicaría los cambios de la tabla.
+            let commits = open && !changed;
             let mut open = self.closed_by(closing).iter().map(|tab| tab.query.read(cx));
             let can_commit = open.all(|query| {
                 let snapshot = query.tab().snapshot();
@@ -428,18 +445,18 @@ impl Workbench {
                 .px_3()
                 .pb_2()
                 .child(div().min_w_0().child(question))
-                .child(
+                .children(commits.then(|| {
                     Button::new("commit-leave")
                         .label("Confirmar y cerrar")
                         .disabled(!can_commit)
                         .on_click(cx.listener(move |bench, _, window, cx| {
                             bench.commit_and_close(closing, window, cx);
-                        })),
-                )
+                        }))
+                }))
                 .child(
                     Button::new("leave")
                         .danger()
-                        .label("Revertir y cerrar")
+                        .label(leave)
                         .on_click(cx.listener(move |bench, _, window, cx| {
                             bench.close(closing, true, window, cx);
                         })),

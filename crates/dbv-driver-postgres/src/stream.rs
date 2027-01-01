@@ -4,7 +4,7 @@ use dbv_core::{
     connector::{BoxFuture, DbResult, Demand, ResultStream, Session, SessionState, StreamEvent},
     error::{DbError, ErrorKind},
     page::Pager,
-    value::{Column, LogicalType, Value},
+    value::{Column, ColumnOrigin, LogicalType, Value},
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::time::{Instant, sleep_until};
@@ -245,11 +245,18 @@ impl Drop for PgStream<'_> {
 }
 
 fn column(column: &tokio_postgres::Column) -> Column {
+    let table = column.table_oid().filter(|oid| *oid != 0);
+    let origin = table
+        .zip(column.column_id())
+        .map(|(table, id)| ColumnOrigin {
+            table: vec![table.to_string()],
+            column: id.to_string(),
+        });
     Column {
         name: column.name().into(),
         native_type: column.type_().name().into(),
         logical_type: values::logical_type(column.type_()),
         nullable: None,
-        origin: None,
+        origin,
     }
 }

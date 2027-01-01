@@ -6,6 +6,7 @@ use dbv_core::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
     },
+    edit::ChangeSql,
     error::{DbError, ErrorKind},
 };
 use dbv_transport::{
@@ -17,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_postgres::{Config, NoTls, config::SslMode};
 
 use crate::{
+    edit::PgChanges,
     error::translate_startup,
     session::{PgSession, quote},
     status::{Status, Tap},
@@ -37,6 +39,10 @@ impl Connector for PostgresConnector {
     fn preview(&self, object: &[String]) -> String {
         let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
         format!("select * from {}", path.join("."))
+    }
+
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        Some(&PgChanges)
     }
 
     fn namespace(&self, _: &Target) -> Vec<String> {

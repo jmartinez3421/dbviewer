@@ -13,7 +13,7 @@ use dbv_core::{
     capabilities::Syntax,
     connector::SessionState,
     export::Output,
-    results::{Cell, Status},
+    results::{Cell as Read, Status},
 };
 use dbv_sql::split::statement_is;
 use dbv_sql::{
@@ -41,10 +41,15 @@ use gpui_kit::{
 
 use crate::{
     complete::Suggest,
-    grid::Grid,
-    inspect::{self, Inspector},
+    grid::{CellInput as Cell, Grid},
+    inspect::{Inspector, InspectorEvent},
     panes::Pane,
 };
+
+mod edit;
+
+pub use edit::CELL_CONTEXT;
+use edit::{Large, Reload, Review, Then};
 
 actions!(query, [Explain, Format, Run, RunAll]);
 
@@ -86,6 +91,7 @@ pub const SUGGEST_KEYS: &str = "ctrl-space";
 
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
+    cx.bind_keys(edit::keys());
     cx.bind_keys([
         KeyBinding::new(RUN_KEYS, Run, Some(CONTEXT)),
         // El editor también usa este atajo cuando tiene el foco.
@@ -182,6 +188,8 @@ pub struct QueryView {
     tab: Rc<Tab>,
     snapshot: Snapshot,
     script: Script,
+    /// Sentencias de las que salieron los resultados.
+    texts: Vec<SharedString>,
     /// Posición del resultado que se muestra.
     shown: usize,
     /// Filas recibidas que conoce la tabla. El resultado puede tener ya más.
@@ -212,6 +220,18 @@ pub struct QueryView {
     /// Se está leyendo lo que quedaba.
     reading: Option<ReadAll>,
     plan: Option<Entity<EditorState>>,
+    /// Las filas parecen salir de una sola tabla.
+    can_edit: bool,
+    /// Se está averiguando si de verdad se pueden editar.
+    describing: Option<Task<()>>,
+    _cell: Option<Subscription>,
+    large: Option<Large>,
+    review: Option<Review>,
+    /// Los cambios revisados se están aplicando.
+    applying: bool,
+    reloading: Option<Reload>,
+    /// Qué pasó con los últimos cambios, hasta que se ejecute otra cosa.
+    saved: Option<&'static str>,
     _filtered: Subscription,
     _edits: Subscription,
     _selection: Subscription,
@@ -247,9 +267,15 @@ impl QueryView {
                 view.rearrange(FILTER_DELAY, cx);
             }
         });
-        let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true));
+        let table = cx.new(|cx| {
+            TableState::new(grid, window, cx)
+                .cell_selectable(true)
+                .multiple(true)
+        });
         let selection = cx.subscribe_in(&table, window, |view, _, event, window, cx| match event {
-            TableEvent::DoubleClickedCell(..) => view.open_inspector(window, cx),
+            TableEvent::DoubleClickedCell(row, column) => {
+                view.edit(Then::Edit(*row, *column), window, cx);
+            }
             TableEvent::SelectCell(..) | TableEvent::ClearSelection => view.inspect(window, cx),
             _ => {}
         });
@@ -277,6 +303,7 @@ impl QueryView {
         Self {
             snapshot: tab.snapshot(),
             script: Script::default(),
+            texts: Vec::new(),
             shown: 0,
             rows: 0,
             tab,
@@ -298,6 +325,14 @@ impl QueryView {
             arranging: None,
             reading: None,
             plan: None,
+            can_edit: false,
+            describing: None,
+            _cell: None,
+            large: None,
+            review: None,
+            applying: false,
+            reloading: None,
+            saved: None,
             _filtered: filtered,
             _edits: edits,
             _selection: selection,
@@ -343,7 +378,10 @@ impl QueryView {
                 .sync(&self.snapshot, self.shown, visible)
             {
                 self.arranging = None;
-                self.forget_filter = true;
+                // Al releer las mismas filas, el filtro sigue valiendo.
+                self.forget_filter = self.reloading.is_none();
+                (self.describing, self._cell) = (None, None);
+                (self.large, self.review) = (None, None);
                 table.clear_selection(cx);
                 table.refresh(cx);
                 if !self.snapshot.results.is_empty() {
@@ -362,6 +400,9 @@ impl QueryView {
                 self.rearrange(Duration::ZERO, cx);
             }
         }
+        self.can_edit = self.is_candidate();
+        self.restore(cx);
+        self.applied(cx);
         cx.notify();
     }
 
@@ -508,7 +549,7 @@ impl QueryView {
         let lines = window_of_rows
             .rows()
             .map(|row| match window_of_rows.get(row, 0) {
-                Some(Cell::Loaded(value)) => full_text(value).unwrap_or_default(),
+                Some(Read::Loaded(value)) => full_text(value).unwrap_or_default(),
                 _ => "…".into(),
             });
         let text = lines.collect::<Vec<_>>().join("\n");
@@ -566,9 +607,15 @@ impl QueryView {
         if !snapshot.phase.is_runnable() {
             return;
         }
+        if self.applying {
+            return;
+        }
         let (open, manual) = (snapshot.in_transaction(), self.tab.is_manual());
         let syntax = self.tab.syntax();
         let mut reasons = Vec::new();
+        if self.has_changes(cx) {
+            reasons.push("Los cambios de la tabla no están aplicados y se perderán.".to_owned());
+        }
         if self.production {
             reasons.extend(warn_production(&script, syntax));
         }
@@ -593,8 +640,10 @@ impl QueryView {
         self.plan = None;
         let statements: Vec<_> = script.texts().map(str::to_owned).collect();
         if !statements.is_empty() && self.tab.run_script(&script.text[source], statements) {
+            self.texts = script.texts().map(|text| text.to_owned().into()).collect();
             self.script = script;
             self.shown = 0;
+            self.saved = None;
             self.sync(cx);
         }
     }
@@ -602,8 +651,11 @@ impl QueryView {
     fn open_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspector.is_none() {
             let inspector = cx.new(|cx| Inspector::new(window, cx));
-            let closed = cx.subscribe(&inspector, |view: &mut Self, _, _: &inspect::Close, cx| {
-                view.inspector = None;
+            let closed = cx.subscribe_in(&inspector, window, |view, _, event, window, cx| {
+                match event {
+                    InspectorEvent::Close => view.inspector = None,
+                    InspectorEvent::Edit => view.edit_large(window, cx),
+                }
                 cx.notify();
             });
             self.inspector = Some((inspector, closed));
@@ -625,7 +677,9 @@ impl QueryView {
             return;
         };
         let table = self.table.clone();
+        let can_edit = self.can_edit;
         self.awaiting = inspector.update(cx, |inspector, cx| {
+            inspector.editable = can_edit;
             // Se copia la referencia al resultado para no retener la tabla.
             let (cell, grid) = {
                 let table = table.read(cx);
@@ -633,18 +687,18 @@ impl QueryView {
             };
             let found = cell.and_then(|(row, column)| {
                 let shown = grid.column_at(column)?;
-                Some((row, column, shown, grid.place(row)?))
+                Some((row, column, shown, row_name(&grid, row)))
             });
             let Some((row, index, column, place)) = found else {
                 inspector.clear("Elige una celda.", window, cx);
                 return false;
             };
             grid.read(row, index, |cell| match cell {
-                Some(Cell::Loaded(value)) => {
+                Some(Read::Loaded(value)) => {
                     inspector.show(column, place, value, window, cx);
                     false
                 }
-                Some(Cell::Pending) => {
+                Some(Read::Pending) => {
                     inspector.clear("Leyendo el valor del disco…", window, cx);
                     true
                 }
@@ -734,6 +788,11 @@ impl QueryView {
     }
 
     fn show(&mut self, result: usize, cx: &mut Context<Self>) {
+        if result != self.shown && self.has_changes(cx) {
+            let note = "Aplica o descarta antes los cambios de este resultado.";
+            self.failure = Some(note.into());
+            return cx.notify();
+        }
         self.shown = result;
         self.sync(cx);
     }
@@ -749,6 +808,7 @@ impl QueryView {
         if ended {
             self.pending = None;
             self.script = Script::default();
+            self.saved = None;
             self.sync(cx);
         }
         ended
@@ -765,6 +825,14 @@ impl QueryView {
     }
 
     fn status(&self) -> String {
+        let status = self.phase_status();
+        match self.saved {
+            Some(saved) => join(saved, &status),
+            None => status,
+        }
+    }
+
+    fn phase_status(&self) -> String {
         let statements = self.script.statements.len();
         let current = self.snapshot.statement;
         let has_rows = self.snapshot.results.get(self.shown).is_some();
@@ -798,6 +866,17 @@ impl QueryView {
                     rows.or_else(|| affected.map(|n| count(n, "fila afectada", "filas afectadas")));
                 let result = result.unwrap_or_else(|| "Hecho".into());
                 format!("{result} en {} ms", duration.as_millis())
+            }
+            Phase::Finished(Outcome::Applied { .. }) => "Cambios guardados.".into(),
+            Phase::Finished(Outcome::Conflict { statement }) => {
+                let which = match statements {
+                    0 | 1 => "La sentencia".to_owned(),
+                    _ => format!("La sentencia {}", statement + 1),
+                };
+                format!(
+                    "No se ha aplicado ningún cambio. {which} no encontró su fila como se leyó: \
+                     alguien la cambió, o no tienes permiso. Puedes descartar y releer."
+                )
             }
             Phase::Finished(Outcome::Cancelled) => join("Consulta cancelada.", &received),
             Phase::Finished(Outcome::Stopped(reason)) => join(reason, &received),
@@ -863,6 +942,14 @@ fn same_place(old: &str, cursor: usize, new: &str) -> usize {
     places
         .nth(last)
         .map_or(new.len(), |(at, c)| at + c.len_utf8())
+}
+
+/// Cómo se llama una fila de la tabla al hablar de ella.
+fn row_name(grid: &Grid, row: usize) -> String {
+    match grid.place(row) {
+        Some(place) => format!("fila {}", place + 1),
+        None => "fila nueva".into(),
+    }
 }
 
 fn join(message: &str, rows: &str) -> String {
@@ -992,23 +1079,29 @@ impl QueryView {
                         .xsmall()
                         .label("Leer el resto")
                         .on_click(cx.listener(|view, _, _, cx| view.read_rest(cx)))
-                })),
+                }))
+                .children(self.render_row_buttons(cx)),
         )
     }
 
-    fn render_rows(&self) -> gpui_kit::AnyElement {
+    fn render_rows(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        if let Some(review) = self.render_review() {
+            return review;
+        }
         if let Some(plan) = &self.plan {
             let plan = Editor::new(plan).aria_label("Plan").readonly(true);
             return plan.h_full().into_any_element();
         }
         let panes = self.panes.as_ref();
         let table = DataTable::new(&self.table).bordered(false);
-        match &self.inspector {
+        let inspector = self.inspector.as_ref();
+        let inspector = inspector.map(|(inspector, _)| inspector.clone().into_any_element());
+        match self.render_large(cx).or(inspector) {
             None => table.into_any_element(),
-            Some((inspector, _)) => INSPECTOR
+            Some(inspector) => INSPECTOR
                 .remember(h_resizable("inspected"), panes)
                 .child(resizable_panel().child(table))
-                .child(INSPECTOR.panel(panes).child(inspector.clone()))
+                .child(INSPECTOR.panel(panes).child(inspector))
                 .into_any_element(),
         }
     }
@@ -1092,7 +1185,7 @@ impl Render for QueryView {
             Some(SessionState::FailedTransaction) => ("Transacción fallida: reviértela", danger),
             Some(SessionState::Lost) => ("Conexión perdida", danger),
         };
-        div()
+        Self::listen(div(), cx)
             .key_context(CONTEXT)
             .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
             .on_action(cx.listener(|view, _: &Format, window, cx| view.format(window, cx)))
@@ -1176,7 +1269,9 @@ impl Render for QueryView {
                                     .children(self.render_pending(cx))
                                     .children(self.render_results(cx))
                                     .children(self.render_scope(cx))
-                                    .child(div().flex_1().min_h_0().child(self.render_rows())),
+                                    .child(div().flex_1().min_h_0().child(self.render_rows(cx)))
+                                    // Debajo, para que las filas no se muevan al empezar a escribir.
+                                    .children(self.render_changes(cx)),
                             ),
                         ),
                 ),
@@ -1236,7 +1331,7 @@ impl Render for QueryView {
                                     .ghost()
                                     .xsmall()
                                     .label("Inspector")
-                                    .tooltip("Ver entera la celda elegida. También con doble clic")
+                                    .tooltip("Ver entera la celda elegida")
                                     .selected(self.inspector.is_some())
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.toggle_inspector(window, cx);

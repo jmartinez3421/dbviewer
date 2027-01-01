@@ -16,6 +16,7 @@
 
 mod cancel;
 mod connect;
+mod edit;
 mod error;
 mod session;
 mod stream;

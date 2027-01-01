@@ -248,6 +248,12 @@ impl From<ValueRef<'_>> for Value {
     }
 }
 
+impl<'a> From<&'a Value> for ValueRef<'a> {
+    fn from(value: &'a Value) -> Self {
+        borrow(value)
+    }
+}
+
 /// Textos contiguos en un solo bloque, con el final de cada uno.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Strings {
