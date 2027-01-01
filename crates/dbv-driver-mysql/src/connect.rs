@@ -11,7 +11,10 @@ use dbv_transport::route::Route;
 use mysql_async::{Conn, OptsBuilder, SslOpts};
 use rustls::crypto::aws_lc_rs;
 
-use crate::{error::translate_startup, session::MySession};
+use crate::{
+    error::translate_startup,
+    session::{MySession, quote},
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MySqlConnector;
@@ -22,8 +25,7 @@ impl Connector for MySqlConnector {
     }
 
     fn preview(&self, object: &[String]) -> String {
-        let quote = |name: &String| format!("`{}`", name.replace('`', "``"));
-        let path: Vec<_> = object.iter().map(quote).collect();
+        let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
         format!("select * from {}", path.join("."))
     }
 

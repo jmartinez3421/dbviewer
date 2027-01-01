@@ -11,8 +11,8 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Credentials, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret,
-        Session, SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
+        Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     page::ValueRef,
@@ -472,6 +472,112 @@ async fn the_preview_reads_objects_with_awkward_names() {
     let preview = PostgresConnector.preview(&object);
     let output = run(&mut *session, &preview).await.unwrap();
     assert_eq!(output.rows, [[Value::Int(7)]]);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn the_definition_creates_the_same_table() {
+    let mut session = open().await;
+    for text in [
+        "drop schema if exists dbv_ddl cascade",
+        "create schema dbv_ddl",
+        "create type dbv_ddl.estado as enum ('a', 'b')",
+        "create table dbv_ddl.clientes (id int primary key)",
+        r#"create table dbv_ddl."Pedidos" (
+            id bigint generated always as identity,
+            cliente int not null references dbv_ddl.clientes on delete cascade,
+            estado dbv_ddl.estado default 'a',
+            nombre text collate "C",
+            total numeric(10, 2) default 0 check (total >= 0),
+            doble numeric generated always as (total * 2) stored,
+            primary key (id), unique (cliente, nombre))"#,
+        r#"create index por_nombre on dbv_ddl."Pedidos" (lower(nombre)) where total > 0"#,
+        r#"comment on column dbv_ddl."Pedidos".total is 'Con ''IVA'''"#,
+        r#"comment on table dbv_ddl."Pedidos" is 'Pedidos'"#,
+    ] {
+        run(&mut *session, text).await.unwrap();
+    }
+    let object = ["dbv_ddl".to_owned(), "Pedidos".to_owned()];
+    let keys = session.keys(&object).await.unwrap();
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|key| (key.name.as_str(), key.kind, key.definition.as_str()))
+        .collect();
+    let foreign = "(cliente) REFERENCES dbv_ddl.clientes(id) ON DELETE CASCADE";
+    let index = "btree (lower(nombre)) WHERE (total > (0)::numeric)";
+    assert_eq!(
+        keys,
+        [
+            ("Pedidos_pkey", KeyKind::Primary, "(id)"),
+            (
+                "Pedidos_cliente_nombre_key",
+                KeyKind::Unique,
+                "(cliente, nombre)"
+            ),
+            ("Pedidos_cliente_fkey", KeyKind::Foreign, foreign),
+            ("por_nombre", KeyKind::Index, index),
+        ]
+    );
+    let definition = session.definition(&object).await.unwrap();
+    for part in [
+        "identity",
+        "collate",
+        "stored",
+        "CHECK",
+        "por_nombre",
+        "IVA",
+    ] {
+        assert!(definition.contains(part), "falta {part}:\n{definition}");
+    }
+    recreate(&mut *session, &object, "table", &definition).await;
+}
+
+/// Borra el objeto, lo crea con su DDL y comprueba que vuelve a ser el mismo.
+async fn recreate(session: &mut dyn Session, object: &[String], kind: &str, definition: &str) {
+    let drop = format!("drop {kind} \"{}\".\"{}\"", object[0], object[1]);
+    run(session, &drop).await.unwrap();
+    for statement in definition
+        .split(";\n")
+        .filter(|text| !text.trim().is_empty())
+    {
+        run(session, statement).await.unwrap();
+    }
+    assert_eq!(session.definition(object).await.unwrap(), definition);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn views_and_partitions_have_a_definition() {
+    let mut session = open().await;
+    for text in [
+        "drop schema if exists dbv_vistas cascade",
+        "create schema dbv_vistas",
+        "create unlogged table dbv_vistas.suelta ()",
+        "create table dbv_vistas.ventas (dia date, n int) partition by range (dia)",
+        "create table dbv_vistas.enero partition of dbv_vistas.ventas \
+         for values from ('2027-01-01') to ('2027-02-01')",
+        "create view dbv_vistas.v as select n from dbv_vistas.ventas",
+        "create materialized view dbv_vistas.m as select 1 as uno",
+        "create unique index por_uno on dbv_vistas.m (uno)",
+    ] {
+        run(&mut *session, text).await.unwrap();
+    }
+    let object = |name: &str| ["dbv_vistas".to_owned(), name.to_owned()];
+    for (name, kind) in [
+        ("v", "view"),
+        ("m", "materialized view"),
+        ("enero", "table"),
+        ("suelta", "table"),
+    ] {
+        let definition = session.definition(&object(name)).await.unwrap();
+        recreate(&mut *session, &object(name), kind, &definition).await;
+    }
+    let definition = session.definition(&object("ventas")).await.unwrap();
+    assert!(
+        definition.contains("partition by RANGE (dia)"),
+        "{definition}"
+    );
+    assert!(session.definition(&object("nada")).await.is_err());
 }
 
 /// Red intermedia que se puede cortar.

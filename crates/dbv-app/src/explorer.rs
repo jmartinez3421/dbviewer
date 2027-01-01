@@ -9,12 +9,16 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use dbv_core::connector::{
-    Connector, Credentials, Cursor, DbResult, ObjectKind, Session, SessionState, Target,
+use dbv_core::{
+    connector::{
+        BoxFuture, Connector, Credentials, Cursor, DbResult, KeyKind, ObjectKind, Session,
+        SessionState, Target,
+    },
+    error::DbError,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -44,6 +48,11 @@ pub enum Content {
         name: String,
         native_type: String,
     },
+    Key {
+        name: String,
+        kind: KeyKind,
+        definition: String,
+    },
     Loading,
     Empty,
     Failed(String),
@@ -52,7 +61,7 @@ pub enum Content {
 /// Al descartarlo se abandona lo que se esté leyendo y se cierra la sesión.
 pub struct Explorer {
     tree: Arc<Mutex<Tree>>,
-    loads: mpsc::UnboundedSender<Load>,
+    jobs: mpsc::UnboundedSender<Job>,
     changes: watch::Sender<()>,
     closed: CancellationToken,
 }
@@ -73,8 +82,12 @@ struct Level {
 }
 
 enum Item {
-    Object { name: String, kind: ObjectKind },
-    Field { name: String, native_type: String },
+    Object {
+        name: String,
+        kind: ObjectKind,
+    },
+    /// Línea sin nada dentro: una columna, una clave o un índice.
+    Detail(Content),
 }
 
 enum Status {
@@ -83,12 +96,32 @@ enum Status {
     Failed(String),
 }
 
+enum Job {
+    Load(Load),
+    Definition {
+        path: Path,
+        reply: oneshot::Sender<DbResult<String>>,
+    },
+}
+
+/// Lo que se puede pedir a la sesión.
+#[derive(Clone, Copy)]
+enum Question<'a> {
+    Page(&'a Load),
+    Definition(&'a [String]),
+}
+
+enum Answer {
+    Page(Vec<Item>, Option<Cursor>),
+    Definition(String),
+}
+
 /// Página pendiente de un nivel.
 struct Load {
     generation: u64,
     path: Path,
-    /// El nivel contiene los campos de un objeto, y no otros objetos.
-    fields: bool,
+    /// El nivel detalla una tabla o similar, y no contiene otros objetos.
+    details: bool,
     cursor: Option<Cursor>,
 }
 
@@ -100,10 +133,10 @@ impl Explorer {
         target: Target,
         credentials: Credentials,
     ) -> Self {
-        let (loads, queue) = mpsc::unbounded_channel();
+        let (jobs, queue) = mpsc::unbounded_channel();
         let explorer = Self {
             tree: Arc::default(),
-            loads,
+            jobs,
             changes: watch::Sender::new(()),
             closed: CancellationToken::new(),
         };
@@ -136,7 +169,7 @@ impl Explorer {
             tree.open.insert(path.to_vec());
             if let Some(load) = tree.start(path) {
                 // Solo falla si el programa se está cerrando.
-                let _ = self.loads.send(load);
+                let _ = self.jobs.send(Job::Load(load));
             }
         }
         drop(tree);
@@ -156,7 +189,7 @@ impl Explorer {
         tree.generation += 1;
         tree.levels.clear();
         if let Some(load) = tree.start(&[]) {
-            let _ = self.loads.send(load);
+            let _ = self.jobs.send(Job::Load(load));
         }
         drop(tree);
         self.changes.send_replace(());
@@ -167,6 +200,18 @@ impl Explorer {
         let mut rows = Vec::new();
         tree.draw(&mut Vec::new(), &mut rows);
         rows
+    }
+
+    /// Lee el texto que crea un objeto.
+    pub fn definition(&self, path: &[String]) -> BoxFuture<'static, DbResult<String>> {
+        let (reply, answer) = oneshot::channel();
+        let path = path.to_vec();
+        let _ = self.jobs.send(Job::Definition { path, reply });
+        Box::pin(async move {
+            answer
+                .await
+                .unwrap_or_else(|_| Err(DbError::connection_lost()))
+        })
     }
 
     /// Avisa cuando [`Self::rows`] puede haber cambiado.
@@ -188,7 +233,7 @@ impl Tree {
         if level.is_some_and(|level| !matches!(level.status, Status::Failed(_))) {
             return None;
         }
-        let fields = self.kind(path).is_some_and(|kind| !kind.is_container());
+        let details = self.kind(path).is_some_and(|kind| !kind.is_container());
         let level = Level {
             items: Vec::new(),
             status: Status::Loading,
@@ -197,7 +242,7 @@ impl Tree {
         Some(Load {
             generation: self.generation,
             path: path.to_vec(),
-            fields,
+            details,
             cursor: None,
         })
     }
@@ -224,10 +269,7 @@ impl Tree {
         };
         for item in &level.items {
             match item {
-                Item::Field { name, native_type } => {
-                    let (name, native_type) = (name.clone(), native_type.clone());
-                    rows.push(row(path, Content::Field { name, native_type }));
-                }
+                Item::Detail(content) => rows.push(row(path, content.clone())),
                 Item::Object { name, kind } => {
                     path.push(name.clone());
                     self.draw_object(path, name, *kind, rows);
@@ -289,35 +331,50 @@ impl Worker {
     /// Los niveles se turnan página a página: uno muy largo no retrasa a los demás.
     async fn work(
         &self,
-        mut queue: mpsc::UnboundedReceiver<Load>,
+        mut queue: mpsc::UnboundedReceiver<Job>,
         session: &mut Option<Box<dyn Session>>,
     ) {
         let mut pending = VecDeque::new();
         loop {
-            while let Ok(load) = queue.try_recv() {
-                pending.push_back(load);
-            }
-            let load = match pending.pop_front() {
-                Some(load) => load,
-                None => match queue.recv().await {
-                    Some(load) => load,
+            let job = match pending.is_empty() {
+                true => match queue.recv().await {
+                    Some(job) => Some(job),
                     None => return,
                 },
+                false => queue.try_recv().ok(),
+            };
+            match job {
+                Some(Job::Load(load)) => {
+                    pending.push_back(load);
+                    continue;
+                }
+                Some(Job::Definition { path, reply }) => {
+                    let answer = self.ask(session, Question::Definition(&path)).await;
+                    let _ = reply.send(answer.map(|answer| match answer {
+                        Answer::Definition(text) => text,
+                        Answer::Page(..) => unreachable!("se pidió el DDL"),
+                    }));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(load) = pending.pop_front() else {
+                continue;
             };
             if load.generation != lock(&self.tree).generation {
                 continue;
             }
-            let page = self.read(session, &load).await;
-            pending.extend(self.store(load, page));
+            let answer = self.ask(session, Question::Page(&load)).await;
+            pending.extend(self.store(load, answer));
             self.changes.send_replace(());
         }
     }
 
-    async fn read(
+    async fn ask(
         &self,
         slot: &mut Option<Box<dyn Session>>,
-        load: &Load,
-    ) -> DbResult<(Vec<Item>, Option<Cursor>)> {
+        question: Question<'_>,
+    ) -> DbResult<Answer> {
         loop {
             let reused = slot.is_some();
             let session = match slot {
@@ -327,22 +384,22 @@ impl Worker {
                     slot.insert(opened.await?)
                 }
             };
-            let page = timeout(CONNECT_TIMEOUT, read_page(session.as_mut(), load)).await;
+            let answer = timeout(CONNECT_TIMEOUT, answer(session.as_mut(), question)).await;
             let lost = session.state() == SessionState::Lost;
-            if page.is_err() || lost {
+            if answer.is_err() || lost {
                 *slot = None;
             }
-            match page {
+            match answer {
                 // El servidor pudo cerrarla mientras no se usaba.
                 Ok(Err(_)) if lost && reused => {}
-                Ok(page) => return page,
+                Ok(answer) => return answer,
                 Err(_) => return Err(connect_timed_out()),
             }
         }
     }
 
     /// Guarda una página. Devuelve lo que queda por leer.
-    fn store(&self, load: Load, page: DbResult<(Vec<Item>, Option<Cursor>)>) -> Vec<Load> {
+    fn store(&self, load: Load, answer: DbResult<Answer>) -> Vec<Load> {
         let mut tree = lock(&self.tree);
         if load.generation != tree.generation {
             return Vec::new();
@@ -350,8 +407,9 @@ impl Worker {
         let Some(level) = tree.levels.get_mut(&load.path) else {
             return Vec::new();
         };
-        let (items, next) = match page {
-            Ok(page) => page,
+        let (items, next) = match answer {
+            Ok(Answer::Page(items, next)) => (items, next),
+            Ok(Answer::Definition(_)) => unreachable!("se pidió una página"),
             Err(error) => {
                 level.status = Status::Failed(error.to_string());
                 return Vec::new();
@@ -361,7 +419,7 @@ impl Worker {
             Item::Object { name, .. } => {
                 Some([load.path.as_slice(), std::slice::from_ref(name)].concat())
             }
-            Item::Field { .. } => None,
+            Item::Detail(_) => None,
         });
         let children: Vec<Path> = names.collect();
         level.items.extend(items);
@@ -385,24 +443,36 @@ impl Worker {
     }
 }
 
-async fn read_page(
-    session: &mut dyn Session,
-    load: &Load,
-) -> DbResult<(Vec<Item>, Option<Cursor>)> {
-    if load.fields {
+async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<Answer> {
+    let load = match question {
+        Question::Page(load) => load,
+        Question::Definition(path) => {
+            return session.definition(path).await.map(Answer::Definition);
+        }
+    };
+    if load.details {
         let fields = session.fields(&load.path).await?;
-        let items = fields.into_iter().map(|field| Item::Field {
+        let keys = session.keys(&load.path).await?;
+        let fields = fields.into_iter().map(|field| Content::Field {
             name: field.name,
             native_type: field.native_type,
         });
-        return Ok((items.collect(), None));
+        let keys = keys.into_iter().map(|key| Content::Key {
+            name: key.name,
+            kind: key.kind,
+            definition: key.definition,
+        });
+        return Ok(Answer::Page(
+            fields.chain(keys).map(Item::Detail).collect(),
+            None,
+        ));
     }
     let listing = session.list(&load.path, load.cursor.clone()).await?;
     let items = listing.objects.into_iter().map(|object| Item::Object {
         name: object.name,
         kind: object.kind,
     });
-    Ok((items.collect(), listing.next))
+    Ok(Answer::Page(items.collect(), listing.next))
 }
 
 fn lock(tree: &Mutex<Tree>) -> MutexGuard<'_, Tree> {

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    explorer::{ExplorerView, ShowData},
+    explorer::{ExplorerEvent, ExplorerView},
     query::QueryView,
 };
 
@@ -44,6 +44,8 @@ pub struct Workbench {
     active: usize,
     /// Cierre que espera confirmación, porque revertiría una transacción.
     closing: Option<Closing>,
+    /// Algo que se pidió desde el árbol y no se pudo hacer.
+    failure: Option<SharedString>,
     _events: Subscription,
 }
 
@@ -53,10 +55,25 @@ impl Workbench {
     pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let explorer = source.explorer();
         let explorer = cx.new(|cx| ExplorerView::new(explorer, window, cx));
-        let events = cx.subscribe_in(&explorer, window, |bench, _, event, window, cx| {
-            let ShowData(path) = event;
-            bench.show_data(path, window, cx);
-        });
+        let events = cx.subscribe_in(
+            &explorer,
+            window,
+            |bench, _, event, window, cx| match event {
+                ExplorerEvent::Data(path) => bench.show_data(path, window, cx),
+                ExplorerEvent::Definition(path, definition) => {
+                    let name = path.last().map_or("", String::as_str);
+                    bench.failure = None;
+                    match definition {
+                        Ok(text) => bench.add(&format!("DDL de {name}"), text, window, cx),
+                        Err(error) => {
+                            let message = format!("No se pudo leer el DDL de {name}. {error}");
+                            bench.failure = Some(message.into());
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        );
         let mut bench = Self {
             name: name.into(),
             source,
@@ -64,6 +81,7 @@ impl Workbench {
             tabs: Vec::new(),
             active: 0,
             closing: None,
+            failure: None,
             _events: events,
         };
         bench.add("Consulta", "select 1", window, cx);
@@ -78,6 +96,7 @@ impl Workbench {
         });
         self.active = self.tabs.len() - 1;
         self.closing = None;
+        self.failure = None;
         cx.notify();
     }
 
@@ -211,6 +230,7 @@ impl Workbench {
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
                         bench.closing = None;
+                        bench.failure = None;
                         cx.notify();
                     }))
                     .child(div().min_w_0().truncate().child(tab.title.clone()))
@@ -241,12 +261,25 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
         let query = self.tabs.get(self.active).map(|tab| tab.query.clone());
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.render_bar(cx))
+            .children(self.failure.clone().map(|failure| {
+                div()
+                    .id("failure")
+                    .role(Role::Status)
+                    .aria_label(failure.clone())
+                    .test_support()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(danger)
+                    .child(failure)
+            }))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("workbench")

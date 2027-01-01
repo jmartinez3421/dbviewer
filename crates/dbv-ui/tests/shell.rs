@@ -225,6 +225,7 @@ fn a_table_is_found_and_read_from_the_tree(cx: &mut TestAppContext) {
     assert!(!f.shows("tabla_003, tabla"));
     f.click(("node", 1_usize));
     f.wait("las columnas", |f| f.shows("nombre, text"));
+    assert!(f.shows("tabla_240_pkey, clave primaria (id)"));
 
     f.write("editor", "sleep 1");
     f.click(("data", 1_usize));
@@ -393,4 +394,18 @@ fn the_tunnel_secret_is_asked_when_it_is_not_saved(cx: &mut TestAppContext) {
     f.write("ssh-secret", "paso");
     f.click("submit");
     f.wait("el árbol", |f| f.shows("principal, esquema"));
+}
+
+#[gpui_kit::test]
+fn the_definition_opens_in_its_own_tab(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("las tablas", |f| f.shows("tabla_003, tabla"));
+    f.click(("definition", 1_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de tabla_000"));
+    // No se ejecuta solo; al hacerlo, el motor de prueba no entiende el texto.
+    f.wait_status("Sin ejecutar");
+    f.click("run");
+    f.wait_status("Orden desconocida");
 }

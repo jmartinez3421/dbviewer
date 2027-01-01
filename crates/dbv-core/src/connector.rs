@@ -178,6 +178,12 @@ pub trait Session: Send {
     /// Campos de un objeto. En motores sin esquema se infieren por muestreo.
     fn fields<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>>;
 
+    /// Claves e índices de un objeto. Un índice que solo sostiene una clave no se repite.
+    fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>>;
+
+    /// Texto que crea el objeto, o lo más parecido que ofrezca el motor.
+    fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>>;
+
     /// Cierra de forma ordenada. Descartar la sesión también libera la conexión,
     /// pero sin despedirse del servidor.
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
@@ -301,6 +307,22 @@ pub struct Field {
     pub logical_type: LogicalType,
     /// El campo se dedujo de una muestra: puede haber otros.
     pub inferred: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub name: String,
+    pub kind: KeyKind,
+    /// Columnas y detalles, como los escribe el motor.
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyKind {
+    Primary,
+    Unique,
+    Foreign,
+    Index,
 }
 
 #[cfg(test)]

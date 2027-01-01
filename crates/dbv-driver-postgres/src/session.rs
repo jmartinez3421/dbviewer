@@ -3,8 +3,8 @@ use std::{future::poll_fn, sync::Arc};
 use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
-        BoxFuture, Canceller, Cursor, DbResult, Field, Listing, Object, ObjectKind, Request,
-        ResultStream, Session, SessionState, Transaction,
+        BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
+        Request, ResultStream, Session, SessionState, Transaction,
     },
     error::{DbError, ErrorKind},
     value::LogicalType,
@@ -17,6 +17,7 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
+use crate::ddl;
 use crate::{
     cancel::{Control, PgCanceller},
     connect::Endpoint,
@@ -135,7 +136,7 @@ impl PgSession {
         }
     }
 
-    async fn query(
+    pub(crate) async fn query(
         &mut self,
         text: &str,
         parameters: &[&(dyn ToSql + Sync)],
@@ -190,7 +191,7 @@ fn copies_to_client(text: &str) -> bool {
             .any(|word| word.eq_ignore_ascii_case("stdin") || word.eq_ignore_ascii_case("stdout"))
 }
 
-fn quote(identifier: &str) -> String {
+pub(crate) fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
@@ -294,6 +295,22 @@ impl Session for PgSession {
         })
     }
 
+    fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>> {
+        Box::pin(async move {
+            let [schema, table] = object else {
+                return Ok(Vec::new());
+            };
+            let rows = self.query(KEYS, &[schema, table]).await?;
+            let mut keys: Vec<_> = rows.iter().map(key).collect();
+            keys.sort_by_key(|key| key.kind);
+            Ok(keys)
+        })
+    }
+
+    fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(ddl::definition(self, object))
+    }
+
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         let Self {
             client, connection, ..
@@ -317,6 +334,19 @@ fn field(row: &Row) -> Field {
         native_type: row.get(1),
         logical_type,
         inferred: false,
+    }
+}
+
+fn key(row: &Row) -> Key {
+    Key {
+        name: row.get(0),
+        kind: match row.get(1) {
+            "primary" => KeyKind::Primary,
+            "unique" => KeyKind::Unique,
+            "foreign" => KeyKind::Foreign,
+            _ => KeyKind::Index,
+        },
+        definition: row.get(2),
     }
 }
 
@@ -348,3 +378,25 @@ join pg_catalog.pg_type t
 where n.nspname = $1::text::name and c.relname = $2::text::name
   and a.attnum > 0 and not a.attisdropped
 order by a.attnum";
+
+const KEYS: &str = "\
+with object as (
+  select c.oid from pg_catalog.pg_class c
+  join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = $1::text::name and c.relname = $2::text::name
+)
+select k.conname::text,
+  case k.contype when 'p' then 'primary' when 'u' then 'unique' else 'foreign' end,
+  regexp_replace(pg_catalog.pg_get_constraintdef(k.oid),
+    '^(PRIMARY KEY|UNIQUE|FOREIGN KEY) ', '')
+from pg_catalog.pg_constraint k, object
+where k.conrelid = object.oid and k.contype in ('p', 'u', 'f')
+union all
+select c.relname::text, case when i.indisunique then 'unique' else 'index' end,
+  regexp_replace(pg_catalog.pg_get_indexdef(i.indexrelid), '^.*? USING ', '')
+from pg_catalog.pg_index i
+join object on object.oid = i.indrelid
+join pg_catalog.pg_class c on c.oid = i.indexrelid
+where not exists (select from pg_catalog.pg_constraint k
+  where k.conindid = i.indexrelid and k.conrelid = i.indrelid and k.contype in ('p', 'u'))
+order by 1";

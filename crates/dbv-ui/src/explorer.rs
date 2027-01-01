@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use dbv_app::explorer::{Content, Explorer, Path, Row};
-use dbv_core::connector::ObjectKind;
+use dbv_core::connector::{DbResult, KeyKind, ObjectKind};
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
@@ -14,6 +14,7 @@ use gpui_kit::{
         ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -23,18 +24,25 @@ use gpui_kit::{
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
 
-/// Se pidió ver las filas de un objeto.
-pub struct ShowData(pub Path);
+/// Lo que se pide desde el árbol.
+pub enum ExplorerEvent {
+    /// Ver las filas de un objeto.
+    Data(Path),
+    /// Ver el texto que crea un objeto, ya leído, o por qué no se pudo leer.
+    Definition(Path, DbResult<String>),
+}
 
 pub struct ExplorerView {
     explorer: Explorer,
     rows: Vec<Row>,
     filter: Entity<InputState>,
+    /// DDL que se está leyendo. Pedir otro lo sustituye.
+    defining: Option<Task<()>>,
     _filtering: Subscription,
     _changes: Task<()>,
 }
 
-impl EventEmitter<ShowData> for ExplorerView {}
+impl EventEmitter<ExplorerEvent> for ExplorerView {}
 
 impl ExplorerView {
     pub fn new(explorer: Explorer, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -62,6 +70,7 @@ impl ExplorerView {
             rows: explorer.rows(),
             explorer,
             filter,
+            defining: None,
             _filtering: filtering,
             _changes: listen,
         }
@@ -70,9 +79,19 @@ impl ExplorerView {
     fn click(&mut self, path: &Path, kind: ObjectKind, clicks: usize, cx: &mut Context<Self>) {
         match clicks {
             // El primer clic de un doble clic ya abrió o cerró el objeto.
-            2 if !kind.is_container() => cx.emit(ShowData(path.clone())),
+            2 if !kind.is_container() => cx.emit(ExplorerEvent::Data(path.clone())),
             _ => self.explorer.toggle(path),
         }
+    }
+
+    fn define(&mut self, path: Path, cx: &mut Context<Self>) {
+        let definition = self.explorer.definition(&path);
+        self.defining = Some(cx.spawn(async move |view, cx| {
+            let definition = definition.await;
+            let _ = view.update(cx, |_, cx| {
+                cx.emit(ExplorerEvent::Definition(path, definition));
+            });
+        }));
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -102,7 +121,7 @@ impl ExplorerView {
         match &row.content {
             Content::Object { name, kind, open } => {
                 let (path, kind, open) = (row.path.clone(), *kind, *open);
-                let data = path.clone();
+                let (data, definition) = (path.clone(), path.clone());
                 let arrow = if open {
                     IconName::ChevronDown
                 } else {
@@ -118,6 +137,22 @@ impl ExplorerView {
                     .child(Icon::new(arrow).xsmall().text_color(muted))
                     .child(Icon::new(icon(kind)).xsmall().text_color(muted))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .when(
+                        matches!(kind, ObjectKind::Table | ObjectKind::View),
+                        |line| {
+                            line.child(
+                                Button::new(("definition", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Code)
+                                    .tooltip("Ver el DDL")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.define(definition.clone(), cx);
+                                    })),
+                            )
+                        },
+                    )
                     .when(!kind.is_container(), |line| {
                         line.child(
                             Button::new(("data", index))
@@ -127,7 +162,7 @@ impl ExplorerView {
                                 .tooltip("Ver los datos")
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.emit(ShowData(data.clone()));
+                                    cx.emit(ExplorerEvent::Data(data.clone()));
                                 })),
                         )
                     })
@@ -143,6 +178,37 @@ impl ExplorerView {
                         .child(native_type.clone()),
                 )
                 .into_any_element(),
+            Content::Key {
+                name,
+                kind,
+                definition,
+            } => {
+                let text = format!("{name}, {} {definition}", describe_key(*kind));
+                let text = SharedString::from(text);
+                line.aria_label(text.clone())
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .child(Icon::new(key_icon(*kind)).xsmall().text_color(muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.7))
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(muted)
+                            .child(definition.clone()),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .into_any_element()
+            }
             Content::Loading => line
                 .aria_label("Cargando")
                 .text_color(muted)
@@ -158,10 +224,7 @@ impl ExplorerView {
                 line.aria_label(message.clone())
                     .text_color(danger)
                     .child(note(&message))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(message.clone())
-                            .build(window, cx)
-                    })
+                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
                     .into_any_element()
             }
         }
@@ -175,6 +238,23 @@ fn describe(kind: ObjectKind) -> &'static str {
         ObjectKind::Table => "tabla",
         ObjectKind::View => "vista",
         ObjectKind::Collection => "colección",
+    }
+}
+
+fn describe_key(kind: KeyKind) -> &'static str {
+    match kind {
+        KeyKind::Primary => "clave primaria",
+        KeyKind::Unique => "clave única",
+        KeyKind::Foreign => "clave ajena",
+        KeyKind::Index => "índice",
+    }
+}
+
+fn key_icon(kind: KeyKind) -> IconName {
+    match kind {
+        KeyKind::Primary | KeyKind::Unique => IconName::KeyRound,
+        KeyKind::Foreign => IconName::Link,
+        KeyKind::Index => IconName::ListTree,
     }
 }
 
