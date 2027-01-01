@@ -19,7 +19,9 @@ use dbv_core::{
 };
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
-use crate::{drafts::Drafts, explorer::Explorer, history::History, journal::Queue, tab::Tab};
+use crate::{
+    drafts::Drafts, explorer::Explorer, history::History, journal::Queue, panes::Panes, tab::Tab,
+};
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,6 +81,7 @@ pub struct Source {
     production: bool,
     history: History,
     drafts: Drafts,
+    panes: Panes,
     restored: Result<(Vec<SavedTab>, usize), StorageError>,
     results: Arc<ResultStore>,
 }
@@ -109,6 +112,11 @@ impl Source {
     /// Donde se guardan sus pestañas.
     pub fn drafts(&self) -> &Drafts {
         &self.drafts
+    }
+
+    /// Tamaño de los paneles.
+    pub fn panes(&self) -> &Panes {
+        &self.panes
     }
 
     /// Pestañas que estaban abiertas la última vez y la posición de la última que se
@@ -256,6 +264,7 @@ impl Connections {
                         profile.history,
                     ),
                     drafts: Drafts::new(this.journal.clone(), profile.id, connector.syntax()),
+                    panes: Panes::new(this.journal.clone()),
                     restored: Ok(Default::default()),
                     connector,
                     results: this.results.clone(),
@@ -266,6 +275,7 @@ impl Connections {
             let mut opened = opened.await?;
             if let Opened::Ready(source) = &mut opened {
                 source.restored = source.drafts.load().await;
+                source.panes.load().await;
             }
             Ok(opened)
         })

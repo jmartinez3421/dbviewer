@@ -12,6 +12,7 @@ use std::{
 use dbv_core::{
     connector::Secret,
     history::{Ending, HistoryStore, Past},
+    panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
     tabs::{SavedTab, TabStore},
 };
@@ -90,12 +91,13 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// Historial y pestañas.
+/// Historial, pestañas y paneles.
 #[derive(Default)]
 pub struct MemoryJournal {
     history: Mutex<Vec<(ProfileId, Past)>>,
     /// La última parte indica si está cerrada.
     tabs: Mutex<Vec<(ProfileId, SavedTab, bool)>>,
+    panes: Mutex<HashMap<String, u32>>,
 }
 
 impl HistoryStore for MemoryJournal {
@@ -171,5 +173,16 @@ impl TabStore for MemoryJournal {
             *closed = false;
             tab.clone()
         }))
+    }
+}
+
+impl PaneStore for MemoryJournal {
+    fn panes(&self) -> Result<Vec<(String, u32)>, StorageError> {
+        Ok(lock(&self.panes).clone().into_iter().collect())
+    }
+
+    fn save_pane(&self, name: &str, size: u32) -> Result<(), StorageError> {
+        lock(&self.panes).insert(name.to_owned(), size);
+        Ok(())
     }
 }

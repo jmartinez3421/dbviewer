@@ -13,6 +13,7 @@ use dbv_core::{
         TestReport, TunnelAuth,
     },
     error::{DbError, ErrorKind},
+    panes::PaneStore as _,
     profile::{ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
     tabs::TabStore as _,
@@ -23,7 +24,7 @@ use dbv_ui::{
     shell::{self, Shell},
     workbench::{REOPEN_KEYS, SAVE_DELAY},
 };
-use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, test::TestWindowExt as _};
+use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, px, test::TestWindowExt as _};
 
 /// Hace de PostgreSQL: solo acepta la contraseña «clave» y, por un túnel, «paso».
 struct FakePostgres(MockConnector);
@@ -635,4 +636,38 @@ fn production_asks_before_destroying(cx: &mut TestAppContext) {
     f.click("run-all");
     f.click("run-anyway");
     f.wait_status("Línea 2: Orden desconocida.");
+}
+
+#[gpui_kit::test]
+fn panes_keep_the_size_they_were_given(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    create(&mut f, true);
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    let before = f.bounds("editor").size.height;
+    f.drag_bottom("editor", 100.);
+    let after = f.bounds("editor").size.height;
+    assert!(
+        (after - before - px(100.)).abs() < px(3.),
+        "{before} {after}"
+    );
+    // También en las pestañas nuevas.
+    f.click("new-tab");
+    assert_eq!(f.bounds("editor").size.height, after);
+    f.wait("que se guarde", |_| {
+        !stores.workspace.panes().unwrap().is_empty()
+    });
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    assert_eq!(f.bounds("editor").size.height, after);
+
+    // En una ventana más pequeña que aquella sigue habiendo sitio para todo.
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    stores.workspace.save_pane("editor", 1900).unwrap();
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    assert!(f.bounds("status").bottom() <= px(800.));
 }

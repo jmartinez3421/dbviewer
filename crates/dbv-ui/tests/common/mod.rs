@@ -13,8 +13,8 @@ use dbv_core::results::{Limits, ResultStore};
 use dbv_storage::spill::EncryptedSpills;
 use dbv_ui::{query, workbench};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, ScrollDelta, TestAppContext,
-    VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Modifiers, MouseButton, Pixels,
+    Render, ScrollDelta, TestAppContext, VisualTestContext, Window,
     base::Root,
     point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -89,6 +89,26 @@ impl Fixture<'_> {
             window.render_frame(cx);
             window.click(id, cx);
         });
+    }
+
+    /// Mueve el separador que hay debajo de un elemento.
+    pub fn drag_bottom(&mut self, id: &'static str, by: f32) {
+        let bounds = self.bounds(id);
+        let edge = point(bounds.center().x, bounds.bottom());
+        let mut cx = VisualTestContext::from_window(self.window, self.cx);
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_down(edge, left, none);
+        for step in [by / 2., by] {
+            cx.simulate_mouse_move(edge + point(px(0.), px(step)), Some(left), none);
+        }
+        cx.simulate_mouse_up(edge + point(px(0.), px(by)), left, none);
+    }
+
+    pub fn bounds(&mut self, id: &'static str) -> Bounds<Pixels> {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
     }
 
     pub fn status(&mut self) -> String {

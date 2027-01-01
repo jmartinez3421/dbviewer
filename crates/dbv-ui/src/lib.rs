@@ -8,6 +8,7 @@ pub mod grid;
 pub mod history;
 pub mod icons;
 pub mod inspect;
+mod panes;
 mod preview;
 pub mod query;
 pub mod shell;
