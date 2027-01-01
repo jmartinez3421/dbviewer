@@ -17,6 +17,7 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcc
 | `cargo run --release -p dbv-ui` | Abre la aplicación |
 | `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://`, `mongodb://` y `mongodb+srv://` |
 | `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
+| `cargo xtask package` | Crea el instalador para este Mac |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra un PostgreSQL y un MySQL locales |
 | `cargo test -p dbv-driver-mongodb -- --ignored` | Prueba el conector contra dos MongoDB locales, como los que arranca `.github/workflows/ci.yml` |
@@ -26,6 +27,16 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcc
 | `cargo run --release -p spike-grid -- --bench` | Mide esa tabla; tarda alrededor de un minuto |
 
 Al abrir una consulta con su dirección, la contraseña se lee de la variable `DBV_PASSWORD`. Para un servidor local sin certificado, añade `?tls=disable` a la dirección.
+
+## Instalar en el Mac
+
+1. Ejecuta `cargo xtask package` en la carpeta del repositorio. La primera vez tarda varios minutos. Al terminar se abre una ventana con Ferroquery y la carpeta Aplicaciones.
+2. Arrastra Ferroquery a Aplicaciones y expulsa el disco «Ferroquery».
+
+- Para actualizarla: `git pull`, ciérrala, repite los dos pasos y acepta reemplazarla. Las conexiones, las contraseñas y los favoritos se conservan.
+- macOS puede pedir la contraseña del Mac la primera vez que una versión nueva lee cada contraseña guardada en el llavero. Con «Permitir siempre» no vuelve a pedirla hasta la siguiente versión.
+- También puede pedir permiso para acceder a la red local si el servidor está en ella.
+- El instalador, `target/package/Ferroquery.dmg`, es para el Mac que lo crea. No lleva la firma de una cuenta de desarrollador de Apple: si se descarga en otro, macOS lo bloquea.
 
 ## Editor SQL
 
@@ -44,7 +55,7 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 La carpeta y el llavero conservan el nombre anterior de la aplicación, DBViewer, para no perder lo que ya estaba guardado.
 
 - Las conexiones están en `~/Library/Application Support/DBViewer/dbviewer.sqlite`, con una copia al lado. No contienen contraseñas.
-- Las contraseñas están en el llavero de macOS, con el nombre «DBViewer». Mientras la aplicación no esté firmada, el sistema puede volver a pedir permiso después de compilarla.
+- Las contraseñas están en el llavero de macOS, con el nombre «DBViewer». Como la aplicación no lleva una firma de Apple, el sistema puede volver a pedir permiso con cada versión.
 - El historial de consultas está en el mismo archivo que las conexiones, sin cifrar. Las sentencias que definen contraseñas, como `create role … password`, no se apuntan, pero sí cualquier otro dato que escribas en el SQL. Se puede desactivar al editar la conexión.
 - El texto de las pestañas se guarda ahí mientras escribes, con la misma excepción para las contraseñas. Una pestaña cerrada se puede recuperar durante 7 días.
 - Los favoritos también están ahí, sin cifrar. Una consulta que define una contraseña no se puede guardar como favorito. Al borrar una conexión se borran los suyos.
