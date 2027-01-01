@@ -4,12 +4,14 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Global, IntoElement, Window,
+    App, Global, IntoElement, ParentElement as _, Styled as _, Window,
+    assets::IconName,
     component::{
         Sizable as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry,
         button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
+    div,
 };
 use serde_json::{Value, json};
 
@@ -29,21 +31,41 @@ pub const THEMES: &[(&str, &str)] = &[
 
 /// Claro u oscuro, según el sistema.
 const AUTOMATIC: &str = "automatico";
+const LIGHT: &str = "claro";
+const DARK: &str = "oscuro";
+
+/// Una pantalla de trabajo necesita que quepan muchas filas.
+const FONT_SIZE: f32 = 15.;
 
 type Save = Rc<dyn Fn(&str)>;
 
+#[derive(Clone)]
 struct Themes {
     current: &'static str,
+    /// Último tema de cada modo, para volver a él con el botón.
+    light: &'static str,
+    dark: &'static str,
     save: Option<Save>,
 }
 
 impl Global for Themes {}
 
+impl Default for Themes {
+    fn default() -> Self {
+        Self {
+            current: AUTOMATIC,
+            light: LIGHT,
+            dark: DARK,
+            save: None,
+        }
+    }
+}
+
 /// Aplica el tema guardado. `save` recordará el que se elija.
 pub fn init(saved: Option<&str>, save: impl Fn(&str) + 'static, cx: &mut App) {
     cx.set_global(Themes {
-        current: AUTOMATIC,
         save: Some(Rc::new(save)),
+        ..Themes::default()
     });
     apply(saved.unwrap_or(AUTOMATIC), cx);
 }
@@ -64,6 +86,16 @@ pub fn choose(id: &str, cx: &mut App) {
     }
 }
 
+/// Pasa de un tema claro a uno oscuro, o al revés, y lo recuerda.
+pub fn toggle_dark(cx: &mut App) {
+    let themes = cx.try_global::<Themes>().cloned().unwrap_or_default();
+    let next = match Theme::global(cx).is_dark() {
+        true => themes.light,
+        false => themes.dark,
+    };
+    choose(next, cx);
+}
+
 /// Sigue los cambios del sistema mientras el tema sea el automático.
 pub fn follow(window: &mut Window, cx: &mut App) {
     window
@@ -80,12 +112,16 @@ fn apply(id: &str, cx: &mut App) {
     // El guardado puede ser de otra versión.
     let known = THEMES.iter().find(|(known, _)| *known == id);
     let id = known.map_or(AUTOMATIC, |(id, _)| *id);
-    let save = cx
-        .try_global::<Themes>()
-        .and_then(|themes| themes.save.clone());
-    cx.set_global(Themes { current: id, save });
+    let mut themes = cx.try_global::<Themes>().cloned().unwrap_or_default();
+    themes.current = id;
+    match id {
+        AUTOMATIC => {}
+        _ if palette(id).dark => themes.dark = id,
+        _ => themes.light = id,
+    }
+    cx.set_global(themes);
     if id == AUTOMATIC {
-        let (light, dark) = (config("claro", cx), config("oscuro", cx));
+        let (light, dark) = (config(LIGHT, cx), config(DARK, cx));
         let theme = Theme::global_mut(cx);
         (theme.light_theme, theme.dark_theme) = (Rc::new(light), Rc::new(dark));
         return Theme::sync_system_appearance(None, cx);
@@ -103,14 +139,16 @@ fn apply(id: &str, cx: &mut App) {
 /// Colores de un tema. Los de la ventana se derivan de unos pocos.
 struct Palette {
     dark: bool,
-    /// Si falta, la ventana usa los colores de siempre.
-    window: Option<Surfaces>,
+    window: Surfaces,
     syntax: Ink,
 }
 
 struct Surfaces {
+    /// Donde se lee y se escribe: el editor, la tabla y los campos.
     background: &'static str,
+    /// Lo que lo rodea: la barra de título, el árbol y las barras de botones.
     panel: &'static str,
+    /// Lo que está bajo el ratón.
     raised: &'static str,
     border: &'static str,
     foreground: &'static str,
@@ -119,6 +157,9 @@ struct Surfaces {
     on_primary: &'static str,
     selection: &'static str,
     line: &'static str,
+    danger: &'static str,
+    warning: &'static str,
+    success: &'static str,
 }
 
 struct Ink {
@@ -140,7 +181,7 @@ fn palette(id: &str) -> Palette {
     match id {
         "crema" => Palette {
             dark: false,
-            window: Some(Surfaces {
+            window: Surfaces {
                 background: "#fdf6e3",
                 panel: "#f5edd6",
                 raised: "#ece2c6",
@@ -151,7 +192,10 @@ fn palette(id: &str) -> Palette {
                 on_primary: "#fdf6e3",
                 selection: "#268bd240",
                 line: "#f5edd6",
-            }),
+                danger: "#b3261e",
+                warning: "#8a5300",
+                success: "#2f7030",
+            },
             syntax: Ink {
                 keyword: "#5d6b00",
                 function: "#1c6ea4",
@@ -169,7 +213,7 @@ fn palette(id: &str) -> Palette {
         },
         "darcula" => Palette {
             dark: true,
-            window: Some(Surfaces {
+            window: Surfaces {
                 background: "#2b2b2b",
                 panel: "#313335",
                 raised: "#3c3f41",
@@ -180,7 +224,10 @@ fn palette(id: &str) -> Palette {
                 on_primary: "#ffffff",
                 selection: "#2f65ca90",
                 line: "#323232",
-            }),
+                danger: "#ff8a80",
+                warning: "#e5b45a",
+                success: "#8cc47c",
+            },
             syntax: Ink {
                 keyword: "#d9853f",
                 function: "#ffc66d",
@@ -198,7 +245,7 @@ fn palette(id: &str) -> Palette {
         },
         "monokai" => Palette {
             dark: true,
-            window: Some(Surfaces {
+            window: Surfaces {
                 background: "#272822",
                 panel: "#2e2f28",
                 raised: "#3a3b33",
@@ -209,7 +256,10 @@ fn palette(id: &str) -> Palette {
                 on_primary: "#1e1f1a",
                 selection: "#75715e80",
                 line: "#32332b",
-            }),
+                danger: "#ff8a9e",
+                warning: "#e6db74",
+                success: "#a6e22e",
+            },
             syntax: Ink {
                 keyword: "#ff5c93",
                 function: "#a6e22e",
@@ -227,10 +277,10 @@ fn palette(id: &str) -> Palette {
         },
         "contraste" => Palette {
             dark: true,
-            window: Some(Surfaces {
+            window: Surfaces {
                 background: "#000000",
                 panel: "#0c0c0c",
-                raised: "#242424",
+                raised: "#3a3a3a",
                 border: "#8a8a8a",
                 foreground: "#ffffff",
                 muted: "#d0d0d0",
@@ -238,7 +288,10 @@ fn palette(id: &str) -> Palette {
                 on_primary: "#000000",
                 selection: "#2f6fffa0",
                 line: "#1a1a1a",
-            }),
+                danger: "#ff8f8f",
+                warning: "#ffd60a",
+                success: "#5dff7f",
+            },
             syntax: Ink {
                 keyword: "#ff9ecb",
                 function: "#ffe45c",
@@ -256,7 +309,21 @@ fn palette(id: &str) -> Palette {
         },
         "oscuro" => Palette {
             dark: true,
-            window: None,
+            window: Surfaces {
+                background: "#1e1f22",
+                panel: "#2b2d30",
+                raised: "#3a3d42",
+                border: "#3d4046",
+                foreground: "#dfe1e5",
+                muted: "#a0a4ac",
+                primary: "#2f6be4",
+                on_primary: "#ffffff",
+                selection: "#3574f060",
+                line: "#26282c",
+                danger: "#ff8b8b",
+                warning: "#e8b44f",
+                success: "#7bc47f",
+            },
             syntax: Ink {
                 keyword: "#ff7b9c",
                 function: "#e5c07b",
@@ -274,7 +341,21 @@ fn palette(id: &str) -> Palette {
         },
         _ => Palette {
             dark: false,
-            window: None,
+            window: Surfaces {
+                background: "#ffffff",
+                panel: "#f5f6f8",
+                raised: "#e6e8ee",
+                border: "#dcdfe6",
+                foreground: "#1f2329",
+                muted: "#5f6673",
+                primary: "#2f6be4",
+                on_primary: "#ffffff",
+                selection: "#3574f033",
+                line: "#f3f6fc",
+                danger: "#c62a36",
+                warning: "#8f5a00",
+                success: "#1d7a36",
+            },
             syntax: Ink {
                 keyword: "#c0264c",
                 function: "#8a5a00",
@@ -326,20 +407,20 @@ fn config(id: &str, cx: &App) -> ThemeConfig {
     }
     highlight["syntax"]["keyword"]["font_weight"] = 700.into();
     highlight["syntax"]["comment"]["font_style"] = "italic".into();
-    if let Some(window) = &palette.window {
-        paint(window, &mut config);
-    }
+    paint(&palette, &mut config);
     serde_json::from_value(config).expect("un tema válido")
 }
 
-fn paint(window: &Surfaces, config: &mut Value) {
+fn paint(palette: &Palette, config: &mut Value) {
+    let (window, ink) = (&palette.window, &palette.syntax);
+    config["font.size"] = FONT_SIZE.into();
     let highlight = &mut config["highlight"];
     highlight["editor.background"] = window.background.into();
     highlight["editor.foreground"] = window.foreground.into();
     highlight["editor.active_line.background"] = window.line.into();
     highlight["editor.line_number"] = window.muted.into();
     highlight["editor.active_line_number"] = window.foreground.into();
-    let groups: [(&str, &[&str]); 9] = [
+    let groups: [(&str, &[&str]); 18] = [
         (
             window.background,
             &[
@@ -347,7 +428,6 @@ fn paint(window: &Surfaces, config: &mut Value) {
                 "table.background",
                 "list.background",
                 "tab.active.background",
-                "popover.background",
                 "accordion.background",
             ],
         ),
@@ -355,6 +435,7 @@ fn paint(window: &Surfaces, config: &mut Value) {
             window.panel,
             &[
                 "title_bar.background",
+                "popover.background",
                 "sidebar.background",
                 "tab_bar.background",
                 "table.head.background",
@@ -371,7 +452,7 @@ fn paint(window: &Surfaces, config: &mut Value) {
                 "muted.background",
                 "accent.background",
                 "secondary.background",
-                "secondary.hover.background",
+                "secondary.active.background",
                 "table.hover.background",
                 "list.hover.background",
                 "sidebar.accent.background",
@@ -388,7 +469,6 @@ fn paint(window: &Surfaces, config: &mut Value) {
                 "sidebar.border",
                 "status_bar.border",
                 "window.border",
-                "secondary.active.background",
             ],
         ),
         (
@@ -419,8 +499,7 @@ fn paint(window: &Surfaces, config: &mut Value) {
             window.primary,
             &[
                 "primary.background",
-                "primary.hover.background",
-                "primary.active.background",
+                "slider.background",
                 "ring",
                 "drag.border",
                 "table.active.border",
@@ -429,6 +508,24 @@ fn paint(window: &Surfaces, config: &mut Value) {
             ],
         ),
         (window.on_primary, &["primary.foreground"]),
+        // Los que escriben sobre estos colores lo hacen con el del fondo.
+        (window.danger, &["danger.background", "base.red"]),
+        (window.warning, &["warning.background"]),
+        (window.success, &["success.background"]),
+        (
+            window.background,
+            &[
+                "danger.foreground",
+                "warning.foreground",
+                "success.foreground",
+            ],
+        ),
+        // Cada cosa tiene en el árbol el mismo color que en el editor.
+        (ink.table, &["base.blue"]),
+        (ink.column, &["base.magenta"]),
+        (ink.alias, &["base.cyan"]),
+        (ink.function, &["base.yellow"]),
+        (ink.string, &["base.green"]),
         (
             window.selection,
             &[
@@ -438,30 +535,63 @@ fn paint(window: &Surfaces, config: &mut Value) {
             ],
         ),
     ];
+    let colors = config["colors"].as_object_mut().expect("los colores");
     for (color, names) in groups {
         for name in names {
-            config["colors"][*name] = color.into();
+            colors.insert((*name).into(), color.into());
         }
+    }
+    // Estos se calculan a partir del color de partida, que ya no es el de siempre.
+    for name in [
+        "primary.hover.background",
+        "primary.active.background",
+        "secondary.hover.background",
+    ] {
+        colors.remove(name);
     }
 }
 
-/// Botón con el menú de temas.
-pub fn picker() -> impl IntoElement {
-    Button::new("theme")
-        .ghost()
-        .small()
-        .label("Tema")
-        .tooltip("Colores de la aplicación y del editor")
-        .dropdown_menu(|menu, _, cx| {
-            let current = current(cx);
-            THEMES.iter().fold(menu, |menu, (id, name)| {
-                menu.item(
-                    PopupMenuItem::new(*name)
-                        .checked(*id == current)
-                        .on_click(|_, _, cx| choose(id, cx)),
-                )
-            })
+/// Botón para cambiar entre claro y oscuro, y otro con todos los temas.
+pub fn picker(cx: &App) -> impl IntoElement {
+    let (icon, tip) = match Theme::global(cx).is_dark() {
+        true => (IconName::Sun, "Pasar al modo claro"),
+        false => (IconName::Moon, "Pasar al modo oscuro"),
+    };
+    let button = |id: &'static str, icon| Button::new(id).ghost().small().icon(icon);
+    div()
+        .flex()
+        .flex_shrink_0()
+        .child(
+            button("dark", icon)
+                .accessibility_label(tip)
+                .tooltip(tip)
+                .on_click(|_, _, cx| toggle_dark(cx)),
+        )
+        .child(
+            button("theme", IconName::Palette)
+                .accessibility_label("Tema")
+                .tooltip("Colores de la aplicación y del editor")
+                .dropdown_menu(|menu, _, cx| menu_of_themes(menu, cx)),
+        )
+}
+
+fn menu_of_themes(menu: PopupMenu, cx: &App) -> PopupMenu {
+    let current = current(cx);
+    let item = |id: &'static str, name: &'static str| {
+        PopupMenuItem::new(name)
+            .checked(id == current)
+            .on_click(move |_, _, cx| choose(id, cx))
+    };
+    let group = |menu: PopupMenu, title: &'static str, dark: bool| {
+        let themes = THEMES.iter().filter(|(id, _)| *id != AUTOMATIC);
+        let themes = themes.filter(|(id, _)| palette(id).dark == dark);
+        themes.fold(menu.separator().label(title), |menu, (id, name)| {
+            menu.item(item(id, name))
         })
+    };
+    let menu = menu.item(item(AUTOMATIC, "Automático, como el sistema"));
+    let menu = group(menu, "Claros", false);
+    group(menu, "Oscuros", true)
 }
 
 #[cfg(test)]
@@ -497,16 +627,16 @@ mod tests {
         for (id, _) in &THEMES[1..] {
             let palette = palette(id);
             let ink = &palette.syntax;
-            let background = match (&palette.window, palette.dark) {
-                (Some(window), _) => {
-                    assert!(contrast(window.foreground, window.background) > 7., "{id}");
-                    assert!(contrast(window.muted, window.panel) > 4., "{id}");
-                    assert!(contrast(window.on_primary, window.primary) > 4.5, "{id}");
-                    window.background
-                }
-                (None, true) => "#0a0a0a",
-                (None, false) => "#ffffff",
-            };
+            let window = &palette.window;
+            let background = window.background;
+            assert!(contrast(window.foreground, background) > 7., "{id}");
+            assert!(contrast(window.foreground, window.raised) > 4.5, "{id}");
+            assert!(contrast(window.muted, window.panel) > 4., "{id}");
+            assert!(contrast(window.on_primary, window.primary) > 4.5, "{id}");
+            for color in [window.danger, window.warning, window.success] {
+                assert!(contrast(color, background) > 4.5, "{id} {color}");
+                assert!(contrast(color, window.panel) > 4.5, "{id} {color}");
+            }
             for color in [
                 ink.keyword,
                 ink.function,

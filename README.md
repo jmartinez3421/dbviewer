@@ -29,7 +29,12 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 
 - El editor distingue por colores tablas, columnas, alias y funciones, señala los errores y los nombres que no existen, y pone las comillas que necesitan los nombres con mayúsculas en lo que se escribe. Deshacer las quita. Los nombres se comprueban contra los objetos que ya ha leído la conexión.
 - `ctrl-espacio` pide sugerencias, también la unión completa detrás de `join`. `cmd-.` ofrece arreglos en el cursor, como cambiar un `*` por sus columnas.
-- El tema se elige en el botón «Tema» de una conexión y vale para toda la aplicación.
+
+## Aspecto
+
+- El botón de la luna o el sol, arriba a la derecha en todas las pantallas, pasa del modo claro al oscuro. El de la paleta tiene los siete temas, y «Automático» sigue al sistema.
+- Cada cosa tiene el mismo color en el árbol que en el editor: las tablas, las vistas y las claves.
+- Las barras, los avisos, las etiquetas y los paneles vacíos están en `crates/dbv-ui/src/style.rs`. Una pantalla nueva debe usarlos.
 
 ## Datos guardados
 

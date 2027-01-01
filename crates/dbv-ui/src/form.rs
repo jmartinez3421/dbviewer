@@ -8,9 +8,9 @@ use dbv_core::{
     profile::{PasswordMode, Profile, SecretKind},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _,
@@ -23,6 +23,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+
+use crate::style;
 
 struct Engine {
     id: &'static str,
@@ -452,6 +454,19 @@ pub(crate) fn field(
         })
 }
 
+/// Título de un grupo de campos.
+fn section(text: &'static str, cx: &App) -> gpui_kit::Div {
+    let theme = cx.theme();
+    div()
+        .mt_1()
+        .pt_3()
+        .border_t_1()
+        .border_color(theme.border)
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
 fn row() -> gpui_kit::Div {
     div().flex().gap_3()
 }
@@ -460,6 +475,7 @@ impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, danger, warning) = (theme.border, theme.danger, theme.warning);
+        let panel = theme.title_bar;
         let working = self.working.is_some();
         let title = if self.is_new {
             "Nueva conexión"
@@ -481,10 +497,12 @@ impl Render for ConnectionForm {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .p_6()
+                    .w_full()
                     .max_w(px(640.))
-                    .child(div().text_xl().child(title))
+                    .mx_auto()
+                    .child(style::heading(title))
                     .child(
                         RadioGroup::horizontal("engine")
                             .children(
@@ -507,6 +525,7 @@ impl Render for ConnectionForm {
                                 cx.notify();
                             })),
                     )
+                    .child(section("Conexión", cx))
                     .child(
                         row()
                             .child(field("host", "Servidor", &self.host))
@@ -533,6 +552,7 @@ impl Render for ConnectionForm {
                                 cx.notify();
                             })),
                     )
+                    .child(section("Seguridad", cx))
                     .child(
                         RadioGroup::vertical("tls")
                             .children(TLS.iter().map(|(id, label)| Radio::new(*id).label(*label)))
@@ -556,6 +576,7 @@ impl Render for ConnectionForm {
                             })),
                     )
                     .when(self.tunnelled, |form| form.child(self.render_tunnel(cx)))
+                    .child(section("Este equipo", cx))
                     .child(
                         Checkbox::new("history")
                             .label("Guardar el historial de consultas en este equipo")
@@ -567,50 +588,59 @@ impl Render for ConnectionForm {
                     ),
             );
         // Siempre a la vista, por largo que sea el formulario.
-        let footer = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_6()
-            .py_3()
-            .border_t_1()
-            .border_color(border)
-            .children(self.messages.iter().enumerate().map(|(index, message)| {
-                let (text, failed) = match message {
-                    Message::Info(text) => (text, false),
-                    Message::Error(text) => (text, true),
-                };
-                let text = SharedString::from(text.clone());
-                div()
-                    .id(("message", index))
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(text.clone())
-                    .text_sm()
-                    .when(failed, |message| message.text_color(danger))
-                    .child(text)
-            }))
-            .child(
-                row()
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label("Guardar")
-                            .disabled(working)
-                            .on_click(cx.listener(|form, _, _, cx| form.save(cx))),
-                    )
-                    .child(
-                        Button::new("test")
-                            .label("Probar")
-                            .disabled(working)
-                            .on_click(cx.listener(|form, _, _, cx| form.test(cx))),
-                    )
-                    .child(
-                        Button::new("close")
-                            .label("Cancelar")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Closed))),
-                    ),
-            );
+        let footer =
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(border)
+                .bg(panel)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .max_w(px(640.))
+                        .mx_auto()
+                        .px_6()
+                        .py_3()
+                        .children(self.messages.iter().enumerate().map(|(index, message)| {
+                            let (text, failed) = match message {
+                                Message::Info(text) => (text, false),
+                                Message::Error(text) => (text, true),
+                            };
+                            let text = SharedString::from(text.clone());
+                            div()
+                                .id(("message", index))
+                                .role(Role::Status)
+                                .test_support()
+                                .aria_label(text.clone())
+                                .text_sm()
+                                .when(failed, |message| message.text_color(danger))
+                                .child(text)
+                        }))
+                        .child(
+                            row()
+                                .child(
+                                    Button::new("save")
+                                        .primary()
+                                        .label("Guardar")
+                                        .disabled(working)
+                                        .on_click(cx.listener(|form, _, _, cx| form.save(cx))),
+                                )
+                                .child(
+                                    Button::new("test")
+                                        .label("Probar")
+                                        .disabled(working)
+                                        .on_click(cx.listener(|form, _, _, cx| form.test(cx))),
+                                )
+                                .child(Button::new("close").label("Cancelar").on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(FormEvent::Closed)),
+                                )),
+                        ),
+                );
         div()
             .size_full()
             .flex()
