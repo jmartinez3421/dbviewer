@@ -13,5 +13,6 @@ pub mod page;
 pub mod panes;
 pub mod profile;
 pub mod results;
+pub mod settings;
 pub mod tabs;
 pub mod value;

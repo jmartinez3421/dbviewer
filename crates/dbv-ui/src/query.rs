@@ -17,7 +17,7 @@ use dbv_core::{
 };
 use dbv_sql::split::statement_is;
 use dbv_sql::{
-    effect::{Danger, commits_silently, danger},
+    effect::{Danger, commits_silently, danger, restructures},
     format::format,
     split,
 };
@@ -40,7 +40,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    complete::Suggest,
+    assist::{self, Assist},
     grid::{CellInput as Cell, Grid},
     inspect::{Inspector, InspectorEvent},
     panes::Pane,
@@ -91,6 +91,7 @@ pub const SUGGEST_KEYS: &str = "ctrl-space";
 
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
+    assist::init(cx);
     cx.bind_keys(edit::keys());
     cx.bind_keys([
         KeyBinding::new(RUN_KEYS, Run, Some(CONTEXT)),
@@ -180,6 +181,8 @@ pub enum EditorEvent {
     Edited,
     /// Dejó de tener el foco.
     Blurred,
+    /// Lo que se ejecutó pudo crear, cambiar o borrar tablas.
+    Restructured,
 }
 
 impl EventEmitter<EditorEvent> for QueryView {}
@@ -195,6 +198,11 @@ pub struct QueryView {
     /// Filas recibidas que conoce la tabla. El resultado puede tener ya más.
     rows: usize,
     editor: Entity<EditorState>,
+    assist: Entity<Assist>,
+    /// Lo último que se ejecutó aún no ha terminado.
+    awaited: bool,
+    /// Hay cambios de estructura que los demás aún no ven.
+    restructured: bool,
     table: Entity<TableState<Grid>>,
     /// Texto en el que alguna sentencia se quedó sin formato. Se avisa hasta que cambie.
     unformatted: Option<SharedString>,
@@ -241,11 +249,9 @@ impl QueryView {
     pub fn new(tab: Tab, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tab = Rc::new(tab);
         let text = SharedString::from(text.to_owned());
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
-                .default_value(text)
-        });
+        let syntax = *tab.syntax();
+        let editor = cx.new(|cx| assist::editor(text, syntax, window, cx));
+        let assist = cx.new(|cx| Assist::new(editor.clone(), window, cx));
         let edits = cx.subscribe(&editor, |view: &mut Self, editor, event, cx| match event {
             InputEvent::Change => {
                 let text = editor.read(cx).value();
@@ -308,6 +314,9 @@ impl QueryView {
             rows: 0,
             tab,
             editor,
+            assist,
+            awaited: false,
+            restructured: false,
             table,
             unformatted: None,
             formatting: None,
@@ -340,10 +349,21 @@ impl QueryView {
     }
 
     /// Ayuda a escribir con los objetos de la conexión.
-    pub fn suggest(&mut self, completer: Completer, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, _| {
-            editor.lsp_mut().completion_provider = Some(Rc::new(Suggest(completer)));
-        });
+    pub fn suggest(&mut self, completer: Completer, window: &mut Window, cx: &mut Context<Self>) {
+        self.assist
+            .update(cx, |assist, cx| assist.connect(completer, window, cx));
+    }
+
+    /// Pone las comillas que falten en lo que se acaba de escribir y lo ejecuta.
+    fn finish_and(
+        &mut self,
+        run: fn(&mut Self, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.assist
+            .update(cx, |assist, cx| assist.settle(window, cx));
+        run(self, cx);
     }
 
     /// Pide confirmación antes de lo más destructivo.
@@ -363,6 +383,10 @@ impl QueryView {
     /// Lo que hay escrito.
     pub fn text(&self, cx: &App) -> SharedString {
         self.editor.read(cx).value()
+    }
+
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
     }
 
     pub fn table(&self) -> &Entity<TableState<Grid>> {
@@ -392,6 +416,7 @@ impl QueryView {
             table.delegate().received()
         });
         if matches!(self.snapshot.phase, Phase::Finished(_)) {
+            self.finished(cx);
             self.reading = None;
             // Lo que se ordenó o filtró pudo quedarse corto.
             let table = self.table.read(cx).delegate();
@@ -404,6 +429,26 @@ impl QueryView {
         self.restore(cx);
         self.applied(cx);
         cx.notify();
+    }
+
+    /// Señala en el editor dónde falló y avisa si pueden haber cambiado las tablas.
+    fn finished(&mut self, cx: &mut Context<Self>) {
+        if self.restructured && !self.snapshot.in_transaction() {
+            self.restructured = false;
+            cx.emit(EditorEvent::Restructured);
+        }
+        let Phase::Finished(Outcome::Failed(error)) = &self.snapshot.phase else {
+            return;
+        };
+        // El plan se pide con otro texto, y el del editor pudo cambiar mientras tanto.
+        let same = !self.script.plan && self.editor.read(cx).value() == self.script.text;
+        if !mem::take(&mut self.awaited) || !same {
+            return;
+        }
+        let statement = self.script.statements.get(self.snapshot.statement);
+        let place = statement.zip(error.position);
+        let place = place.map(|(range, at)| (range.start + at, error.to_string()));
+        self.assist.update(cx, |assist, cx| assist.fail(place, cx));
     }
 
     /// Ordena y filtra las filas leídas, en segundo plano.
@@ -586,6 +631,9 @@ impl QueryView {
                         editor.replace_all(new, window, cx);
                         editor.set_selected_range(cursor..cursor, cx);
                     });
+                    // El aviso del cambio llega al terminar esta actualización.
+                    let assist = view.assist.clone();
+                    cx.defer(move |cx| assist.update(cx, |assist, _| assist.forget()));
                 }
                 let skipped = formatted.skipped > 0;
                 view.unformatted = skipped.then(|| view.editor.read(cx).value());
@@ -640,10 +688,14 @@ impl QueryView {
         self.plan = None;
         let statements: Vec<_> = script.texts().map(str::to_owned).collect();
         if !statements.is_empty() && self.tab.run_script(&script.text[source], statements) {
+            let syntax = self.tab.syntax();
+            self.restructured |= script.texts().any(|text| restructures(text, syntax));
+            self.awaited = true;
             self.texts = script.texts().map(|text| text.to_owned().into()).collect();
             self.script = script;
             self.shown = 0;
             self.saved = None;
+            self.assist.update(cx, |assist, cx| assist.fail(None, cx));
             self.sync(cx);
         }
     }
@@ -1187,10 +1239,16 @@ impl Render for QueryView {
         };
         Self::listen(div(), cx)
             .key_context(CONTEXT)
-            .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
+            .on_action(cx.listener(|view, _: &Run, window, cx| {
+                view.finish_and(Self::run, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &Format, window, cx| view.format(window, cx)))
-            .on_action(cx.listener(|view, _: &Explain, _, cx| view.explain(cx)))
-            .on_action(cx.listener(|view, _: &RunAll, _, cx| view.run_all(cx)))
+            .on_action(cx.listener(|view, _: &Explain, window, cx| {
+                view.finish_and(Self::explain, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &RunAll, window, cx| {
+                view.finish_and(Self::run_all, window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1200,9 +1258,16 @@ impl Render for QueryView {
                         .remember(v_resizable("query"), panes)
                         .child(
                             EDITOR.panel(panes).child(
-                                div().id("editor").test_support().size_full().child(
-                                    Editor::new(&self.editor).aria_label("Consulta").h_full(),
-                                ),
+                                div()
+                                    .id("editor")
+                                    .test_support()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().flex_1().min_h_0().child(
+                                        Editor::new(&self.editor).aria_label("Consulta").h_full(),
+                                    ))
+                                    .child(self.assist.clone()),
                             ),
                         )
                         .child(
@@ -1221,17 +1286,25 @@ impl Render for QueryView {
                                                     .primary()
                                                     .label("Ejecutar")
                                                     .disabled(!runnable)
-                                                    .on_click(
-                                                        cx.listener(|view, _, _, cx| view.run(cx)),
-                                                    ),
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.finish_and(Self::run, window, cx);
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new("run-all")
                                                     .label("Ejecutar todo")
                                                     .disabled(!runnable)
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        view.run_all(cx)
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.finish_and(
+                                                                Self::run_all,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new("format")
@@ -1251,8 +1324,8 @@ impl Render for QueryView {
                                                         "Ver el plan sin ejecutar la sentencia",
                                                     )
                                                     .disabled(!runnable)
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        view.explain(cx)
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.finish_and(Self::explain, window, cx);
                                                     }))
                                             }))
                                             .child(

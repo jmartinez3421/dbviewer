@@ -1,8 +1,10 @@
 //! Coordinador: comandos, estado por pestaña e instantáneas.
 
 pub mod arrange;
+mod check;
 pub mod complete;
 pub mod connections;
+pub mod describe;
 pub mod drafts;
 pub mod edit;
 pub mod explorer;

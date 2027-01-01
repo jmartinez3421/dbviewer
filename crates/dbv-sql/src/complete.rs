@@ -7,7 +7,10 @@ use std::ops::Range;
 
 use dbv_core::capabilities::Syntax;
 
-use crate::split::{Token, at, statements, tokens};
+use crate::{
+    parts::{Part, parts, quote},
+    split::{at, statements},
+};
 
 /// Palabras que no sirven como nombre sin comillas ni como alias. También se sugieren.
 pub const KEYWORDS: &[&str] = &[
@@ -97,44 +100,16 @@ pub const KEYWORDS: &[&str] = &[
     "with",
 ];
 
-/// Funciones comunes a los motores.
-pub const FUNCTIONS: &[&str] = &[
-    "abs",
-    "avg",
-    "ceil",
-    "coalesce",
-    "concat",
-    "count",
-    "current_date",
-    "current_timestamp",
-    "dense_rank",
-    "floor",
-    "greatest",
-    "lag",
-    "lead",
-    "least",
-    "length",
-    "lower",
-    "max",
-    "min",
-    "now",
-    "nullif",
-    "rank",
-    "replace",
-    "round",
-    "row_number",
-    "substring",
-    "sum",
-    "trim",
-    "upper",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     /// Dónde empieza la palabra que se está escribiendo.
     pub start: usize,
-    /// Lo que ya se ha escrito de ella.
+    /// Dónde acaba lo que hay que sustituir: el cursor, o las comillas que tenga detrás.
+    pub end: usize,
+    /// Lo que ya se ha escrito de ella, sin las comillas.
     pub prefix: String,
+    /// Se está escribiendo entre comillas: solo puede ser un nombre.
+    pub quoted: bool,
     pub place: Place,
     /// Tablas que usa la sentencia.
     pub tables: Vec<Table>,
@@ -148,8 +123,14 @@ pub enum Place {
     Start,
     /// El nombre de una tabla.
     Table,
+    /// El de otra tabla que se une a las anteriores.
+    Join,
     /// Detrás de un punto: un alias, una tabla o un esquema.
     Member(Vec<String>),
+    /// La condición de un `join`.
+    On,
+    /// Un tipo, detrás de `::` o en `cast(… as …)`.
+    Type,
     /// Cualquier otro sitio, donde suele ir una columna.
     Expression,
 }
@@ -171,13 +152,10 @@ impl Table {
 /// `None` si en ese punto no hay nada que sugerir.
 pub fn context(text: &str, cursor: usize, syntax: &Syntax) -> Option<Context> {
     let range = statement(text, cursor, syntax)?;
-    let parts: Vec<Part<'_>> = tokens(&text[range.clone()], syntax)
-        .map(|(token, at)| Part {
-            text: &text[range.start + at.start..range.start + at.end],
-            range: range.start + at.start..range.start + at.end,
-            word: matches!(token, Token::Word(_)),
-        })
-        .collect();
+    if let Some(open) = quoted_at(text, range.clone(), cursor, syntax) {
+        return inside_quotes(text, open, cursor, syntax);
+    }
+    let parts: Vec<Part<'_>> = parts(text, range, syntax).collect();
     let (mut start, mut prefix) = (cursor, "");
     for part in &parts {
         if part.range.start >= cursor || part.range.end < cursor {
@@ -199,11 +177,45 @@ pub fn context(text: &str, cursor: usize, syntax: &Syntax) -> Option<Context> {
         .count();
     Some(Context {
         start,
+        end: cursor,
         prefix: prefix.to_owned(),
+        quoted: false,
         place: place(&parts[..before], syntax),
         named: named(&parts, syntax),
         // Lo que se está escribiendo aún no es una tabla ni un alias.
         tables: tables(&without(parts, start, prefix), syntax),
+    })
+}
+
+/// Dónde se abren las comillas del nombre en el que está el cursor.
+fn quoted_at(text: &str, range: Range<usize>, cursor: usize, syntax: &Syntax) -> Option<usize> {
+    let mut parts = parts(text, range, syntax);
+    let part = parts.find(|part| part.range.end >= cursor && part.range.start < cursor)?;
+    let inside = text.get(part.range.start + 1..cursor)?;
+    let fits = !inside.contains(['\n', quote(syntax)]);
+    (part.is_quoted(syntax) && fits).then_some(part.range.start)
+}
+
+/// Como si no estuvieran las comillas: pueden faltar las del final y no se entendería el
+/// resto de la sentencia.
+fn inside_quotes(text: &str, open: usize, cursor: usize, syntax: &Syntax) -> Option<Context> {
+    let prefix = &text[open + 1..cursor];
+    let closed = text[cursor..].starts_with(quote(syntax));
+    let plain = |c: char| match c.is_alphanumeric() {
+        true => c.to_string(),
+        false => "_".repeat(c.len_utf8()),
+    };
+    let word: String = prefix.chars().map(plain).collect();
+    let after = &text[cursor + usize::from(closed)..];
+    let space = if closed { " " } else { "" };
+    let bare = [&text[..open], " ", &word, space, after].concat();
+    let context = context(&bare, cursor, syntax)?;
+    Some(Context {
+        start: open,
+        end: cursor + usize::from(closed),
+        prefix: prefix.to_owned(),
+        quoted: true,
+        ..context
     })
 }
 
@@ -226,8 +238,39 @@ pub fn identifier(name: &str, syntax: &Syntax) -> String {
     if !name.is_empty() && !digit && !reserved && name.chars().all(plain) {
         return name.to_owned();
     }
-    let quote = if syntax.backticks { "`" } else { "\"" };
-    format!("{quote}{}{quote}", name.replace(quote, &quote.repeat(2)))
+    quoted(name, syntax)
+}
+
+/// Un nombre entre comillas.
+pub fn quoted(name: &str, syntax: &Syntax) -> String {
+    let quote = quote(syntax).to_string();
+    format!("{quote}{}{quote}", name.replace(&quote, &quote.repeat(2)))
+}
+
+/// Con qué columnas de otra tabla se corresponden las de una.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub table: Vec<String>,
+    pub referenced: Vec<String>,
+}
+
+/// Lee `(a, b) references t (c, d)`, como lo escribe el motor.
+pub fn foreign_key(definition: &str, syntax: &Syntax) -> Option<ForeignKey> {
+    let parts = parts(definition, 0..definition.len(), syntax);
+    let parts: Vec<_> = parts.filter(|part| !part.is_space()).collect();
+    let (before, after) = parts.split_at(parts.iter().position(|part| part.is("references"))?);
+    let names = |parts: &[Part<'_>]| -> Vec<String> {
+        parts.iter().filter_map(|part| part.name(syntax)).collect()
+    };
+    let open = after.iter().position(|part| part.text == "(")?;
+    let close = after.iter().position(|part| part.text == ")")?;
+    let key = ForeignKey {
+        columns: names(before),
+        table: names(&after[1..open]),
+        referenced: names(after.get(open..close)?),
+    };
+    (key.columns.len() == key.referenced.len() && !key.table.is_empty()).then_some(key)
 }
 
 /// Sentencia en la que está el cursor. Los espacios de detrás son suyos, pero no lo que
@@ -251,29 +294,7 @@ fn statement(text: &str, cursor: usize, syntax: &Syntax) -> Option<Range<usize>>
     })
 }
 
-struct Part<'a> {
-    text: &'a str,
-    range: Range<usize>,
-    word: bool,
-}
-
 impl Part<'_> {
-    fn is(&self, word: &str) -> bool {
-        self.word && self.text.eq_ignore_ascii_case(word)
-    }
-
-    fn is_any(&self, words: &[&str]) -> bool {
-        words.iter().any(|word| self.is(word))
-    }
-
-    fn is_space(&self) -> bool {
-        let text = self.text;
-        text.trim().is_empty()
-            || text.starts_with("--")
-            || text.starts_with("/*")
-            || (text.len() > 1 && text.starts_with('#'))
-    }
-
     /// El cursor está dentro de un texto, un comentario o un nombre entre comillas.
     fn covers(&self, cursor: usize) -> bool {
         let text = self.text;
@@ -291,17 +312,6 @@ impl Part<'_> {
             _ => false,
         };
         cursor < self.range.end || !closed
-    }
-
-    /// Un nombre, sin sus comillas.
-    fn name(&self, syntax: &Syntax) -> Option<String> {
-        if self.word {
-            return Some(self.text.to_owned());
-        }
-        let quote = if syntax.backticks { '`' } else { '"' };
-        let inside = self.text.strip_prefix(quote)?.strip_suffix(quote)?;
-        let doubled = quote.to_string().repeat(2);
-        Some(inside.replace(&doubled, &quote.to_string()))
     }
 }
 
@@ -321,7 +331,22 @@ fn place(before: &[Part<'_>], syntax: &Syntax) -> Place {
         }
         return Place::Member(path);
     }
-    if last.is_any(&["from", "join", "into", "update", "table", "truncate"]) {
+    if last.is("on") {
+        return Place::On;
+    }
+    let cast = |opener: &Part<'_>| opener.is_any(&["cast", "try_cast"]);
+    let casts = || {
+        let opens = before.iter().rposition(|part| part.text == "(");
+        let opener = opens.and_then(|at| at.checked_sub(1));
+        last.is("as") && opener.is_some_and(|at| cast(&before[at]))
+    };
+    if matches!(before, [.., a, b] if a.text == ":" && b.text == ":") || casts() {
+        return Place::Type;
+    }
+    if last.is("join") {
+        return Place::Join;
+    }
+    if last.is_any(&["from", "into", "update", "table", "truncate"]) {
         return Place::Table;
     }
     if last.text == "," {
@@ -453,13 +478,20 @@ mod tests {
             ("select * from cli|entes where a", Place::Table, "cli"),
             ("select * from a, b|", Place::Table, "b"),
             ("insert into t|", Place::Table, "t"),
+            ("select * from a join t|", Place::Join, "t"),
             ("select a, n| from t", Place::Expression, "n"),
             (
                 "select * from a where x in (select 1), y|",
                 Place::Expression,
                 "y",
             ),
-            ("select * from a join b on |", Place::Expression, ""),
+            ("select * from a join b on |", Place::On, ""),
+            ("select * from a join b on a.x = |", Place::Expression, ""),
+            ("select a::nu|", Place::Type, "nu"),
+            ("select cast(a as |", Place::Type, ""),
+            ("select \"Mi C|\" from t", Place::Expression, "Mi C"),
+            ("select * from \"Mi| where a = \"b\"", Place::Table, "Mi"),
+            ("select c.\"No|\" from t c", member(&["c"]), "No"),
             ("select c.| from clientes c", member(&["c"]), ""),
             ("select v.\"Mi T\".no| from t", member(&["v", "Mi T"]), "no"),
             ("select 'a' |", Place::Expression, ""),
@@ -478,7 +510,7 @@ mod tests {
             "select 1; -- fr|",
             "select /* fr| */ 1",
             "select $$ fr| $$",
-            "select \"fr|\"",
+            "select $$ \"fr|\" $$",
             "select 12|",
         ] {
             assert_eq!(place_of(text), None, "{text}");
@@ -525,6 +557,34 @@ mod tests {
             assert_eq!(identifier(name, &Syntax::POSTGRES), postgres);
             assert_eq!(identifier(name, &Syntax::MYSQL), mysql);
         }
+    }
+
+    #[test]
+    fn the_quotes_are_part_of_what_is_replaced() {
+        let context = at_mark("select \"No|\" from t", &Syntax::POSTGRES).unwrap();
+        assert_eq!((context.start, context.end, context.quoted), (7, 11, true));
+        assert_eq!(context.tables[0].path, ["t"]);
+        let context = at_mark("select `No| from t", &Syntax::MYSQL).unwrap();
+        assert_eq!((context.start, context.end), (7, 10));
+        assert!(at_mark("select \"No|\" from t", &Syntax::MYSQL).is_none());
+    }
+
+    #[test]
+    fn a_foreign_key_is_understood() {
+        let key = |text, syntax| {
+            let key = foreign_key(text, syntax).unwrap();
+            [key.columns, key.table, key.referenced].map(|names| names.join("."))
+        };
+        let text = "(\"Cliente\", b) REFERENCES ventas.\"Mi T\"(id, x) ON DELETE CASCADE";
+        assert_eq!(
+            key(text, &Syntax::POSTGRES),
+            ["Cliente.b", "ventas.Mi T", "id.x"]
+        );
+        assert_eq!(
+            key("(a) REFERENCES t(id)", &Syntax::MYSQL),
+            ["a", "t", "id"]
+        );
+        assert_eq!(foreign_key("(a)", &Syntax::MYSQL), None);
     }
 
     #[test]

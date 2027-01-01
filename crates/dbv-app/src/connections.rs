@@ -281,6 +281,13 @@ impl Connections {
         })
     }
 
+    /// Recuerda una preferencia. No avisa si no se puede guardar.
+    pub fn save_setting(&self, name: &'static str, value: String) {
+        self.journal.send(move |store| {
+            let _ = store.save_setting(name, &value);
+        });
+    }
+
     /// Espera a que se guarde lo que está en la cola, antes de cerrar la aplicación.
     pub fn flush(&self) -> BoxFuture<'static, ()> {
         let flushed = self.journal.ask(|_| Ok(()));

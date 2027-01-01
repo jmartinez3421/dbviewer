@@ -443,14 +443,12 @@ impl QueryView {
         };
         let (rows, statements): (Vec<_>, Vec<_>) = plan.into_iter().unzip();
         let text = statements.join(";\n") + ";";
+        let syntax = *self.tab.syntax();
         self.failure = None;
         self.review = Some(Review {
             statements,
             rows,
-            shown: cx.new(|cx| {
-                let state = EditorState::new(window, cx).language("sql");
-                state.default_value(text)
-            }),
+            shown: cx.new(|cx| assist::editor(text.into(), syntax, window, cx)),
         });
         cx.notify();
     }

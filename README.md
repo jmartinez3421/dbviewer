@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con autocompletado, formato, historial, transacciones manuales y exportación a CSV y JSON.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, transacciones manuales y exportación a CSV y JSON.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -24,6 +24,12 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcc
 | `cargo run --release -p spike-grid -- --bench` | Mide esa tabla; tarda alrededor de un minuto |
 
 Al abrir una consulta con su dirección, la contraseña se lee de la variable `DBV_PASSWORD`. Para un servidor local sin certificado, añade `?tls=disable` a la dirección.
+
+## Editor SQL
+
+- El editor distingue por colores tablas, columnas, alias y funciones, señala los errores y los nombres que no existen, y pone las comillas que necesitan los nombres con mayúsculas en lo que se escribe. Deshacer las quita. Los nombres se comprueban contra los objetos que ya ha leído la conexión.
+- `ctrl-espacio` pide sugerencias, también la unión completa detrás de `join`. `cmd-.` ofrece arreglos en el cursor, como cambiar un `*` por sus columnas.
+- El tema se elige en el botón «Tema» de una conexión y vale para toda la aplicación.
 
 ## Datos guardados
 

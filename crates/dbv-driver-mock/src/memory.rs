@@ -14,6 +14,7 @@ use dbv_core::{
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
+    settings::SettingStore,
     tabs::{SavedTab, TabStore},
 };
 
@@ -98,6 +99,7 @@ pub struct MemoryJournal {
     /// La última parte indica si está cerrada.
     tabs: Mutex<Vec<(ProfileId, SavedTab, bool)>>,
     panes: Mutex<HashMap<String, u32>>,
+    settings: Mutex<HashMap<String, String>>,
 }
 
 impl HistoryStore for MemoryJournal {
@@ -173,6 +175,17 @@ impl TabStore for MemoryJournal {
             *closed = false;
             tab.clone()
         }))
+    }
+}
+
+impl SettingStore for MemoryJournal {
+    fn setting(&self, name: &str) -> Result<Option<String>, StorageError> {
+        Ok(lock(&self.settings).get(name).cloned())
+    }
+
+    fn save_setting(&self, name: &str, value: &str) -> Result<(), StorageError> {
+        lock(&self.settings).insert(name.to_owned(), value.to_owned());
+        Ok(())
     }
 }
 
