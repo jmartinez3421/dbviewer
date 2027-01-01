@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en la primera parte del MVP: guarda conexiones a PostgreSQL y MySQL, y ejecuta consultas.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas y ejecuta consultas en varias pestañas.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)

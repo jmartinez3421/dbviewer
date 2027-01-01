@@ -20,6 +20,7 @@ use dbv_storage::{secrets::SystemSecrets, spill::EncryptedSpills, workspace::Wor
 use dbv_transport as _;
 use dbv_ui::{
     connection::{self, Connection},
+    icons::Icons,
     query::{self, QueryView},
     shell::Shell,
 };
@@ -98,15 +99,13 @@ fn main() -> ExitCode {
     let handle = runtime.handle().clone();
     let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
     let results = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            query::init(cx);
-            match requested {
-                Some(connection) => open_query(&handle, results, connection, cx),
-                None => open_shell(&handle, results, cx),
-            }
-        });
+    gpui_kit::application().with_assets(Icons).run(move |cx| {
+        gpui_kit::init(cx);
+        query::init(cx);
+        match requested {
+            Some(connection) => open_query(&handle, results, connection, cx),
+            None => open_shell(&handle, results, cx),
+        }
+    });
     ExitCode::SUCCESS
 }

@@ -33,6 +33,10 @@ impl Connector for FakePostgres {
         "postgres"
     }
 
+    fn preview(&self, object: &[String]) -> String {
+        self.0.preview(object)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         if c.password.expose() == "clave" {
             return self.0.test(t, c);
@@ -107,7 +111,7 @@ fn a_connection_is_created_and_opened(cx: &mut TestAppContext) {
 
     f.click(("open", 0_usize));
     f.wait("la consulta", |f| f.exists("run"));
-    f.write("input-state", "rows 3");
+    f.write("editor", "rows 3");
     f.click("run");
     f.wait_status("3 filas");
     f.click("back");
@@ -147,7 +151,7 @@ fn a_password_that_is_not_saved_is_asked(cx: &mut TestAppContext) {
         window.press("enter", cx);
     });
     f.wait("la consulta", |f| f.exists("run"));
-    f.write("input-state", "rows 2");
+    f.write("editor", "rows 2");
     f.click("run");
     f.wait_status("2 filas");
 }
@@ -187,12 +191,96 @@ fn leaving_an_open_transaction_asks_first(cx: &mut TestAppContext) {
     create(&mut f, true);
     f.click(("open", 0_usize));
     f.wait("la consulta", |f| f.exists("run"));
-    f.write("input-state", "begin");
+    f.write("editor", "begin");
     f.click("run");
     f.wait_status("Hecho");
     f.click("back");
     f.click("stay");
     assert!(f.exists("run"));
+    f.click("back");
+    f.click("leave");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+}
+
+/// Abre la conexión «ventas» y espera al árbol.
+fn enter(f: &mut Fixture<'_>) {
+    create(f, true);
+    f.click(("open", 0_usize));
+    f.wait("el árbol", |f| f.shows("principal, esquema"));
+}
+
+#[gpui_kit::test]
+fn a_table_is_found_and_read_from_the_tree(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("las tablas", |f| f.shows("tabla_003, tabla"));
+    f.write("filter", "tabla_24");
+    f.wait("el filtro", |f| f.shows("tabla_249, tabla"));
+    assert!(!f.shows("tabla_003, tabla"));
+    f.click(("node", 1_usize));
+    f.wait("las columnas", |f| f.shows("nombre, text"));
+
+    f.write("editor", "sleep 1");
+    f.click(("data", 1_usize));
+    f.wait_status("1000 filas");
+    assert!(
+        f.shows("tabla_240"),
+        "la pestaña lleva el nombre de la tabla"
+    );
+    // La consulta que ya había sigue en su pestaña.
+    f.click(("tab", 0_usize));
+    f.wait_status("Sin ejecutar");
+    f.click("run");
+    f.wait_status("Hecho");
+}
+
+#[gpui_kit::test]
+fn a_double_click_reads_a_table(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("las tablas", |f| f.shows("tabla_003, tabla"));
+    f.update(|window, cx| {
+        window.render_frame(cx);
+        window.double_click(("node", 1_usize), cx);
+    });
+    f.wait_status("1000 filas");
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_asks_only_with_an_open_transaction(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    f.write("editor", "begin");
+    f.click("run");
+    f.wait_status("Hecho");
+    f.click("new-tab");
+    f.wait_status("Sin ejecutar");
+
+    // Cada pestaña tiene su transacción.
+    f.click(("close-tab", 1_usize));
+    assert!(!f.exists(("tab", 1_usize)));
+    f.click(("close-tab", 0_usize));
+    f.click("stay");
+    assert!(f.exists(("tab", 0_usize)));
+    f.click(("close-tab", 0_usize));
+    f.click("leave");
+    f.wait("la pestaña nueva", |f| f.status() == "Sin ejecutar");
+    // Ya no queda ninguna transacción: se sale sin preguntar.
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+}
+
+#[gpui_kit::test]
+fn leaving_looks_at_every_tab(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    f.write("editor", "begin");
+    f.click("run");
+    f.wait_status("Hecho");
+    f.click("new-tab");
+    f.wait_status("Sin ejecutar");
     f.click("back");
     f.click("leave");
     f.wait("la lista", |f| f.exists(("profile", 0_usize)));

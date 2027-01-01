@@ -34,6 +34,10 @@ impl Connector for Counting {
         self.inner.id()
     }
 
+    fn preview(&self, object: &[String]) -> String {
+        self.inner.preview(object)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         self.inner.test(t, c)
     }

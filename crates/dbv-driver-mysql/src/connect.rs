@@ -21,6 +21,12 @@ impl Connector for MySqlConnector {
         "mysql"
     }
 
+    fn preview(&self, object: &[String]) -> String {
+        let quote = |name: &String| format!("`{}`", name.replace('`', "``"));
+        let path: Vec<_> = object.iter().map(quote).collect();
+        format!("select * from {}", path.join("."))
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,

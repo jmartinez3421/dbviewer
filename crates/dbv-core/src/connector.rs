@@ -32,6 +32,9 @@ pub trait Connector: Send + Sync {
     /// Identificador estable, como `postgres`.
     fn id(&self) -> &'static str;
 
+    /// Consulta que lee todas las filas de un objeto, dado por su ruta completa.
+    fn preview(&self, object: &[String]) -> String;
+
     /// Prueba la conexión y detalla cada etapa intentada, en orden.
     /// La primera que falla es la última del informe.
     fn test<'a>(
@@ -282,6 +285,13 @@ pub enum ObjectKind {
     Table,
     View,
     Collection,
+}
+
+impl ObjectKind {
+    /// Contiene otros objetos. Los demás tienen campos y filas.
+    pub fn is_container(self) -> bool {
+        matches!(self, Self::Catalog | Self::Schema)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
