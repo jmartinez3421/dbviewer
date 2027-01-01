@@ -1,124 +1,30 @@
 //! Recorrido completo: se pulsa en la interfaz y se comprueba lo que muestra.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+mod common;
 
+use std::sync::Arc;
+
+use common::Fixture;
 use dbv_app::tab::Tab;
 use dbv_core::{
     connector::{Credentials, Target},
-    results::{Limits, ResultStore},
+    results::Limits,
 };
 use dbv_driver_mock::{MockConnector, Profile};
-use dbv_storage::spill::EncryptedSpills;
 use dbv_ui::query::{self, QueryView};
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ScrollDelta, TestAppContext, Window,
-    base::Root,
-    point, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
-};
-use tokio::runtime::Runtime;
-
-const SELECT_ALL: &str = if cfg!(target_os = "macos") {
-    "cmd-a"
-} else {
-    "ctrl-a"
-};
-
-/// La interfaz usa el reloj simulado de GPUI; el coordinador, hilos y disco reales.
-struct Fixture<'a> {
-    cx: &'a mut TestAppContext,
-    window: AnyWindowHandle,
-    // Se descarta al final, cuando ya no quedan tareas de la pestaña.
-    _runtime: Runtime,
-}
+use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
 
 fn open<'a>(cx: &'a mut TestAppContext, text: &str, limits: Limits) -> Fixture<'a> {
-    cx.executor().allow_parking();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        query::init(cx);
-    });
-    let runtime = Runtime::new().unwrap();
-    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
-    let tab = Tab::open(
-        runtime.handle(),
-        Arc::new(MockConnector::new(Profile::Relational)),
-        Target::default(),
-        Credentials::default(),
-        Arc::new(ResultStore::new(limits, Box::new(spills))),
-    );
-    let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
-        let view = cx.new(|cx| QueryView::new(tab, text, window, cx));
-        Root::new(view, window, cx)
-    });
-    Fixture {
-        cx,
-        window: window.into(),
-        _runtime: runtime,
-    }
-}
-
-impl Fixture<'_> {
-    fn update<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> R {
-        self.cx
-            .update_window(self.window, |_, window, cx| update(window, cx))
-            .unwrap()
-    }
-
-    fn click(&mut self, id: &'static str) {
-        self.update(|window, cx| {
-            window.render_frame(cx);
-            window.click(id, cx);
-        });
-    }
-
-    fn status(&mut self) -> String {
-        self.update(|window, cx| {
-            window.render_frame(cx);
-            let status = window.find("status");
-            status.label().unwrap_or_default().to_owned()
-        })
-    }
-
-    #[track_caller]
-    fn wait(&mut self, what: &str, mut condition: impl FnMut(&mut Self) -> bool) {
-        let limit = Instant::now() + Duration::from_secs(10);
-        while !condition(self) {
-            let status = self.status();
-            assert!(Instant::now() < limit, "no llegó: {what}; estado: {status}");
-            std::thread::sleep(Duration::from_millis(2));
-            self.cx.run_until_parked();
-        }
-    }
-
-    #[track_caller]
-    fn wait_status(&mut self, text: &str) {
-        self.wait(text, |f| f.status().contains(text));
-    }
-
-    fn shows(&mut self, cell: &str) -> bool {
-        self.update(|window, cx| {
-            window.render_frame(cx);
-            !window.find_all_by_label(cell).is_empty()
-        })
-    }
-
-    /// Filas que dice haber recibido.
-    fn received(&mut self) -> u64 {
-        let status = self.status();
-        let mut words = status.split(' ');
-        words.find_map(|word| word.parse().ok()).unwrap_or(0)
-    }
-
-    fn scroll(&mut self, rows: f32) {
-        self.update(|window, cx| {
-            let delta = ScrollDelta::Lines(point(0., -rows));
-            window.scroll("table-inner", delta, cx);
-        });
-    }
+    common::open(cx, |runtime, window, cx| {
+        let tab = Tab::open(
+            runtime,
+            Arc::new(MockConnector::new(Profile::Relational)),
+            Target::default(),
+            Credentials::default(),
+            common::results(limits),
+        );
+        cx.new(|cx| QueryView::new(tab, text, window, cx))
+    })
 }
 
 #[gpui_kit::test]
@@ -166,13 +72,9 @@ fn a_query_can_be_cancelled_and_another_one_run(cx: &mut TestAppContext) {
     f.click("cancel");
     f.wait_status("Consulta cancelada");
 
-    f.update(|window, cx| {
-        window.click("input-state", cx);
-        window.press(SELECT_ALL, cx);
-        window.input("rows 3", cx);
-        // El atajo equivale al botón.
-        window.press(query::RUN_KEYS, cx);
-    });
+    f.write("input-state", "rows 3");
+    // El atajo equivale al botón.
+    f.update(|window, cx| window.press(query::RUN_KEYS, cx));
     f.wait_status("3 filas");
     assert!(f.shows("fila 2"));
 }
@@ -184,11 +86,7 @@ fn a_new_result_replaces_the_previous_one(cx: &mut TestAppContext) {
     f.wait_status("hay más");
     f.scroll(300.);
     assert!(!f.shows("fila 1"));
-    f.update(|window, cx| {
-        window.click("input-state", cx);
-        window.press(SELECT_ALL, cx);
-        window.input("rows 90", cx);
-    });
+    f.write("input-state", "rows 90");
     f.click("run");
     f.wait_status("90 filas");
     assert!(f.shows("fila 1"));

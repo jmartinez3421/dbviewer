@@ -279,6 +279,15 @@ async fn a_failed_connection_is_reported() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_is_given_up() {
+    let slow = mock().with_latency(Duration::from_secs(3600));
+    let f = open_with(slow, Limits::default(), FakeDisk { full: false });
+    f.run("rows 1");
+    let (_, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::Connect(Stage::Network)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_paused_read_can_be_replaced() {
     let f = open();
     f.run("sleep 1000");

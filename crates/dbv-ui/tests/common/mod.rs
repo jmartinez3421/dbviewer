@@ -1,0 +1,136 @@
+//! Una ventana de prueba y cómo manejarla.
+//!
+//! La interfaz usa el reloj simulado de GPUI; el coordinador, hilos y disco reales.
+#![allow(dead_code, reason = "cada archivo de pruebas usa una parte")]
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use dbv_core::results::{Limits, ResultStore};
+use dbv_storage::spill::EncryptedSpills;
+use dbv_ui::query;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, ScrollDelta, TestAppContext,
+    Window,
+    base::Root,
+    point, px, size,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use tokio::runtime::{Handle, Runtime};
+
+pub const SELECT_ALL: &str = if cfg!(target_os = "macos") {
+    "cmd-a"
+} else {
+    "ctrl-a"
+};
+
+pub struct Fixture<'a> {
+    cx: &'a mut TestAppContext,
+    window: AnyWindowHandle,
+    // Se descarta al final, cuando ya no quedan tareas de la ventana.
+    _runtime: Runtime,
+}
+
+pub fn results(limits: Limits) -> Arc<ResultStore> {
+    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
+    Arc::new(ResultStore::new(limits, Box::new(spills)))
+}
+
+pub fn open<'a, V: Render>(
+    cx: &'a mut TestAppContext,
+    build: impl FnOnce(&Handle, &mut Window, &mut Context<Root>) -> Entity<V>,
+) -> Fixture<'a> {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        query::init(cx);
+    });
+    let runtime = Runtime::new().unwrap();
+    let window = cx.open_window(size(px(900.), px(800.)), |window, cx| {
+        let view = build(runtime.handle(), window, cx);
+        Root::new(view, window, cx)
+    });
+    Fixture {
+        cx,
+        window: window.into(),
+        _runtime: runtime,
+    }
+}
+
+impl Fixture<'_> {
+    pub fn update<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.cx
+            .update_window(self.window, |_, window, cx| update(window, cx))
+            .unwrap()
+    }
+
+    pub fn click(&mut self, id: impl Into<gpui_kit::ElementId>) {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        });
+    }
+
+    pub fn status(&mut self) -> String {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            let status = window.find("status");
+            status.label().unwrap_or_default().to_owned()
+        })
+    }
+
+    #[track_caller]
+    pub fn wait(&mut self, what: &str, mut condition: impl FnMut(&mut Self) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !condition(self) {
+            assert!(Instant::now() < limit, "no llegó: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+            self.cx.run_until_parked();
+        }
+    }
+
+    #[track_caller]
+    pub fn wait_status(&mut self, text: &str) {
+        self.wait(text, |f| f.status().contains(text));
+    }
+
+    pub fn shows(&mut self, cell: &str) -> bool {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            !window.find_all_by_label(cell).is_empty()
+        })
+    }
+
+    /// Filas que dice haber recibido.
+    pub fn received(&mut self) -> u64 {
+        let status = self.status();
+        let mut words = status.split(' ');
+        words.find_map(|word| word.parse().ok()).unwrap_or(0)
+    }
+
+    pub fn scroll(&mut self, rows: f32) {
+        self.update(|window, cx| {
+            let delta = ScrollDelta::Lines(point(0., -rows));
+            window.scroll("table-inner", delta, cx);
+        });
+    }
+
+    /// Sustituye lo que haya en un campo.
+    pub fn write(&mut self, field: &'static str, text: &str) {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(field, cx);
+            window.press(SELECT_ALL, cx);
+            window.input(text, cx);
+        });
+    }
+
+    pub fn exists(&mut self, id: impl Into<gpui_kit::ElementId>) -> bool {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+    }
+}

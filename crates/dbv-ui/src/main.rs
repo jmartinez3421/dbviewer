@@ -1,70 +1,112 @@
 //! Raíz de composición.
 //!
-//! `dbv-ui [motor://usuario@servidor:puerto/base]`, con la contraseña en
-//! `DBV_PASSWORD`. Sin dirección usa el motor simulado.
+//! - `dbv-ui` abre la lista de conexiones guardadas.
+//! - `dbv-ui motor://usuario@servidor:puerto/base` abre una consulta sin guardar
+//!   nada, con la contraseña en `DBV_PASSWORD`.
+//! - `dbv-ui mock` abre una consulta con el motor simulado.
 
 use std::{process::ExitCode, sync::Arc};
 
-use dbv_app::tab::Tab;
+use dbv_app::{connections::Connections, tab::Tab};
 use dbv_core::{
     connector::{Credentials, Target},
     results::{Limits, ResultStore},
 };
 use dbv_driver_mock::{MockConnector, Profile};
+use dbv_driver_mysql::MySqlConnector;
+use dbv_driver_postgres::PostgresConnector;
 use dbv_sql as _;
-use dbv_storage::spill::EncryptedSpills;
+use dbv_storage::{secrets::SystemSecrets, spill::EncryptedSpills, workspace::Workspace};
 use dbv_transport as _;
 use dbv_ui::{
     connection::{self, Connection},
     query::{self, QueryView},
+    shell::Shell,
 };
-use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions};
+use directories::ProjectDirs;
+use gpui_kit::{App, AppContext as _, TaskExt as _, WindowOptions};
+use tokio::runtime::Handle;
 
-fn connection() -> Result<Connection, String> {
-    match std::env::args().nth(1) {
-        Some(address) => {
-            let password = std::env::var("DBV_PASSWORD").unwrap_or_default();
-            connection::parse(&address, &password)
-        }
-        None => Ok(Connection {
+/// Conexión indicada en la línea de órdenes, si la hay.
+fn requested() -> Result<Option<Connection>, String> {
+    match std::env::args().nth(1).as_deref() {
+        None => Ok(None),
+        Some("mock") => Ok(Some(Connection {
             connector: Arc::new(MockConnector::new(Profile::Relational)),
             target: Target::default(),
             credentials: Credentials::default(),
-        }),
+        })),
+        Some(address) => {
+            let password = std::env::var("DBV_PASSWORD").unwrap_or_default();
+            connection::parse(address, &password).map(Some)
+        }
     }
 }
 
+/// Datos de la aplicación. En macOS están en `~/Library/Application Support/DBViewer`.
+fn workspace() -> (Workspace, Option<String>) {
+    match ProjectDirs::from("", "", "DBViewer") {
+        Some(directories) => Workspace::open(&directories.data_dir().join("dbviewer.sqlite")),
+        None => {
+            let warning = "No se encontró tu carpeta personal. Nada se guardará.";
+            (Workspace::in_memory(), Some(warning.into()))
+        }
+    }
+}
+
+fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
+    let (workspace, warning) = workspace();
+    let connections = Connections::new(
+        runtime.clone(),
+        vec![Arc::new(PostgresConnector), Arc::new(MySqlConnector)],
+        Arc::new(workspace),
+        Arc::new(SystemSecrets::new()),
+        results,
+    );
+    gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+        cx.new(|cx| Shell::new(connections, warning, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connection, cx: &mut App) {
+    let text = match connection.connector.id() {
+        "mock" => "rows 1000000",
+        _ => "select 1",
+    };
+    let Connection {
+        connector,
+        target,
+        credentials,
+    } = connection;
+    let tab = Tab::open(runtime, connector, target, credentials, results);
+    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+        cx.new(|cx| QueryView::new(tab, text, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
 fn main() -> ExitCode {
-    let connection = match connection() {
-        Ok(connection) => connection,
+    let requested = match requested() {
+        Ok(requested) => requested,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }
     };
     let runtime = tokio::runtime::Runtime::new().expect("no se pudieron crear los hilos");
+    let handle = runtime.handle().clone();
     let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
-    let store = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
-    let text = match connection.connector.id() {
-        "mock" => "rows 1000000",
-        _ => "select 1",
-    };
-    let tab = Tab::open(
-        runtime.handle(),
-        connection.connector,
-        connection.target,
-        connection.credentials,
-        store,
-    );
+    let results = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             query::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                cx.new(|cx| QueryView::new(tab, text, window, cx))
-            })
-            .detach_and_log_err(cx);
+            match requested {
+                Some(connection) => open_query(&handle, results, connection, cx),
+                None => open_shell(&handle, results, cx),
+            }
         });
     ExitCode::SUCCESS
 }

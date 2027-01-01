@@ -15,6 +15,8 @@
 
 use std::{collections::BTreeMap, fmt, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     capabilities::Capabilities,
     error::DbError,
@@ -46,7 +48,7 @@ pub trait Connector: Send + Sync {
 }
 
 /// Destino de una conexión. No contiene secretos.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub host: String,
     pub port: u16,
@@ -59,7 +61,7 @@ pub struct Target {
 }
 
 /// Servidor SSH intermedio. El destino se resuelve y se alcanza desde él.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tunnel {
     pub host: String,
     pub port: u16,
@@ -70,7 +72,7 @@ pub struct Tunnel {
     pub known_hosts: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TunnelAuth {
     /// Claves del agente SSH del sistema.
     Agent,
