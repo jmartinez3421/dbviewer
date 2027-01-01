@@ -36,3 +36,15 @@ El intervalo entre fotogramas (unos 48 ms) no es representativo: aquí se dibuja
 2. Conviene recortar los textos a lo visible antes de maquetarlos. En los saltos de página, el p99 baja de 5,70 a 4,23 ms en el Mac y de 25 a 10 ms en la máquina sin GPU.
 3. GPUI guarda posiciones en `f32`. Cerca del final de un millón de filas, 20 pasos de 1 px avanzan 0 px en el Mac y 2 px en Linux: el desplazamiento fino se pierde. La tabla definitiva debe posicionarse por tramos de filas, no por píxeles absolutos.
 4. Los datos son sintéticos y se generan al vuelo. Falta repetir la medición con el almacén de resultados real.
+
+## Contratos y conector simulado
+
+Los contratos están en `crates/dbv-core` y la suite de conformidad en `crates/dbv-driver-mock`. Los perfiles relacional y de documentos la superan, con y sin latencia. También se comprobó que la suite falla al introducir cinco defectos a propósito en el conector simulado.
+
+### Diferencias con el documento de arquitectura
+
+1. **No hay objeto de contexto.** Los plazos los pone quien llama y las ejecuciones se cancelan solo con `Canceller`. Así hay un único camino de cancelación.
+2. **El flujo toma prestada la sesión.** El compilador impide ejecutar dos operaciones a la vez; no hace falta un estado «Ocupada» en el conector.
+3. **Abandonar una lectura no pierde filas.** Es una obligación nueva de los conectores y la suite la comprueba.
+4. **Los documentos llegan en una sola columna.** Las columnas de un conjunto no pueden cambiar a mitad de lectura, así que separar los campos será tarea de la vista.
+5. **Aplazado.** El dialecto, el detalle de objetos y el DDL se definirán con el editor y el explorador, cuando haya quien los use.

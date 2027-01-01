@@ -20,6 +20,8 @@ dbv-transport = { path = "crates/dbv-transport" }
 
 # GPUI Kit fija la versión exacta de GPUI. Actualizar siempre en un cambio aparte.
 gpui-kit = "=1.2.0"
+tokio = "1.55"
+tokio-util = "0.7"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

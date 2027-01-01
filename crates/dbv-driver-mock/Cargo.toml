@@ -11,3 +11,8 @@ workspace = true
 
 [dependencies]
 dbv-core.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "test-util"] }
