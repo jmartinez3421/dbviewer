@@ -13,6 +13,7 @@ use dbv_core::{
     connector::Secret,
     history::{Ending, HistoryStore, Past},
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
+    tabs::{SavedTab, TabStore},
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,12 +90,17 @@ impl SecretStore for MemorySecrets {
     }
 }
 
+/// Historial y pestañas.
 #[derive(Default)]
-pub struct MemoryHistory(Mutex<Vec<(ProfileId, Past)>>);
+pub struct MemoryJournal {
+    history: Mutex<Vec<(ProfileId, Past)>>,
+    /// La última parte indica si está cerrada.
+    tabs: Mutex<Vec<(ProfileId, SavedTab, bool)>>,
+}
 
-impl HistoryStore for MemoryHistory {
+impl HistoryStore for MemoryJournal {
     fn start(&self, id: &ProfileId, text: &str, at: SystemTime) -> Result<i64, StorageError> {
-        let mut entries = lock(&self.0);
+        let mut entries = lock(&self.history);
         let past = Past {
             text: text.to_owned(),
             started: at,
@@ -105,7 +111,7 @@ impl HistoryStore for MemoryHistory {
     }
 
     fn finish(&self, entry: i64, ending: Ending, duration: Duration) -> Result<(), StorageError> {
-        if let Some((_, past)) = lock(&self.0).get_mut(entry as usize) {
+        if let Some((_, past)) = lock(&self.history).get_mut(entry as usize) {
             past.ending = Some((ending, duration));
         }
         Ok(())
@@ -118,14 +124,52 @@ impl HistoryStore for MemoryHistory {
         filter: &str,
         limit: usize,
     ) -> Result<Vec<Past>, StorageError> {
-        let entries = lock(&self.0);
+        let entries = lock(&self.history);
         let own = entries.iter().rev().filter(|(owner, _)| owner == id);
         let found = own.filter(|(_, past)| past.text.contains(filter));
         Ok(found.take(limit).map(|(_, past)| past.clone()).collect())
     }
 
     fn clear(&self, id: &ProfileId) -> Result<(), StorageError> {
-        lock(&self.0).retain(|(owner, _)| owner != id);
+        lock(&self.history).retain(|(owner, _)| owner != id);
         Ok(())
+    }
+}
+
+impl TabStore for MemoryJournal {
+    fn open_tabs(&self, id: &ProfileId) -> Result<(Vec<SavedTab>, usize), StorageError> {
+        let tabs = lock(&self.tabs);
+        let open = tabs
+            .iter()
+            .filter(|(owner, _, closed)| owner == id && !closed);
+        Ok((open.map(|(_, tab, _)| tab.clone()).collect(), 0))
+    }
+
+    fn save_tab(&self, id: &ProfileId, tab: &SavedTab, _: SystemTime) -> Result<(), StorageError> {
+        let mut tabs = lock(&self.tabs);
+        match tabs.iter_mut().find(|(_, old, _)| old.key == tab.key) {
+            Some((_, old, _)) => *old = tab.clone(),
+            None => tabs.push((id.clone(), tab.clone(), false)),
+        }
+        Ok(())
+    }
+
+    fn close_tab(&self, key: &str, _: SystemTime) -> Result<(), StorageError> {
+        let mut tabs = lock(&self.tabs);
+        let found = tabs.iter_mut().find(|(_, tab, _)| tab.key == key);
+        if let Some((_, _, closed)) = found {
+            *closed = true;
+        }
+        Ok(())
+    }
+
+    fn reopen_tab(&self, id: &ProfileId) -> Result<Option<SavedTab>, StorageError> {
+        let mut tabs = lock(&self.tabs);
+        let mut closed = tabs.iter_mut().rev();
+        let found = closed.find(|(owner, _, closed)| owner == id && *closed);
+        Ok(found.map(|(_, tab, closed)| {
+            *closed = false;
+            tab.clone()
+        }))
     }
 }

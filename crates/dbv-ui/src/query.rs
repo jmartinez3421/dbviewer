@@ -6,14 +6,14 @@ use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
 use dbv_core::connector::SessionState;
 use dbv_sql::split;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, Window, actions,
+    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, actions,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState},
+        input::{Editor, EditorState, InputEvent},
         resizable::{resizable_panel, v_resizable},
         table::{DataTable, TableState},
     },
@@ -74,6 +74,15 @@ impl Script {
     }
 }
 
+/// Cambios en el editor.
+pub enum EditorEvent {
+    Edited,
+    /// Dejó de tener el foco.
+    Blurred,
+}
+
+impl EventEmitter<EditorEvent> for QueryView {}
+
 pub struct QueryView {
     tab: Rc<Tab>,
     snapshot: Snapshot,
@@ -85,6 +94,7 @@ pub struct QueryView {
     editor: Entity<EditorState>,
     table: Entity<TableState<Grid>>,
     _changes: Task<()>,
+    _edits: Subscription,
 }
 
 impl QueryView {
@@ -92,6 +102,11 @@ impl QueryView {
         let tab = Rc::new(tab);
         let text = SharedString::from(text.to_owned());
         let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
+        let edits = cx.subscribe(&editor, |_, _, event, cx| match event {
+            InputEvent::Change => cx.emit(EditorEvent::Edited),
+            InputEvent::Blur => cx.emit(EditorEvent::Blurred),
+            _ => {}
+        });
         let table = cx.new(|cx| TableState::new(Grid::new(tab.clone()), window, cx));
         let mut changes = tab.changes();
         let listen = cx.spawn(async move |view, cx| {
@@ -112,11 +127,17 @@ impl QueryView {
             editor,
             table,
             _changes: listen,
+            _edits: edits,
         }
     }
 
     pub fn tab(&self) -> &Tab {
         &self.tab
+    }
+
+    /// Lo que hay escrito.
+    pub fn text(&self, cx: &App) -> SharedString {
+        self.editor.read(cx).value()
     }
 
     pub fn table(&self) -> &Entity<TableState<Grid>> {

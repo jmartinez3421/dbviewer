@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use dbv_app::{
     connections::{Connections, Opened, Passwords},
+    drafts::Drafts,
     tab::{Outcome, Phase, Snapshot},
 };
 use dbv_core::{
@@ -17,10 +18,11 @@ use dbv_core::{
     page::Page,
     profile::{PasswordMode, Profile, ProfileStore as _},
     results::{Limits, ResultStore, Spill, SpillFactory, SpillRef, StoreError},
+    tabs::SavedTab,
 };
 use dbv_driver_mock::{
     MockConnector, Profile as Engine,
-    memory::{MemoryHistory, MemoryProfiles, MemorySecrets},
+    memory::{MemoryJournal, MemoryProfiles, MemorySecrets},
 };
 use tokio::runtime::Handle;
 
@@ -103,7 +105,7 @@ fn fixture_with(latency: Duration) -> Fixture {
         vec![Arc::new(Strict(engine))],
         profiles.clone(),
         secrets.clone(),
-        Arc::new(MemoryHistory::default()),
+        Arc::new(MemoryJournal::default()),
         Arc::new(ResultStore::new(Limits::default(), Box::new(NoDisk))),
     );
     Fixture {
@@ -371,4 +373,38 @@ fn closing_the_application_does_not_break_what_is_waiting() {
     assert!(f.connections.list().as_mut().poll(&mut cx).is_pending());
     let mut test = f.connections.test(profile(PasswordMode::Ask), nothing());
     assert!(test.as_mut().poll(&mut cx).is_pending());
+}
+
+#[tokio::test]
+async fn open_tabs_come_back_without_passwords() {
+    let f = fixture();
+    let profile = profile(PasswordMode::Ask);
+    let open = async || {
+        let opened = f.connections.open(profile.clone(), secret("clave")).await;
+        match opened.unwrap() {
+            Opened::Ready(source) => source,
+            Opened::NeedsPassword(_) => panic!("pidió la contraseña"),
+        }
+    };
+    let source = open().await;
+    assert_eq!(source.restored().unwrap().0, []);
+    let text = "rows 1;\nset password = 'reservada'";
+    let tab = SavedTab {
+        key: Drafts::new_key(),
+        title: "Consulta".into(),
+        text: text.into(),
+    };
+    // No hace falta esperar: lo que se abra después ya lo ve.
+    drop(source.drafts().save(tab.clone()));
+    let again = open().await;
+    let (restored, _) = again.restored().unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].key, tab.key);
+    assert!(restored[0].text.starts_with("rows 1;\n--"));
+    assert!(!restored[0].text.contains("reservada"));
+
+    drop(source.drafts().close(&tab.key));
+    assert_eq!(open().await.restored().unwrap().0, []);
+    let reopened = source.drafts().reopen().await.unwrap();
+    assert_eq!(reopened.unwrap().key, tab.key);
 }

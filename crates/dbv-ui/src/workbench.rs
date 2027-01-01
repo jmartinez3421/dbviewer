@@ -1,10 +1,13 @@
 //! Una conexión abierta: su árbol de objetos y sus pestañas.
 
-use dbv_app::connections::Source;
+use std::time::Duration;
+
+use dbv_app::{connections::Source, drafts::Drafts};
+use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, actions,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
@@ -20,8 +23,27 @@ use gpui_kit::{
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
     history::{Chosen, HistoryView},
-    query::QueryView,
+    query::{EditorEvent, QueryView},
 };
+
+actions!(workbench, [ReopenTab]);
+
+const CONTEXT: &str = "Workbench";
+
+/// Atajo para recuperar la última pestaña cerrada.
+pub const REOPEN_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-t"
+} else {
+    "ctrl-shift-t"
+};
+
+/// Como mucho, lo que se puede perder si la aplicación termina de golpe.
+pub const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT))]);
+}
 
 /// Se cerró la conexión.
 pub struct Left;
@@ -32,9 +54,17 @@ enum Closing {
     Everything,
 }
 
+/// Resultado de algo que ya está en la cola.
+type Written = BoxFuture<'static, Result<(), StorageError>>;
+
 struct Tab {
+    /// Con la que se guarda.
+    key: String,
     title: SharedString,
     query: Entity<QueryView>,
+    /// Tiene cambios sin guardar.
+    unsaved: bool,
+    _edits: Subscription,
 }
 
 pub struct Workbench {
@@ -49,6 +79,9 @@ pub struct Workbench {
     closing: Option<Closing>,
     /// Algo que se pidió desde el árbol y no se pudo hacer.
     failure: Option<SharedString>,
+    /// Espera antes de guardar los últimos cambios.
+    saving: Option<Task<()>>,
+    reopening: Option<Task<()>>,
     _events: Subscription,
 }
 
@@ -86,23 +119,134 @@ impl Workbench {
             history: None,
             closing: None,
             failure: None,
+            saving: None,
+            reopening: None,
             _events: events,
         };
-        bench.add("Consulta", "select 1", window, cx);
+        let restored = bench.source.restored();
+        let (restored, last, failure) = match restored {
+            Ok((tabs, last)) => (tabs.to_vec(), last, None),
+            Err(error) => (Vec::new(), 0, Some(SharedString::from(error.0.clone()))),
+        };
+        if restored.is_empty() {
+            bench.add("Consulta", "select 1", window, cx);
+        }
+        for tab in restored {
+            bench.restore(tab, window, cx);
+        }
+        bench.active = last;
+        bench.failure = failure;
+        cx.on_release(|bench, cx| drop(bench.write(cx))).detach();
+        cx.on_app_quit(|bench, cx| {
+            let written = bench.write(cx);
+            async move {
+                for written in written {
+                    let _ = written.await;
+                }
+            }
+        })
+        .detach();
         bench
     }
 
+    /// Una pestaña vacía no se guarda hasta que se escribe en ella.
     fn add(&mut self, title: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.source.tab();
+        let tab = SavedTab {
+            key: Drafts::new_key(),
+            title: title.to_owned(),
+            text: text.to_owned(),
+        };
+        self.restore(tab, window, cx);
+        if !text.is_empty() {
+            self.tabs[self.active].unsaved = true;
+            self.save(cx);
+        }
+    }
+
+    /// Abre una pestaña que ya está guardada, sin ejecutarla.
+    fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.source.tab();
+        let query = cx.new(|cx| QueryView::new(source, &tab.text, window, cx));
+        let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
+            EditorEvent::Edited => bench.edited(&query, cx),
+            EditorEvent::Blurred => bench.save(cx),
+        });
         self.tabs.push(Tab {
-            title: title.to_owned().into(),
-            query: cx.new(|cx| QueryView::new(tab, text, window, cx)),
+            key: tab.key,
+            title: tab.title.into(),
+            query,
+            unsaved: false,
+            _edits: edits,
         });
         self.active = self.tabs.len() - 1;
         self.history = None;
         self.closing = None;
         self.failure = None;
         cx.notify();
+    }
+
+    fn edited(&mut self, query: &Entity<QueryView>, cx: &mut Context<Self>) {
+        for tab in self.tabs.iter_mut().filter(|tab| tab.query == *query) {
+            tab.unsaved = true;
+        }
+        // Se cuenta desde el primer cambio: escribir sin parar no lo retrasa.
+        if self.saving.is_none() {
+            self.saving = Some(cx.spawn(async move |bench, cx| {
+                cx.background_executor().timer(SAVE_DELAY).await;
+                let _ = bench.update(cx, Self::save);
+            }));
+        }
+    }
+
+    /// Guarda los cambios pendientes y avisa si no se puede.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let written = self.write(cx);
+        for written in written {
+            self.report(written, cx);
+        }
+    }
+
+    /// Pone en la cola los cambios pendientes.
+    fn write(&mut self, cx: &App) -> Vec<Written> {
+        self.saving = None;
+        let drafts = self.source.drafts();
+        let unsaved = self.tabs.iter_mut().filter(|tab| tab.unsaved);
+        let written = unsaved.map(|tab| {
+            tab.unsaved = false;
+            drafts.save(SavedTab {
+                key: tab.key.clone(),
+                title: tab.title.to_string(),
+                text: tab.query.read(cx).text(cx).to_string(),
+            })
+        });
+        written.collect()
+    }
+
+    fn report(&self, written: Written, cx: &mut Context<Self>) {
+        cx.spawn(async move |bench, cx| {
+            if let Err(error) = written.await {
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.failure = Some(error.0.into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reopened = self.source.drafts().reopen();
+        self.reopening = Some(cx.spawn_in(window, async move |bench, cx| {
+            let reopened = reopened.await;
+            let _ = bench.update_in(cx, |bench, window, cx| match reopened {
+                Ok(Some(tab)) => bench.restore(tab, window, cx),
+                Ok(None) => {}
+                Err(error) => {
+                    bench.failure = Some(error.0.into());
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,7 +297,11 @@ impl Workbench {
         self.closing = None;
         match closing {
             Closing::Tab(index) if index < self.tabs.len() => {
-                self.tabs.remove(index);
+                // Lo último que se escribió también se podrá recuperar.
+                self.save(cx);
+                let closed = self.tabs.remove(index);
+                let closed = self.source.drafts().close(&closed.key);
+                self.report(closed, cx);
                 if self.active > index || self.active == self.tabs.len() {
                     self.active = self.active.saturating_sub(1);
                 }
@@ -279,6 +427,14 @@ impl Workbench {
                         bench.add("Consulta", "", window, cx);
                     })),
             )
+            .child(
+                Button::new("reopen-tab")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Undo2)
+                    .tooltip("Recuperar la última pestaña cerrada")
+                    .on_click(cx.listener(|bench, _, window, cx| bench.reopen(window, cx))),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("history")
@@ -304,6 +460,8 @@ impl Render for Workbench {
             }
         };
         div()
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|bench, _: &ReopenTab, window, cx| bench.reopen(window, cx)))
             .size_full()
             .flex()
             .flex_col()

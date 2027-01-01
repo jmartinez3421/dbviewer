@@ -11,19 +11,15 @@ use dbv_core::{
         TestReport,
     },
     error::{DbError, ErrorKind},
-    history::HistoryStore,
     profile::{
         PasswordMode, Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError,
     },
     results::ResultStore,
+    tabs::{Journal, SavedTab},
 };
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
-use crate::{
-    explorer::Explorer,
-    history::{History, Queue},
-    tab::Tab,
-};
+use crate::{drafts::Drafts, explorer::Explorer, history::History, journal::Queue, tab::Tab};
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,7 +30,7 @@ pub struct Connections {
     connectors: Arc<[Arc<dyn Connector>]>,
     profiles: Arc<dyn ProfileStore>,
     secrets: Arc<dyn SecretStore>,
-    history: Queue,
+    journal: Queue,
     results: Arc<ResultStore>,
 }
 
@@ -81,6 +77,8 @@ pub struct Source {
     target: Target,
     credentials: Credentials,
     history: History,
+    drafts: Drafts,
+    restored: Result<(Vec<SavedTab>, usize), StorageError>,
     results: Arc<ResultStore>,
 }
 
@@ -100,6 +98,18 @@ impl Source {
     /// Consultas que se ejecutaron en sus pestañas.
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// Donde se guardan sus pestañas.
+    pub fn drafts(&self) -> &Drafts {
+        &self.drafts
+    }
+
+    /// Pestañas que estaban abiertas la última vez y la posición de la última que se
+    /// cambió.
+    pub fn restored(&self) -> Result<(&[SavedTab], usize), &StorageError> {
+        let restored = self.restored.as_ref();
+        restored.map(|(tabs, active)| (tabs.as_slice(), *active))
     }
 
     /// Conecta y lee el primer nivel de objetos.
@@ -124,11 +134,11 @@ impl Connections {
         connectors: Vec<Arc<dyn Connector>>,
         profiles: Arc<dyn ProfileStore>,
         secrets: Arc<dyn SecretStore>,
-        history: Arc<dyn HistoryStore>,
+        journal: Arc<dyn Journal>,
         results: Arc<ResultStore>,
     ) -> Self {
         Self {
-            history: Queue::new(&runtime, history),
+            journal: Queue::new(&runtime, journal),
             runtime,
             connectors: connectors.into(),
             profiles,
@@ -211,7 +221,7 @@ impl Connections {
         profile: Profile,
         passwords: Passwords,
     ) -> BoxFuture<'static, Result<Opened, StorageError>> {
-        self.blocking(move |this| {
+        let opened = self.blocking(move |this| {
             let connector = this.connector(&profile.engine)?;
             // El error es el motivo para pedirlas.
             let credentials = passwords.complete(|kind| {
@@ -231,14 +241,33 @@ impl Connections {
                 Err(reason) => Opened::NeedsPassword(reason),
                 Ok(credentials) => Opened::Ready(Box::new(Source {
                     runtime: this.runtime.clone(),
-                    connector,
                     target: profile.target,
                     credentials,
-                    history: History::new(this.history.clone(), profile.id, profile.history),
+                    history: History::new(
+                        this.journal.clone(),
+                        profile.id.clone(),
+                        profile.history,
+                    ),
+                    drafts: Drafts::new(this.journal.clone(), profile.id, connector.syntax()),
+                    restored: Ok(Default::default()),
+                    connector,
                     results: this.results.clone(),
                 })),
             })
+        });
+        self.spawn(async move {
+            let mut opened = opened.await?;
+            if let Opened::Ready(source) = &mut opened {
+                source.restored = source.drafts.load().await;
+            }
+            Ok(opened)
         })
+    }
+
+    /// Espera a que se guarde lo que está en la cola, antes de cerrar la aplicación.
+    pub fn flush(&self) -> BoxFuture<'static, ()> {
+        let flushed = self.journal.ask(|_| Ok(()));
+        Box::pin(async move { drop(flushed.await) })
     }
 
     fn connector(&self, engine: &str) -> Result<Arc<dyn Connector>, StorageError> {

@@ -1,6 +1,8 @@
 //! Coordinador: comandos, estado por pestaña e instantáneas.
 
 pub mod connections;
+pub mod drafts;
 pub mod explorer;
 pub mod history;
+mod journal;
 pub mod tab;
