@@ -30,13 +30,12 @@ fn file(text: &str) -> (Arc<Mutex<String>>, dbv_app::import::Open) {
 
 async fn rows(importer: &Importer, open: dbv_app::import::Open) -> Rows {
     let path = ["principal", "tabla"].map(str::to_owned);
-    let table = importer.table(path.into()).await.unwrap();
     let sheet = importer.sheet(open.clone(), None).await.unwrap();
+    let to = importer.destination(path.into(), &sheet).await.unwrap();
     Rows {
         open,
-        places: sheet.matches(&table.columns),
+        to,
         sheet: Arc::new(sheet),
-        table: Arc::new(table),
     }
 }
 

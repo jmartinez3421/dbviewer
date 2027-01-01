@@ -9,7 +9,7 @@ use std::{
 
 use dbv_core::{
     connector::BoxFuture,
-    edit::{ChangeSql, Insert, Table, written},
+    edit::{ChangeSql, Documents, Insert, Table, written},
     export::Output,
     page::ValueRef,
     results::{Cell, ResultSet, Status, Window},
@@ -37,7 +37,8 @@ pub enum Format {
     /// Separado por comas, con cabecera y en UTF-8. Un nulo queda vacío; un texto
     /// vacío, entre comillas.
     Csv,
-    /// Una lista con un objeto por fila.
+    /// Una lista con un objeto por fila. Los documentos llevan los tipos que JSON no tiene
+    /// como los escribe su motor.
     Json,
     /// Sentencias `insert` para la tabla de la que salieron las filas. Si no salieron de
     /// una sola, para una que se llame `table`.
@@ -209,6 +210,8 @@ impl Job {
 pub(crate) enum Layout {
     Csv(Vec<String>),
     Json(Vec<String>),
+    /// También JSON, pero cada valor dice su tipo si JSON no lo tiene.
+    Documents(Vec<String>, &'static dyn Documents),
     Sql(Inserts),
 }
 
@@ -217,7 +220,10 @@ impl Layout {
         Self::Csv(names(columns).map(quoted).collect())
     }
 
-    pub(crate) fn json(columns: &[Column]) -> Self {
+    pub(crate) fn json(columns: &[Column], documents: Option<&'static dyn Documents>) -> Self {
+        if let Some(documents) = documents {
+            return Self::Documents(unique(names(columns)), documents);
+        }
         Self::Json(unique(names(columns)).into_iter().map(text).collect())
     }
 }
@@ -333,7 +339,7 @@ impl<W: Write> Writer<W> {
     fn start(&mut self) -> io::Result<()> {
         match &self.layout {
             Layout::Csv(names) => write!(self.out, "{}\r\n", names.join(",")),
-            Layout::Json(_) => self.out.write_all(b"["),
+            Layout::Json(_) | Layout::Documents(..) => self.out.write_all(b"["),
             Layout::Sql(_) => Ok(()),
         }
     }
@@ -341,7 +347,7 @@ impl<W: Write> Writer<W> {
     fn end(&mut self) -> io::Result<()> {
         match &mut self.layout {
             Layout::Csv(_) => Ok(()),
-            Layout::Json(_) => self.out.write_all(b"\n]\n"),
+            Layout::Json(_) | Layout::Documents(..) => self.out.write_all(b"\n]\n"),
             Layout::Sql(rows) => self.out.write_all(rows.close(true).as_bytes()),
         }
     }
@@ -367,6 +373,26 @@ impl<W: Write> Writer<W> {
                     .filter(|(_, value)| *value != ValueRef::Missing)
                     .map(|(name, value)| format!("{name}:{}", json(value)))
                     .collect();
+                let separator = if first { "\n" } else { ",\n" };
+                write!(self.out, "{separator}{{{}}}", fields.join(","))
+            }
+            Layout::Documents(names, documents) => {
+                let mut fields = Vec::with_capacity(names.len());
+                for (name, value) in names.iter().zip(values) {
+                    let value = Value::from(value);
+                    let mut add = |name: &str, value: &Value| {
+                        let value = documents.write_json(value);
+                        let value = value.unwrap_or_else(|| "null".into());
+                        fields.push(format!("{}:{value}", text(name)));
+                    };
+                    match &value {
+                        Value::Missing => {}
+                        Value::Document(others) if name == documents.others() => {
+                            others.iter().for_each(|(name, value)| add(name, value));
+                        }
+                        value => add(name, value),
+                    }
+                }
                 let separator = if first { "\n" } else { ",\n" };
                 write!(self.out, "{separator}{{{}}}", fields.join(","))
             }

@@ -58,7 +58,24 @@ Una consulta sobre una sola tabla se puede editar si el resultado incluye su cla
 - Cada campo de los primeros documentos es una columna. Lo que solo tienen los siguientes va en la última, «(otros campos)». Una celda en blanco es un campo que el documento no tiene; un nulo se ve como `NULL`.
 - El inspector enseña los documentos y las listas como un árbol, que se abre y se cierra, o como texto.
 - El modo manual necesita un conjunto de réplicas o un clúster: un servidor suelto no tiene transacciones.
-- Los documentos todavía no se editan en la tabla ni se importan de un archivo.
+
+### Editar documentos
+
+Se pueden cambiar los documentos de un `find()` sobre una colección, si pide los campos tal como están guardados y el `_id`. Funciona como en [las tablas](#editar-filas), con estas diferencias:
+
+- Lo que escribes se guarda con el tipo que tenía el campo: en un texto, todo es un texto; en un número o una fecha basta con `12` o `2026-01-31`. Para cambiar de tipo un campo que no es un texto, escribe el valor como en la consola: `"doce"` entre comillas, `ObjectId("…")`, `[1, 2]`.
+- Una lista o un documento se editan enteros, pero solo se escribe la parte que cambia.
+- Los campos sin columna, también los nuevos, se escriben en «(otros campos)», como `{ vip: true }`. Esa columna está siempre, aunque quede vacía.
+- «Poner null» deja el campo a nulo y «Quitar campo» lo borra del documento. El `_id` de un documento guardado no se puede cambiar.
+- En un conjunto de réplicas o un clúster se aplican todos los cambios o ninguno. Un servidor suelto no tiene transacciones: se aplican de uno en uno y, si alguno falla, los anteriores se quedan. Pasa lo mismo dentro de una transacción que ya tengas abierta. Se avisa antes de aplicar, y después se dice cuántos se hicieron.
+- Las vistas y las series temporales no se editan.
+
+### Importar documentos
+
+- El botón de importar de cada colección lee un JSON (una lista de documentos, o uno por línea) o un CSV.
+- En un JSON, los tipos que JSON no tiene se escriben como lo hacen `mongoexport` y Compass: `{"$oid": "…"}`, `{"$date": "…"}`. «Exportar JSON» los escribe igual, así que lo exportado se puede volver a importar.
+- En un CSV, el tipo de cada columna se averigua por sus valores y se puede cambiar. Los códigos como `08001` se quedan como textos. Una columna `direccion.calle` va dentro del documento `direccion`, y un valor vacío es un campo que el documento no tiene.
+- A los documentos sin `_id` se les pone uno. Si algo falla o cancelas, se quitan los que ya se hubieran añadido y se dice qué fila falló. Mientras tanto otros pueden verlos, y si se corta la conexión o cierras la aplicación a medias, se quedan.
 
 ## Aspecto
 

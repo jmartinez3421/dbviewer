@@ -1,6 +1,10 @@
 //! De qué tabla lee una consulta.
 
 use dbv_core::capabilities::{Language, Syntax};
+use dbv_mql::{
+    plan::{Action, plan},
+    value::Value,
+};
 
 use crate::split::{Token, tokens};
 
@@ -10,7 +14,7 @@ use crate::split::{Token, tokens};
 /// resultado ya no es una fila de la tabla.
 pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
     if syntax.language == Language::MongoDb {
-        return None;
+        return collection(statement);
     }
     let mut depth = 0_usize;
     let mut started = false;
@@ -91,6 +95,20 @@ pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
         }
     }
     name.filter(|_| !expects_name)
+}
+
+/// Colección de la que lee un `find()`.
+fn collection(statement: &str) -> Option<String> {
+    let Action::Cursor(command) = plan(statement).ok()?.action else {
+        return None;
+    };
+    match command.into_iter().next()? {
+        (name, node) if name.text == "find" => match node.value {
+            Value::Text(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Lo que hay entre las comillas de un nombre.

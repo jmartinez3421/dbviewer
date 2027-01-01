@@ -37,6 +37,19 @@ pub fn format(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Como [`format`], con un valor suelto.
+pub fn value(text: &str) -> Option<String> {
+    crate::parse::value(text).ok()?;
+    let all = tokens(text);
+    if all.iter().any(|token| token.kind == Kind::Comment) {
+        return None;
+    }
+    let (items, _) = group(&mut all.into_iter().filter(Token::is_code));
+    let mut out = String::new();
+    write(items.first()?, 0, WIDTH, &mut out);
+    Some(out)
+}
+
 /// Lee hasta el cierre. En el primer nivel, hasta el final.
 fn group<'a>(code: &mut impl Iterator<Item = Token<'a>>) -> (Vec<Vec<Part<'a>>>, &'a str) {
     let mut items = vec![Vec::new()];

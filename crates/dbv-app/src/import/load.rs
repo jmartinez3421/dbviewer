@@ -17,18 +17,18 @@ use dbv_core::{
         Canceller, DbResult, Demand, ExecutionId, Request, Session, SessionState, StreamEvent,
         Transaction,
     },
-    edit::{ChangeSql, Insert, literal},
+    edit::{ChangeSql, Documents, FieldKind, Insert, Table, literal},
     error::{DbError, ErrorKind},
 };
 use tokio::{
     sync::{mpsc, watch},
-    task::spawn_blocking,
+    task::{JoinHandle, spawn_blocking},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    End, Importer, Progress, Rows, Script,
+    Destination, End, Importer, Open, Progress, Rows, Script, Sheet,
     file::{ABANDONED, Field, Layout, Problem, each_row},
 };
 use crate::{
@@ -50,10 +50,13 @@ pub(crate) enum Work {
 }
 
 /// Filas ya escritas como van en la sentencia, con su sitio en el archivo.
-struct Batch {
-    rows: Vec<String>,
+struct Batch<T = String> {
+    rows: Vec<T>,
     places: Vec<u64>,
 }
+
+/// Lo que se lee de un archivo mientras se envía lo anterior.
+type Reading = JoinHandle<Result<(), Problem>>;
 
 pub(crate) async fn import(
     importer: &Importer,
@@ -83,7 +86,19 @@ pub(crate) async fn import(
         };
         let mut working = pin!(async {
             match work {
-                Work::Rows(rows) => runner.rows(rows, importer.sql).await,
+                Work::Rows(Rows { open, sheet, to }) => match (to, importer) {
+                    (Destination::Table { table, places }, Importer { sql: Some(sql), .. }) => {
+                        runner.rows(&open, &sheet, &table, places, *sql).await
+                    }
+                    (Destination::Documents { path, kinds }, importer) => {
+                        let documents = importer.documents();
+                        let documents = documents.expect("el destino salió de este importador");
+                        runner
+                            .documents(&open, &sheet, &path, kinds, documents)
+                            .await
+                    }
+                    (Destination::Table { .. }, _) => unreachable!("sin SQL no hay tablas"),
+                },
                 Work::Script(script) => runner.script(&script).await,
             }
         });
@@ -174,19 +189,36 @@ impl Runner<'_> {
         }
     }
 
-    async fn rows(&mut self, rows: Rows, sql: &'static dyn ChangeSql) -> End {
-        let layout = rows.sheet.layout;
-        let chosen = rows.places.iter().flatten();
-        let chosen: Vec<_> = chosen.map(|place| &rows.table.columns[*place]).collect();
+    async fn rows(
+        &mut self,
+        open: &Open,
+        sheet: &Sheet,
+        table: &Arc<Table>,
+        places: Vec<Option<usize>>,
+        sql: &'static dyn ChangeSql,
+    ) -> End {
+        let layout = sheet.layout;
+        let chosen = places.iter().flatten();
+        let chosen: Vec<_> = chosen.map(|place| &table.columns[*place]).collect();
         let overriding = chosen.iter().any(|column| column.numbered);
         let names = chosen.iter().map(|column| column.name.as_str());
-        let insert = Insert::new(sql, &rows.table.path, names, overriding);
+        let insert = Insert::new(sql, &table.path, names, overriding);
         if let Err(error) = self.session.transaction(Transaction::Begin).await {
             return End::Failed(format!("{error} {NOTHING}"));
         }
-        // Al salir se descarta `batches`, y quien lee el archivo se detiene.
-        let (sender, mut batches) = mpsc::channel(2);
-        let reading = spawn_blocking(move || write_rows(&rows, sql, &sender));
+        let table = table.clone();
+        let (mut batches, reading) = read_rows(open, sheet, move |fields| {
+            let mut values = Vec::with_capacity(fields.len());
+            for (index, target) in places.iter().enumerate() {
+                let Some(target) = target else { continue };
+                let column = &table.columns[*target];
+                // Un objeto puede no tener aún todos los campos.
+                let value = fields.get(index).unwrap_or(&Field::Missing).value(column);
+                values.push(literal(sql, column, &value)?);
+            }
+            let row = format!("({})", values.join(", "));
+            Ok((row.len(), row))
+        });
         while let Some(batch) = batches.recv().await {
             if self.cancel.is_cancelled() {
                 break;
@@ -200,19 +232,107 @@ impl Runner<'_> {
         }
         drop(batches);
         // Solo se confirma si el archivo se leyó hasta el final.
-        let read = reading.await;
-        if !self.cancel.is_cancelled() {
-            let problem = match read {
-                Ok(Ok(())) => None,
-                Ok(Err(problem)) => Some(problem.0),
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(problem) = problem {
-                self.rollback().await;
-                return End::Failed(format!("{problem} {NOTHING}"));
-            }
+        let problem = problem(reading).await;
+        if let Some(problem) = problem.filter(|_| !self.cancel.is_cancelled()) {
+            self.rollback().await;
+            return End::Failed(format!("{problem} {NOTHING}"));
         }
         self.commit().await
+    }
+
+    /// Añade documentos sin una transacción, que en MongoDB no siempre existe y no dura lo
+    /// que una importación larga. Recuerda los añadidos para quitarlos si algo falla.
+    async fn documents(
+        &mut self,
+        open: &Open,
+        sheet: &Sheet,
+        path: &[String],
+        kinds: Vec<Option<FieldKind>>,
+        documents: &'static dyn Documents,
+    ) -> End {
+        // Cortar una orden dejaría sin saber qué se añadió: se espera a que termine.
+        self.committing.store(true, Ordering::Relaxed);
+        let layout = sheet.layout;
+        let names = sheet.columns.clone();
+        let (mut batches, reading) = read_rows(open, sheet, move |fields| {
+            let mut found = Vec::with_capacity(fields.len());
+            for ((name, kind), field) in names.iter().zip(&kinds).zip(fields) {
+                let Some(kind) = kind else { continue };
+                let value = field.document_value(documents, *kind);
+                if let Some(value) = value.map_err(|problem| format!("«{name}»: {problem}"))? {
+                    found.push((name.as_str(), value));
+                }
+            }
+            let nested = matches!(layout, Layout::Csv { .. });
+            let document = documents.document(&found, nested)?;
+            Ok((document.text.len(), document))
+        });
+        let mut added: Vec<String> = Vec::new();
+        let mut failure = None;
+        while let Some(Batch { rows, places }) = batches.recv().await {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let (order, starts) = documents.insert(path, &rows);
+            let sent = self.execute(&order).await;
+            let mut ids = rows.into_iter().map(|document| document.id);
+            let Err(error) = sent else {
+                added.extend(ids);
+                self.progress
+                    .send_modify(|progress| progress.done = added.len() as u64);
+                continue;
+            };
+            // Los anteriores al que falló sí se añadieron. Ese no: puede que su
+            // identificador ya fuera de otro documento, que no hay que borrar.
+            let failed = error
+                .position
+                .and_then(|at| starts.iter().rposition(|start| *start <= at));
+            let place = match failed {
+                Some(index) => {
+                    added.extend(ids.by_ref().take(index));
+                    layout.place(places[index])
+                }
+                None => format!("{} a {}", layout.place(places[0]), places[places.len() - 1]),
+            };
+            failure = Some(format!("{place}: {error}"));
+            break;
+        }
+        drop(batches);
+        let problem = problem(reading).await;
+        let cancelled = self.cancel.is_cancelled();
+        let failure = failure.or(problem.filter(|_| !cancelled));
+        if failure.is_none() && !cancelled {
+            return End::Done;
+        }
+        let kept = self.remove(documents, path, &added).await;
+        let Some(failure) = failure else {
+            return End::Cancelled { partial: kept > 0 };
+        };
+        End::Failed(match (kept, added.len()) {
+            (0, 0) => format!("{failure} {NOTHING}"),
+            (0, _) => format!("{failure} Se ha quitado lo que ya se había añadido."),
+            (kept, _) => format!(
+                "{failure} No se ha podido quitar lo que ya se había añadido: pueden quedar \
+                 {kept} documentos."
+            ),
+        })
+    }
+
+    /// Quita los documentos añadidos. Devuelve cuántos pueden quedar.
+    async fn remove(
+        &mut self,
+        documents: &dyn Documents,
+        path: &[String],
+        added: &[String],
+    ) -> usize {
+        let mut left = added.len();
+        for ids in added.chunks(INSERT_ROWS) {
+            if self.execute(&documents.remove(path, ids)).await.is_err() {
+                break;
+            }
+            left -= ids.len();
+        }
+        left
     }
 
     /// Añade unas filas. Si alguna falla, averigua cuál.
@@ -315,48 +435,56 @@ impl Runner<'_> {
     }
 }
 
-/// Lee el archivo y prepara las filas. Se detiene si ya nadie las espera.
-fn write_rows(
-    rows: &Rows,
-    sql: &dyn ChangeSql,
-    batches: &mpsc::Sender<Batch>,
-) -> Result<(), Problem> {
-    let layout = rows.sheet.layout;
-    let mut batch = (Vec::new(), Vec::new(), 0);
-    let send = |(rows, places, _): (Vec<String>, Vec<u64>, usize)| {
-        let sent = batches.blocking_send(Batch { rows, places });
-        sent.map_err(|_| Problem(ABANDONED.into()))
-    };
-    let mut count = 0;
-    each_row(&rows.open, layout, |place, fields| {
-        let mut values = Vec::with_capacity(fields.len());
-        for (index, target) in rows.places.iter().enumerate() {
-            let Some(target) = target else { continue };
-            let column = &rows.table.columns[*target];
-            // Un objeto puede no tener aún todos los campos.
-            let value = fields.get(index).unwrap_or(&Field::Missing).value(column);
-            let value = literal(sql, column, &value)
+/// Por qué no se leyó el archivo hasta el final.
+async fn problem(reading: Reading) -> Option<String> {
+    match reading.await {
+        Ok(Ok(())) => None,
+        Ok(Err(problem)) => Some(problem.0),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+/// Lee el archivo y prepara sus filas con `write`, que dice también lo que ocupan. Al
+/// descartar los lotes se detiene.
+fn read_rows<T: Send + 'static>(
+    open: &Open,
+    sheet: &Sheet,
+    write: impl Fn(&[Field]) -> Result<(usize, T), String> + Send + 'static,
+) -> (mpsc::Receiver<Batch<T>>, Reading) {
+    let (sender, batches) = mpsc::channel(2);
+    let (open, layout) = (open.clone(), sheet.layout);
+    let (columns, rows) = (sheet.columns.len(), sheet.rows);
+    let reading = spawn_blocking(move || {
+        let changed = || Problem("El archivo ha cambiado desde que se leyó.".into());
+        let send = |(rows, places, _): (Vec<T>, Vec<u64>, usize)| {
+            let sent = sender.blocking_send(Batch { rows, places });
+            sent.map_err(|_| Problem(ABANDONED.into()))
+        };
+        let mut batch = (Vec::new(), Vec::new(), 0);
+        let mut count = 0;
+        each_row(&open, layout, |place, fields| {
+            if fields.len() > columns {
+                return Err(changed());
+            }
+            let written = write(fields);
+            let (size, row) = written
                 .map_err(|problem| Problem(format!("{}: {problem}", layout.place(place))))?;
-            values.push(value);
+            count += 1;
+            batch.0.push(row);
+            batch.1.push(place);
+            batch.2 += size;
+            if batch.0.len() >= INSERT_ROWS || batch.2 >= INSERT_BYTES {
+                send(mem::take(&mut batch))?;
+            }
+            Ok(())
+        })?;
+        if !batch.0.is_empty() {
+            send(batch)?;
         }
-        if fields.len() > rows.places.len() {
-            return Err(Problem("El archivo ha cambiado desde que se leyó.".into()));
+        match count == rows {
+            true => Ok(()),
+            false => Err(changed()),
         }
-        count += 1;
-        let row = format!("({})", values.join(", "));
-        batch.2 += row.len();
-        batch.0.push(row);
-        batch.1.push(place);
-        if batch.0.len() >= INSERT_ROWS || batch.2 >= INSERT_BYTES {
-            send(mem::take(&mut batch))?;
-        }
-        Ok(())
-    })?;
-    if !batch.0.is_empty() {
-        send(batch)?;
-    }
-    match count == rows.sheet.rows {
-        true => Ok(()),
-        false => Err(Problem("El archivo ha cambiado desde que se leyó.".into())),
-    }
+    });
+    (batches, reading)
 }

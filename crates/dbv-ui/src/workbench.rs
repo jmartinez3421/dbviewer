@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 use dbv_app::{
     connections::Source,
     drafts::Drafts,
-    import::Kind,
+    import::{Importer, Kind},
     tab::{End, Outcome, Phase},
 };
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
@@ -143,10 +143,11 @@ impl EventEmitter<Left> for Workbench {}
 impl Workbench {
     pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let explorer = source.explorer();
-        let importable = source.importer().is_some();
+        let importer = source.importer();
+        let scripts = importer.as_ref().is_some_and(Importer::has_scripts);
         let explorer = cx.new(|cx| {
             let mut view = ExplorerView::new(explorer, window, cx);
-            view.set_importable(importable);
+            view.set_importable(importer.is_some(), scripts);
             view
         });
         let events = cx.subscribe_in(
@@ -383,6 +384,11 @@ impl Workbench {
         let Some(importer) = self.source.importer() else {
             return;
         };
+        if Kind::of(&path) == Kind::Script && !importer.has_scripts() {
+            let message = "A una colección van archivos JSON o CSV, no de SQL.";
+            self.failure = Some(message.into());
+            return;
+        }
         // Un script dice por sí mismo a qué tablas van sus filas.
         let table = table.filter(|_| Kind::of(&path) == Kind::Rows);
         let production = self.source.is_production();

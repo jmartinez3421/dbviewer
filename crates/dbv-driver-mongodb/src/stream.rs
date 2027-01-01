@@ -6,9 +6,12 @@ use dbv_core::{
     },
     error::{DbError, ErrorKind},
     page::Pager,
-    value::{Column, LogicalType, Value},
+    value::{Column, ColumnOrigin, LogicalType, Value},
 };
-use dbv_mql::plan::{Action, Plan, Show};
+use dbv_mql::{
+    plan::{Action, Plan, Show},
+    value as mql,
+};
 use futures_util::TryStreamExt;
 use mongodb::{
     bson::{Bson, Document, RawArray, RawBsonRef, RawDocument, RawDocumentBuf, doc},
@@ -18,6 +21,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
 use crate::{
     cancel::Control,
+    edit::OTHERS,
     error::{server, translate},
     session::{Inner, State},
     values::{logical_type, read, send, type_name},
@@ -28,9 +32,6 @@ const BATCH: i32 = 500;
 
 /// Más columnas no se pueden mirar. El resto de campos va en la última.
 const MAX_COLUMNS: usize = 200;
-
-/// Los campos que no tienen su columna.
-const OTHERS: &str = "(otros campos)";
 
 /// Ejecuta la orden en una tarea que al terminar devuelve la sesión.
 pub(crate) fn start<'a>(
@@ -149,7 +150,7 @@ async fn run(
     control: &Control,
 ) -> Result<Option<u64>, Stop> {
     let database = plan.database.unwrap_or_else(|| inner.database.clone());
-    let (command, show) = match plan.action {
+    let (command, show, starts) = match plan.action {
         Action::Use(name) => {
             let notice = format!("Ahora se usa la base de datos «{name}».");
             inner.database = name;
@@ -160,7 +161,10 @@ async fn run(
             read_cursor(inner, &database, send(command), outlet, control).await?;
             return Ok(None);
         }
-        Action::Command(command, show) => (send(command), show),
+        Action::Command(command, show) => {
+            let starts = documents_at(&command);
+            (send(command), show, starts)
+        }
         Action::Rename { from, to, replace } => {
             let command = doc! {
                 "renameCollection": format!("{database}.{from}"),
@@ -178,7 +182,7 @@ async fn run(
     let database = inner.client.database(&database);
     let request = database.run_command(command).session(&mut inner.session);
     let reply = request.as_raw().await?;
-    check_writes(&reply)?;
+    check_writes(&reply, &starts)?;
     match show {
         Show::Nothing => return Ok(None),
         Show::Affected => return Ok(Some(number(reply.get("n").ok().flatten()))),
@@ -258,8 +262,17 @@ fn number(value: Option<RawBsonRef<'_>>) -> u64 {
     number.try_into().unwrap_or(0)
 }
 
-/// Un cambio puede fallar aunque la orden vaya bien.
-fn check_writes(reply: &RawDocument) -> Result<(), DbError> {
+/// Dónde está escrito cada documento que se va a añadir.
+fn documents_at(command: &mql::Document) -> Vec<usize> {
+    match mql::get(command, "documents").map(|node| &node.value) {
+        Some(mql::Value::List(items)) => items.iter().map(|item| item.range.start).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Un cambio puede fallar aunque la orden vaya bien. `starts` es dónde está escrito cada
+/// documento nuevo.
+fn check_writes(reply: &RawDocument, starts: &[usize]) -> Result<(), DbError> {
     let failed = |error: &RawDocument, note: &str| {
         let code = number(error.get("code").ok().flatten());
         let message = error
@@ -273,7 +286,12 @@ fn check_writes(reply: &RawDocument) -> Result<(), DbError> {
             0 => String::new(),
             n => format!(" Antes del error se guardaron {n}."),
         };
-        return Err(failed(first, &note));
+        let index = first.get("index").ok().flatten().map(|at| number(Some(at)));
+        let position = index.and_then(|index| starts.get(index as usize).copied());
+        return Err(DbError {
+            position,
+            ..failed(first, &note)
+        });
     }
     match reply.get_document("writeConcernError") {
         Ok(error) => Err(failed(error, " El cambio puede haberse guardado.")),
@@ -360,9 +378,55 @@ async fn one_document(found: &RawDocument, outlet: &mut Outlet) -> Result<(), St
 
 /// Unos documentos que ya han llegado todos.
 async fn documents(found: &[&RawDocument], outlet: &mut Outlet) -> Result<(), Stop> {
-    let shape = Shape::new(found, false);
+    let shape = Shape::new(found, false, None);
     let all = found.iter().map(|document| shape.row(document)).collect();
     rows(shape.columns.clone(), all, outlet).await
+}
+
+/// De dónde salen los documentos de un `find()`, si se ven tal como están guardados.
+struct Source {
+    path: Vec<String>,
+    /// Se piden todos los campos.
+    whole: bool,
+}
+
+impl Source {
+    fn of(database: &str, command: &Document) -> Option<Self> {
+        let collection = command.get_str("find").ok()?;
+        if ["returnKey", "showRecordId"]
+            .iter()
+            .any(|option| command.contains_key(option))
+        {
+            return None;
+        }
+        let projection = command.get_document("projection");
+        let mut fields = projection.iter().flat_map(|fields| fields.iter());
+        // Un campo calculado, o del que solo se pide una parte, no es el que está guardado.
+        let plain = fields.all(|(name, value)| {
+            let chosen = matches!(
+                value,
+                Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)
+            );
+            chosen && !name.contains(['.', '$'])
+        });
+        plain.then(|| Self {
+            path: vec![database.to_owned(), collection.to_owned()],
+            whole: projection.map_or(true, Document::is_empty),
+        })
+    }
+
+    fn column(&self, name: &str) -> Option<ColumnOrigin> {
+        // Un cambio en `a.b` iría al campo `b` de `a`.
+        let clear = !name.is_empty() && !name.contains('.') && !name.starts_with('$');
+        let found = match name {
+            OTHERS => self.whole,
+            _ => clear,
+        };
+        found.then(|| ColumnOrigin {
+            table: self.path.clone(),
+            column: name.to_owned(),
+        })
+    }
 }
 
 /// Qué columna le toca a cada campo.
@@ -375,7 +439,7 @@ struct Shape {
 
 impl Shape {
     /// `more`: después de estos documentos puede haber otros.
-    fn new(documents: &[&RawDocument], more: bool) -> Self {
+    fn new(documents: &[&RawDocument], more: bool, source: Option<&Source>) -> Self {
         let mut places: HashMap<String, usize> = HashMap::new();
         let mut found: Vec<(String, Vec<&'static str>)> = Vec::new();
         let mut left_out = false;
@@ -404,9 +468,12 @@ impl Shape {
             .iter()
             .map(|(name, types)| single(name, &types.join(" | "), logical_type(types)))
             .collect();
-        let others = more || left_out;
+        let others = more || left_out || source.is_some_and(|source| source.whole);
         if others {
             columns.push(single(OTHERS, "object", LogicalType::Document));
+        }
+        for column in &mut columns {
+            column.origin = source.and_then(|source| source.column(&column.name));
         }
         Self {
             columns: columns.into(),
@@ -448,6 +515,7 @@ async fn read_cursor(
     outlet: &mut Outlet,
     control: &Control,
 ) -> Result<(), Stop> {
+    let source = Source::of(database, &command);
     // Si nadie dijo cuántos, los justos para llenar una página.
     if command.contains_key("find") {
         command
@@ -469,7 +537,7 @@ async fn read_cursor(
         let cursor = batch.as_raw_document().get_document("cursor");
         cursor.is_ok_and(|cursor| cursor.get_i64("id").is_ok_and(|id| id != 0))
     });
-    let shape = Shape::new(&found, more);
+    let shape = Shape::new(&found, more, source.as_ref());
     let mut pager = Pager::new(shape.columns.len());
     let columns = shape.columns.clone();
     outlet.emit(StreamEvent::SetStart { columns }).await?;

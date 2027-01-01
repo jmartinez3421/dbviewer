@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     capabilities::{Capabilities, Syntax},
-    edit::{ChangeSql, Table},
+    edit::{ChangeSql, Changer, Table},
     error::{DbError, ErrorKind},
     page::Page,
     value::{Column, LogicalType},
@@ -39,9 +39,14 @@ pub trait Connector: Send + Sync {
     /// Consulta que lee todas las filas de un objeto, dado por su ruta completa.
     fn preview(&self, object: &[String]) -> String;
 
-    /// Cómo se cambian filas sueltas. `None` si el motor no lo admite.
+    /// Cómo se escribe el SQL que cambia filas sueltas. `None` si el motor no lo admite.
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
         None
+    }
+
+    /// Cómo se cambian filas o documentos sueltos. `None` si el motor no lo admite.
+    fn changer(&self) -> Option<&'static dyn Changer> {
+        self.change_sql().map(|sql| sql as &dyn Changer)
     }
 
     /// Donde se buscan los objetos que se escriben sin decir de qué esquema son.

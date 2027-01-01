@@ -16,12 +16,12 @@ use std::{
 };
 
 use dbv_core::{
-    capabilities::Syntax,
+    capabilities::{Syntax, Transactions},
     connector::{
         BoxFuture, CancelOutcome, Canceller, Connector, Credentials, DbResult, Demand, ExecutionId,
         Request, Session, SessionState, StreamEvent, Target, Transaction,
     },
-    edit::{ChangeSql, Table},
+    edit::{Changer, Table},
     error::{DbError, ErrorKind},
     export::Output,
     results::{ResultSet, ResultStore, Status, StoreError},
@@ -121,9 +121,21 @@ pub struct Snapshot {
     pub statement: usize,
     /// `None` si nunca se llegó a conectar.
     pub session: Option<SessionState>,
+    /// `None` si no se ha conectado o si el servidor no las admite.
+    transactions: Option<Transactions>,
+    /// Cambios que se quedaron hechos aunque otro posterior no se hiciera, porque no se
+    /// podían deshacer.
+    pub kept: usize,
 }
 
 impl Snapshot {
+    /// Varios cambios se hacen todos o ninguno.
+    pub fn is_atomic(&self) -> bool {
+        let savepoints = |transactions: Transactions| transactions.savepoints;
+        self.transactions
+            .is_some_and(|all| !self.in_transaction() || savepoints(all))
+    }
+
     /// Hay una transacción sin cerrar, aunque haya fallado.
     pub fn in_transaction(&self) -> bool {
         matches!(
@@ -255,6 +267,8 @@ impl Tab {
             notices: Vec::new(),
             statement: 0,
             session: None,
+            transactions: None,
+            kept: 0,
         });
         let visible = watch::Sender::new(Visible::default());
         runtime.spawn(bring_visible(visible.subscribe(), snapshot.clone()));
@@ -295,8 +309,18 @@ impl Tab {
     }
 
     /// Cómo se cambian filas sueltas, si el motor lo admite.
-    pub fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
-        self.server.connector.change_sql()
+    pub fn changer(&self) -> Option<&'static dyn Changer> {
+        self.server.connector.changer()
+    }
+
+    /// Las filas se pueden escribir como sentencias `insert`.
+    pub fn has_inserts(&self) -> bool {
+        self.server.connector.change_sql().is_some()
+    }
+
+    /// Guarda documentos en lugar de filas.
+    pub fn has_documents(&self) -> bool {
+        self.changer().is_some_and(|all| all.documents().is_some())
     }
 
     /// Describe la tabla de la que salió un resultado. No interrumpe su lectura: si la
@@ -323,7 +347,8 @@ impl Tab {
         Box::pin(finished(task))
     }
 
-    /// Hace varios cambios de una fila: todos o ninguno. Conserva los resultados a la
+    /// Hace varios cambios de una fila: todos o ninguno, si [`Snapshot::is_atomic`]. Si no,
+    /// se detiene en el primero que no se pueda hacer. Conserva los resultados a la
     /// vista, aunque deja de leer el que estuviera a medias. Devuelve `false`, sin hacer
     /// nada, si hay una sentencia en marcha.
     pub fn apply(&self, statements: Vec<String>) -> bool {
@@ -338,6 +363,7 @@ impl Tab {
             snapshot.phase = Phase::Running;
             snapshot.notices.clear();
             snapshot.statement = 0;
+            snapshot.kept = 0;
         });
         let source = statements.join(";\n");
         let job = Job {
@@ -424,6 +450,8 @@ impl Tab {
             notices: Vec::new(),
             statement: 0,
             session: previous.session,
+            transactions: previous.transactions,
+            kept: 0,
         });
         let job = Job {
             run: current.clone(),
@@ -526,10 +554,14 @@ impl Tab {
     ) -> Option<BoxFuture<'static, Result<Layout, String>>> {
         let name = match format {
             Format::Csv => return Some(Box::pin(ready(Ok(Layout::csv(set.columns()))))),
-            Format::Json => return Some(Box::pin(ready(Ok(Layout::json(set.columns()))))),
+            Format::Json => {
+                let documents = self.changer().and_then(Changer::documents);
+                let layout = Layout::json(set.columns(), documents);
+                return Some(Box::pin(ready(Ok(layout))));
+            }
             Format::Sql { table } => table,
         };
-        let sql = self.change_sql()?;
+        let sql = self.server.connector.change_sql()?;
         let namespace = self.server.connector.namespace(&self.server.target);
         let origins = set.columns().iter().filter_map(|c| c.origin.as_ref());
         let mut origins = origins.map(|origin| &origin.table);
@@ -833,12 +865,35 @@ impl Worker {
     }
 
     /// Hace todos los cambios en una transacción propia o, si ya hay una, desde un punto
-    /// al que se pueda volver.
+    /// al que se pueda volver. Si no hay ni una cosa ni otra, los hace de uno en uno.
     async fn apply(&self, session: &mut dyn Session, run: &Run, script: &Script) -> Outcome {
         const SAVEPOINT: &str = "dbviewer_cambios";
         self.stop_reading("Se dejó de leer al aplicar los cambios.");
         let started = Instant::now();
         let nested = session.state() != SessionState::Ready;
+        let transactions = session.capabilities().transactions;
+        // En modo manual es mejor fallar que guardar algo que no se pueda revertir.
+        let loose = match transactions {
+            Some(transactions) => nested && !transactions.savepoints,
+            None => !script.manual,
+        };
+        if loose {
+            let outcome = self.change_rows(session, run, script).await;
+            self.show_state(run, session);
+            return match outcome {
+                Some(outcome) => {
+                    let undone = session.state() == SessionState::FailedTransaction;
+                    self.update(run, |snapshot| {
+                        snapshot.kept = if undone { 0 } else { snapshot.statement };
+                    });
+                    outcome
+                }
+                None => Outcome::Applied {
+                    changes: script.statements.len(),
+                    duration: started.elapsed(),
+                },
+            };
+        }
         let (begin, undo) = match nested {
             true => (
                 Transaction::Savepoint(SAVEPOINT.into()),
@@ -938,7 +993,10 @@ impl Worker {
     }
 
     fn show_state(&self, run: &Run, session: &dyn Session) {
-        self.update(run, |snapshot| snapshot.session = Some(session.state()));
+        self.update(run, |snapshot| {
+            snapshot.session = Some(session.state());
+            snapshot.transactions = session.capabilities().transactions;
+        });
     }
 
     async fn read_statement(

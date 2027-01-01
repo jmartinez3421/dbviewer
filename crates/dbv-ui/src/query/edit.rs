@@ -1,5 +1,5 @@
-//! Cambiar filas desde la tabla: escribir en una celda, añadir, borrar y revisar el SQL
-//! antes de aplicarlo.
+//! Cambiar filas desde la tabla: escribir en una celda, añadir, borrar y revisar las
+//! sentencias antes de aplicarlas.
 
 use dbv_app::edit::{Editable, RowId, origin};
 use dbv_core::edit::NewValue;
@@ -50,6 +50,8 @@ pub(super) enum Then {
     Insert,
     Delete,
     SetNull,
+    /// Deja un documento sin ese campo.
+    Unset,
 }
 
 /// Un valor que no cabe en una celda.
@@ -111,7 +113,7 @@ impl QueryView {
             .get(self.shown)
             .ok_or_else(no_result)?;
         let source = self.source().ok_or_else(no_result)?;
-        if self.tab.change_sql().is_none() {
+        if self.tab.changer().is_none() {
             return Err("Este motor no admite cambiar filas desde la tabla.".into());
         }
         origin(set.columns(), source, self.tab.syntax())
@@ -144,10 +146,10 @@ impl QueryView {
             Ok(origin) => self.tab.table(origin),
             Err(reason) => return self.cannot_edit(reason, then, window, cx),
         };
-        let (Some(set), Some(source), Some(sql)) = (
+        let (Some(set), Some(source), Some(changer)) = (
             self.snapshot.results.get(self.shown).cloned(),
             self.source().cloned(),
-            self.tab.change_sql(),
+            self.tab.changer(),
         ) else {
             return;
         };
@@ -162,7 +164,9 @@ impl QueryView {
                 }
                 let editable = described
                     .map_err(|error| error.to_string())
-                    .and_then(|table| Editable::new(set.columns(), &source, &syntax, table, sql));
+                    .and_then(|table| {
+                        Editable::new(set.columns(), &source, &syntax, table, changer)
+                    });
                 match editable {
                     Ok(editable) => {
                         view.change_grid(cx, |grid| grid.edit(editable));
@@ -204,16 +208,20 @@ impl QueryView {
             Then::Delete => {
                 let rows = self.selected_rows(cx);
                 match rows.is_empty() {
-                    true => self.refuse("Elige antes las filas que quieres borrar.", cx),
+                    true => self.refuse("Elige antes lo que quieres borrar.", cx),
                     false => {
                         let deleted = self.change_grid(cx, |grid| grid.delete_rows(rows));
                         self.report(deleted, cx);
                     }
                 }
             }
-            Then::SetNull => match self.table.read(cx).selected_cell() {
+            Then::SetNull | Then::Unset => match self.table.read(cx).selected_cell() {
                 Some((row, column)) => {
-                    let set = self.write_cell(row, column, NewValue::Null, cx);
+                    let value = match then {
+                        Then::Unset => NewValue::Default,
+                        _ => NewValue::Null,
+                    };
+                    let set = self.write_cell(row, column, value, cx);
                     self.report(set, cx);
                 }
                 None => self.refuse("Elige antes una celda.", cx),
@@ -299,7 +307,8 @@ impl QueryView {
         let initial = text.clone();
         let state = cx.new(|cx| EditorState::new(window, cx).default_value(initial));
         if state.read(cx).value() != text {
-            let reason = "Este valor tiene caracteres que el editor cambiaría. Usa un UPDATE.";
+            let reason = "Este valor tiene caracteres que el editor cambiaría: escribe la orden \
+                          en el editor de arriba.";
             return self.refuse(reason, cx);
         }
         state.update(cx, |state, cx| state.focus(window, cx));
@@ -424,7 +433,7 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Enseña el SQL de los cambios, sin aplicarlo.
+    /// Enseña las sentencias que hacen los cambios, sin aplicarlas.
     fn review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.large.is_some() {
             let reason = "Antes guarda o cancela el valor que estás editando.";
@@ -481,6 +490,12 @@ impl QueryView {
             return;
         }
         let review = self.review.take();
+        let kept = self.snapshot.kept;
+        if kept > 0
+            && let Some(review) = &review
+        {
+            self.change_grid(cx, |grid| grid.forget(&review.rows[..kept]));
+        }
         match outcome {
             Outcome::Applied { .. } => {
                 let note = match self.snapshot.in_transaction() {
@@ -552,6 +567,7 @@ impl QueryView {
             let icon = match then {
                 Then::Insert => IconName::Plus,
                 Then::Delete => IconName::Trash,
+                Then::Unset => IconName::X,
                 _ => IconName::Ban,
             };
             Button::new(id)
@@ -563,22 +579,41 @@ impl QueryView {
                 .disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| view.edit(then, window, cx)))
         };
-        let insert = "Una fila nueva, con los valores por defecto hasta que los cambies";
-        let delete = "Borrar las filas elegidas o recuperarlas si ya lo estaban";
+        let documents = self.tab.has_documents();
+        let (insert, insert_tip, delete, delete_tip, null) = match documents {
+            true => (
+                "Añadir documento",
+                "Un documento nuevo, con los campos en los que escribas",
+                "Borrar documento",
+                "Borrar los documentos elegidos o recuperarlos si ya lo estaban",
+                "Poner null",
+            ),
+            false => (
+                "Añadir fila",
+                "Una fila nueva, con los valores por defecto hasta que los cambies",
+                "Borrar fila",
+                "Borrar las filas elegidas o recuperarlas si ya lo estaban",
+                "Poner NULL",
+            ),
+        };
         Some(
             div()
                 .flex()
                 .flex_1()
                 .flex_shrink_0()
                 .justify_end()
-                .child(button("insert-row", "Añadir fila", insert, Then::Insert))
-                .child(button("delete-row", "Borrar fila", delete, Then::Delete))
+                .child(button("insert-row", insert, insert_tip, Then::Insert))
+                .child(button("delete-row", delete, delete_tip, Then::Delete))
                 .child(button(
                     "set-null",
-                    "Poner NULL",
+                    null,
                     "Dejar sin valor la celda elegida",
                     Then::SetNull,
-                )),
+                ))
+                .children(documents.then(|| {
+                    let tip = "Dejar el documento sin el campo de la celda elegida";
+                    button("unset-field", "Quitar campo", tip, Then::Unset)
+                })),
         )
     }
 
@@ -596,25 +631,41 @@ impl QueryView {
         if pending == 0 && !undo && !redo {
             return None;
         }
-        let reviewing = self.review.is_some();
+        let (reviewing, documents) = (self.review.is_some(), self.tab.has_documents());
         let text = match (pending, reviewing) {
             (0, _) => "Sin cambios pendientes".to_owned(),
             (_, true) => {
-                let many = count(pending as u64, "sentencia", "sentencias");
+                let many = match documents {
+                    true => count(pending as u64, "orden", "órdenes"),
+                    false => count(pending as u64, "sentencia", "sentencias"),
+                };
+                let together = match (pending, self.snapshot.is_atomic()) {
+                    (1, _) => "",
+                    (_, true) => " Se aplican todas o ninguna.",
+                    (_, false) => {
+                        " Se aplican de una en una: si alguna falla, las anteriores se quedan."
+                    }
+                };
                 let production = match self.production {
                     true => " Es una conexión de producción.",
                     false => "",
                 };
-                format!("{many}. Se aplican todas o ninguna.{production}")
+                format!("{many}.{together}{production}")
             }
+            (_, false) if documents => count(
+                pending as u64,
+                "documento con cambios",
+                "documentos con cambios",
+            ),
             (_, false) => count(pending as u64, "fila con cambios", "filas con cambios"),
         };
         let text = SharedString::from(text);
         let free = !self.applying && self.snapshot.phase.is_runnable();
-        let conflict = matches!(
-            self.snapshot.phase,
-            Phase::Finished(Outcome::Conflict { .. })
-        );
+        let conflict = self.snapshot.kept > 0
+            || matches!(
+                self.snapshot.phase,
+                Phase::Finished(Outcome::Conflict { .. })
+            );
         let small =
             |id: &'static str, label: &'static str| Button::new(id).ghost().xsmall().label(label);
         let buttons = match reviewing {
@@ -682,9 +733,10 @@ impl QueryView {
     /// Lo que sustituye a la tabla mientras se revisa.
     pub(super) fn render_review(&self) -> Option<gpui_kit::AnyElement> {
         let review = self.review.as_ref()?;
-        let sql = Editor::new(&review.shown).aria_label("SQL de los cambios");
+        let shown = Editor::new(&review.shown).aria_label("Órdenes de los cambios");
         Some(
-            sql.bordered(false)
+            shown
+                .bordered(false)
                 .readonly(true)
                 .h_full()
                 .into_any_element(),

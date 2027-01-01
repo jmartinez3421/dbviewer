@@ -1,6 +1,9 @@
 //! Lo que se deduce de una colección: sus campos, sus índices y cómo crearla.
 
-use dbv_core::connector::{Field, Key, KeyKind};
+use dbv_core::{
+    connector::{Field, Key, KeyKind},
+    value::LogicalType,
+};
 use dbv_mql::{format::format, write};
 use mongodb::bson::{Bson, Document, RawBsonRef, RawDocument};
 
@@ -71,6 +74,16 @@ impl Sample {
                 _ => {}
             }
         }
+    }
+
+    /// Los campos de fuera, con sus tipos.
+    pub(crate) fn columns(self) -> Vec<(String, String, LogicalType)> {
+        let fields = self.fields.into_iter();
+        let fields = fields.map(|(name, seen)| {
+            let logical_type = logical_type(&seen.types);
+            (name, seen.types.join(" | "), logical_type)
+        });
+        fields.collect()
     }
 
     pub(crate) fn fields(&self) -> Vec<Field> {
