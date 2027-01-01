@@ -1,0 +1,470 @@
+//! Pruebas contra un PostgreSQL real, con TLS y un certificado autofirmado.
+//!
+//! Necesitan un servidor en `localhost:5432` con las extensiones de contrib y el
+//! usuario `postgres` con contraseña `postgres`. Se ejecutan con
+//! `cargo test -p dbv-driver-postgres -- --ignored`.
+
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use dbv_core::{
+    connector::{
+        Connector, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret, Session,
+        SessionState, Stage, StreamEvent, Target, Transaction,
+    },
+    error::{DbError, ErrorKind},
+    page::ValueRef,
+    value::{Column, LogicalType, TemporalKind, Value},
+};
+use dbv_driver_mock::conformance::{self, Harness, Queries};
+use dbv_driver_postgres::PostgresConnector;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+fn target(tls: &str) -> Target {
+    Target {
+        host: "localhost".into(),
+        port: 5432,
+        user: "postgres".into(),
+        database: "postgres".into(),
+        options: [("tls".to_owned(), tls.to_owned())].into(),
+    }
+}
+
+fn secret() -> Secret {
+    Secret::new("postgres")
+}
+
+async fn open() -> Box<dyn Session> {
+    let opened = PostgresConnector.open(&target("disable"), &secret()).await;
+    opened.unwrap_or_else(|error| panic!("no se pudo abrir el servidor de pruebas: {error}"))
+}
+
+fn request(text: &str) -> Request {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Request {
+        execution: ExecutionId(NEXT.fetch_add(1, Ordering::Relaxed)),
+        text: text.into(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct Output {
+    columns: Vec<Column>,
+    rows: Vec<Vec<Value>>,
+    notices: Vec<String>,
+    affected: Option<u64>,
+}
+
+async fn run(session: &mut dyn Session, text: &str) -> Result<Output, DbError> {
+    let mut stream = session.execute(request(text)).await?;
+    let mut output = Output::default();
+    loop {
+        match stream.next(Demand::default()).await? {
+            StreamEvent::SetStart { columns } => output.columns = columns.to_vec(),
+            StreamEvent::Page(page) => {
+                for row in 0..page.rows() {
+                    let cells = (0..page.columns()).map(|c| owned(page.get(row, c).unwrap()));
+                    output.rows.push(cells.collect());
+                }
+            }
+            StreamEvent::Notice(text) => output.notices.push(text),
+            StreamEvent::Done { affected, .. } => output.affected = affected,
+            StreamEvent::SetEnd { .. } => {}
+            StreamEvent::Finished(_) => return Ok(output),
+        }
+    }
+}
+
+fn owned(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Bool(v) => Value::Bool(v),
+        ValueRef::Int(v) => Value::Int(v),
+        ValueRef::UInt(v) => Value::UInt(v),
+        ValueRef::Float(v) => Value::Float(v),
+        ValueRef::Decimal(v) => Value::Decimal(v.into()),
+        ValueRef::Text(v) => Value::Text(v.into()),
+        ValueRef::Other(v) => v.clone(),
+    }
+}
+
+async fn first_page(stream: &mut dyn ResultStream) {
+    while !matches!(
+        stream.next(Demand::default()).await.unwrap(),
+        StreamEvent::Page(_)
+    ) {}
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn conformance_suite() {
+    for tls in ["disable", "require"] {
+        conformance::run(&Harness {
+            connector: Box::new(PostgresConnector),
+            target: target(tls),
+            secret: secret(),
+            queries: Queries {
+                rows: |n| {
+                    format!("select n, 'fila ' || n as nombre from generate_series(1, {n}) n")
+                },
+                slow: "select pg_sleep(60)".into(),
+                invalid: "selec 1".into(),
+                lose_connection: "select pg_terminate_backend(pg_backend_pid())".into(),
+            },
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn connection_failures_name_their_stage() {
+    async fn failed_stage(target: Target, secret: Secret) -> (Stage, DbError) {
+        let report = PostgresConnector.test(&target, &secret).await;
+        let (stage, result) = report.stages.last().cloned().unwrap();
+        let error = result.unwrap_err();
+        let opened = PostgresConnector.open(&target, &secret).await;
+        assert_eq!(opened.err().unwrap().kind, error.kind);
+        assert_eq!(error.kind, ErrorKind::Connect(stage));
+        (stage, error)
+    }
+    let closed_port = Target {
+        port: 1,
+        ..target("disable")
+    };
+    let missing = Target {
+        database: "no_existe".into(),
+        ..target("disable")
+    };
+    assert_eq!(failed_stage(closed_port, secret()).await.0, Stage::Network);
+    // El certificado de pruebas es para `localhost`.
+    let other_name = Target {
+        host: "127.0.0.1".into(),
+        ..target("verify-full")
+    };
+    assert_eq!(failed_stage(other_name, secret()).await.0, Stage::Tls);
+    let wrong = Secret::new("mala");
+    assert_eq!(
+        failed_stage(target("disable"), wrong).await.0,
+        Stage::Authentication
+    );
+    let (stage, error) = failed_stage(missing, secret()).await;
+    assert_eq!(
+        (stage, error.native_code.as_deref()),
+        (Stage::Database, Some("3D000"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn the_certificate_is_checked_by_default() {
+    let target = Target {
+        host: "127.0.0.1".into(),
+        options: [].into(),
+        ..target("")
+    };
+    let report = PostgresConnector.test(&target, &secret()).await;
+    assert_eq!(report.stages.last().unwrap().0, Stage::Tls);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn every_type_arrives_exactly() {
+    use LogicalType as L;
+    let text = |v: &str| Value::Text(v.into());
+    let time = |kind, v: &str| Value::Temporal {
+        kind,
+        text: v.into(),
+    };
+    let native = |type_name: &str, v: &str| Value::Native {
+        type_name: type_name.into(),
+        text: v.into(),
+    };
+    let cases = [
+        ("null::int", L::Integer, Value::Null),
+        ("true", L::Bool, Value::Bool(true)),
+        (
+            "(-9223372036854775808)::int8",
+            L::Integer,
+            Value::Int(i64::MIN),
+        ),
+        ("0.1::float4", L::Float, Value::Float(0.1)),
+        (
+            "'-infinity'::float8",
+            L::Float,
+            Value::Float(f64::NEG_INFINITY),
+        ),
+        (
+            "12345678901234567890.1234567890::numeric",
+            L::Decimal,
+            Value::Decimal("12345678901234567890.1234567890".into()),
+        ),
+        ("'NaN'::numeric", L::Decimal, Value::Decimal("NaN".into())),
+        ("'ñandú'::varchar", L::Text, text("ñandú")),
+        (r"'\x00ff'::bytea", L::Bytes, Value::Bytes(vec![0, 255])),
+        (
+            "'infinity'::date",
+            L::Temporal(TemporalKind::Date),
+            time(TemporalKind::Date, "infinity"),
+        ),
+        (
+            "'2026-01-02 03:04:05.678901'::timestamp",
+            L::Temporal(TemporalKind::DateTime),
+            time(TemporalKind::DateTime, "2026-01-02 03:04:05.678901"),
+        ),
+        (
+            r#"'{"b": 1.0, "a":  2}'::json"#,
+            L::Json,
+            Value::Json(r#"{"b": 1.0, "a":  2}"#.into()),
+        ),
+        (
+            "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+            L::Unknown,
+            native("uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ),
+        ("array[1, null, 3]", L::List, native("_int4", "{1,NULL,3}")),
+        ("int4range(1, 5)", L::Unknown, native("int4range", "[1,5)")),
+        ("point(1, 2)", L::Unknown, native("point", "(1,2)")),
+        ("row(1, 'x')", L::Unknown, native("record", "(1,x)")),
+        // Tipos de extensiones.
+        ("'Hola'::citext", L::Text, text("Hola")),
+        (
+            "'a=>1'::hstore",
+            L::Unknown,
+            native("hstore", r#""a"=>"1""#),
+        ),
+    ];
+    let mut session = open().await;
+    for schema in ["citext", "hstore"] {
+        let create = format!("create extension if not exists {schema}");
+        run(&mut *session, &create).await.unwrap();
+    }
+    let list: Vec<_> = cases.iter().map(|(sql, ..)| *sql).collect();
+    let output = run(&mut *session, &format!("select {}", list.join(", "))).await;
+    let output = output.unwrap();
+    for (index, (sql, logical_type, value)) in cases.into_iter().enumerate() {
+        assert_eq!(output.columns[index].logical_type, logical_type, "{sql}");
+        assert_eq!(output.rows[0][index], value, "{sql}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn writes_report_affected_rows_and_notices() {
+    let mut session = open().await;
+    run(&mut *session, "create temp table t (a int)")
+        .await
+        .unwrap();
+    let insert = "insert into t select generate_series(1, 5)";
+    assert_eq!(run(&mut *session, insert).await.unwrap().affected, Some(5));
+    let notice = "do $$ begin raise notice 'hola'; end $$";
+    assert_eq!(run(&mut *session, notice).await.unwrap().notices, ["hola"]);
+    assert!(run(&mut *session, "").await.unwrap().columns.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn transactions_typed_by_hand_are_tracked() {
+    let mut session = open().await;
+    run(&mut *session, "begin").await.unwrap();
+    assert_eq!(session.state(), SessionState::InTransaction);
+    let error = run(&mut *session, "select 1/0").await.unwrap_err();
+    assert_eq!(error.session, SessionState::FailedTransaction);
+    run(&mut *session, "rollback").await.unwrap();
+    assert_eq!(session.state(), SessionState::Ready);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn savepoints_recover_a_failed_transaction() {
+    let mut session = open().await;
+    let name = r#"con "comillas""#.to_owned();
+    session.transaction(Transaction::Begin).await.unwrap();
+    session
+        .transaction(Transaction::Savepoint(name.clone()))
+        .await
+        .unwrap();
+    run(&mut *session, "select 1/0").await.unwrap_err();
+    let state = session.transaction(Transaction::RollbackTo(name)).await;
+    assert_eq!(state, Ok(SessionState::InTransaction));
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn errors_are_classified_and_located() {
+    let mut session = open().await;
+    let text = "select 'ñ', colunma from pg_class";
+    let error = run(&mut *session, text).await.unwrap_err();
+    assert_eq!(error.position, text.find("colunma"));
+    assert_eq!(error.native_code.as_deref(), Some("42703"));
+
+    run(&mut *session, "create temp table u (a int primary key)")
+        .await
+        .unwrap();
+    let insert = "insert into u values (1), (1)";
+    let error = run(&mut *session, insert).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Constraint);
+    let error = run(&mut *session, "select 1; select 2").await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Syntax);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn copying_from_or_to_the_client_is_rejected() {
+    let mut session = open().await;
+    for text in ["copy pg_class to stdout", "/* x */ copy pg_class to stdout"] {
+        let error = run(&mut *session, text).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.session, session.state());
+        if session.state() == SessionState::Lost {
+            session = open().await;
+        }
+    }
+}
+
+/// Mucho más de lo que se podría leer en el plazo de las pruebas.
+const HUGE: &str = "select generate_series(1, 2000000000), repeat('x', 100)";
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn dropping_a_huge_result_cancels_it() {
+    let mut session = open().await;
+    {
+        let mut stream = session.execute(request(HUGE)).await.unwrap();
+        first_page(&mut *stream).await;
+    }
+    let start = Instant::now();
+    for _ in 0..20 {
+        run(&mut *session, "select 1").await.unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn dropping_a_result_keeps_the_transaction() {
+    let mut session = open().await;
+    session.transaction(Transaction::Begin).await.unwrap();
+    {
+        let rows = "select generate_series(1, 200000)";
+        let mut stream = session.execute(request(rows)).await.unwrap();
+        first_page(&mut *stream).await;
+    }
+    run(&mut *session, "select 1").await.unwrap();
+    assert_eq!(session.state(), SessionState::InTransaction);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn unread_rows_stay_on_the_server() {
+    let mut session = open().await;
+    let pid = run(&mut *session, "select pg_backend_pid()").await.unwrap();
+    let Value::Int(pid) = pid.rows[0][0] else {
+        panic!("{pid:?}")
+    };
+    let mut stream = session.execute(request(HUGE)).await.unwrap();
+    first_page(&mut *stream).await;
+    sleep(Duration::from_secs(1)).await;
+    let wait = format!("select wait_event from pg_stat_activity where pid = {pid}");
+    let wait = run(&mut *open().await, &wait).await.unwrap();
+    assert_eq!(wait.rows[0][0], Value::Text("ClientWrite".into()));
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn slow_rows_are_shown_before_the_page_is_full() {
+    let mut session = open().await;
+    let rows = "select repeat('x', 20000), pg_sleep(1) from generate_series(1, 20)";
+    let mut stream = session.execute(request(rows)).await.unwrap();
+    let limit = Duration::from_secs(10);
+    timeout(limit, first_page(&mut *stream)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn tables_and_fields_are_listed() {
+    let mut session = open().await;
+    let setup = "create table if not exists public.dbv_campos \
+                 (id int8, nombre varchar(20), notas text[])";
+    run(&mut *session, setup).await.unwrap();
+    let path = ["public".to_owned()];
+    let tables = session.list(&path, None).await.unwrap().objects;
+    let table = tables.iter().find(|o| o.name == "dbv_campos").unwrap();
+    assert_eq!(table.kind, ObjectKind::Table);
+
+    let path = ["public".to_owned(), "dbv_campos".to_owned()];
+    let fields = session.fields(&path).await.unwrap();
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.native_type.as_str(), f.logical_type))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("id", "bigint", LogicalType::Integer),
+            ("nombre", "character varying(20)", LogicalType::Text),
+            ("notas", "text[]", LogicalType::List),
+        ]
+    );
+}
+
+/// Red intermedia que se puede cortar.
+async fn network() -> (Target, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        ..target("disable")
+    };
+    let proxy = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = TcpStream::connect("localhost:5432").await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    (target, proxy)
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn a_network_cut_ends_the_query() {
+    let (target, proxy) = network().await;
+    let mut session = PostgresConnector.open(&target, &secret()).await.unwrap();
+    let cut = async {
+        sleep(Duration::from_millis(200)).await;
+        proxy.abort();
+    };
+    let (result, ()) = tokio::join!(run(&mut *session, "select pg_sleep(60)"), cut);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::ConnectionLost);
+    assert_eq!(session.state(), SessionState::Lost);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn a_network_cut_while_committing_leaves_the_outcome_unknown() {
+    let (target, proxy) = network().await;
+    let mut session = PostgresConnector.open(&target, &secret()).await.unwrap();
+    // La comprobación aplazada hace que confirmar tarde.
+    for setup in [
+        "create temp table lento (a int)",
+        "create function pg_temp.esperar() returns trigger language plpgsql \
+         as $$ begin perform pg_sleep(60); return null; end $$",
+        "create constraint trigger esperar after insert on lento \
+         deferrable initially deferred for each row execute function pg_temp.esperar()",
+        "begin",
+        "insert into lento values (1)",
+    ] {
+        run(&mut *session, setup).await.unwrap();
+    }
+    let cut = async {
+        sleep(Duration::from_millis(200)).await;
+        proxy.abort();
+    };
+    let (result, ()) = tokio::join!(session.transaction(Transaction::Commit), cut);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::OutcomeUnknown);
+}

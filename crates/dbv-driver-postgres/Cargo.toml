@@ -12,3 +12,10 @@ workspace = true
 [dependencies]
 dbv-core.workspace = true
 dbv-transport.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+dbv-driver-mock.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

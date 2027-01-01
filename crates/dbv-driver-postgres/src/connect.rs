@@ -1,0 +1,167 @@
+use std::io;
+
+use dbv_core::{
+    connector::{
+        BoxFuture, Connector, DbResult, Secret, Session, SessionState, Stage, Target, TestReport,
+    },
+    error::{DbError, ErrorKind},
+};
+use dbv_transport::{
+    BoxStream, tcp,
+    tls::{Tls, Verification},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_postgres::{Config, NoTls, config::SslMode};
+
+use crate::{
+    error::translate_startup,
+    session::PgSession,
+    status::{Status, Tap},
+};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PostgresConnector;
+
+impl Connector for PostgresConnector {
+    fn id(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn test<'a>(&'a self, target: &'a Target, secret: &'a Secret) -> BoxFuture<'a, TestReport> {
+        Box::pin(async {
+            let mut stages = Vec::new();
+            let opened = open(target, secret, &mut |stage| stages.push((stage, Ok(())))).await;
+            match opened {
+                Ok(session) => Box::new(session).close().await,
+                Err((stage, error)) => stages.push((stage, Err(error))),
+            }
+            TestReport { stages }
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        target: &'a Target,
+        secret: &'a Secret,
+    ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
+        Box::pin(async {
+            match open(target, secret, &mut |_| {}).await {
+                Ok(session) => Ok(Box::new(session) as Box<dyn Session>),
+                Err((_, error)) => Err(error),
+            }
+        })
+    }
+}
+
+type StageResult<T> = Result<T, (Stage, DbError)>;
+
+/// Abre una sesión y avisa de cada etapa superada.
+async fn open(
+    target: &Target,
+    secret: &Secret,
+    passed: &mut (dyn FnMut(Stage) + Send),
+) -> StageResult<PgSession> {
+    let endpoint = Endpoint::new(target).await?;
+    let stream = endpoint.connect(passed).await?;
+
+    let mut config = Config::new();
+    config
+        .user(&target.user)
+        .password(secret.expose())
+        .dbname(&target.database)
+        .application_name("DBViewer")
+        // El cifrado ya está resuelto por debajo.
+        .ssl_mode(SslMode::Disable);
+    let status = Status::new();
+    let started = config
+        .connect_raw(Tap::new(stream, status.clone()), NoTls)
+        .await;
+    let (client, connection) = started.map_err(|error| {
+        let (stage, error) = translate_startup(&error);
+        if stage == Stage::Database {
+            passed(Stage::Authentication);
+        }
+        (stage, error)
+    })?;
+    passed(Stage::Authentication);
+    passed(Stage::Database);
+    Ok(PgSession::new(client, connection, status, endpoint))
+}
+
+/// Cómo llegar al servidor. Sirve para la sesión y para sus cancelaciones.
+pub(crate) struct Endpoint {
+    host: String,
+    port: u16,
+    tls: Option<Tls>,
+}
+
+impl Endpoint {
+    async fn new(target: &Target) -> StageResult<Self> {
+        let option = |name: &str| target.options.get(name).map(String::as_str);
+        let verification = match (option("tls").unwrap_or("verify-full"), option("tls_ca")) {
+            ("disable", _) => None,
+            ("require", _) => Some(Verification::None),
+            ("verify-full", Some(path)) => Some(Verification::Authorities(path.into())),
+            ("verify-full", None) => Some(Verification::System),
+            (other, _) => {
+                let message = format!("Modo TLS desconocido: {other}.");
+                return Err(failed(Stage::Tls, io::Error::other(message)));
+            }
+        };
+        let tls = match verification {
+            Some(verification) => {
+                let host = target.host.clone();
+                let build = move || Tls::new(&host, &verification);
+                let built = tokio::task::spawn_blocking(build).await;
+                let built = built.map_err(io::Error::other).flatten();
+                Some(built.map_err(|error| failed(Stage::Tls, error))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            host: target.host.clone(),
+            port: target.port,
+            tls,
+        })
+    }
+
+    /// Conexión cifrada si procede, antes de cualquier mensaje de PostgreSQL.
+    pub(crate) async fn connect(
+        &self,
+        passed: &mut (dyn FnMut(Stage) + Send),
+    ) -> StageResult<BoxStream> {
+        let stream = tcp::connect(&self.host, self.port)
+            .await
+            .map_err(|error| failed(Stage::Network, error))?;
+        passed(Stage::Network);
+        let Some(tls) = &self.tls else {
+            return Ok(Box::new(stream));
+        };
+        let encrypted = upgrade(stream, tls).await;
+        let encrypted = encrypted.map_err(|error| failed(Stage::Tls, error))?;
+        passed(Stage::Tls);
+        Ok(encrypted)
+    }
+}
+
+/// Petición de cifrado: longitud 8 y código 80877103.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+
+async fn upgrade(mut stream: tokio::net::TcpStream, tls: &Tls) -> io::Result<BoxStream> {
+    stream.write_all(&SSL_REQUEST).await?;
+    // Se lee un solo byte: lo que venga detrás ya pertenece a TLS.
+    match stream.read_u8().await? {
+        b'S' => tls.connect(stream).await,
+        _ => Err(io::Error::other(
+            "El servidor no admite conexiones cifradas.",
+        )),
+    }
+}
+
+fn failed(stage: Stage, error: io::Error) -> (Stage, DbError) {
+    let kind = ErrorKind::Connect(stage);
+    (
+        stage,
+        DbError::new(kind, error.to_string(), SessionState::Lost),
+    )
+}
