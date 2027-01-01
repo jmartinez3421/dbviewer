@@ -11,6 +11,7 @@ use std::{
 
 use dbv_core::{
     connector::Secret,
+    favorites::{Favorite, FavoriteStore, Naming},
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
@@ -100,6 +101,7 @@ pub struct MemoryJournal {
     tabs: Mutex<Vec<(ProfileId, SavedTab, bool)>>,
     panes: Mutex<HashMap<String, u32>>,
     settings: Mutex<HashMap<String, String>>,
+    favorites: Mutex<Vec<(ProfileId, Favorite)>>,
 }
 
 impl HistoryStore for MemoryJournal {
@@ -175,6 +177,58 @@ impl TabStore for MemoryJournal {
             *closed = false;
             tab.clone()
         }))
+    }
+}
+
+/// Distingue las mayúsculas.
+impl FavoriteStore for MemoryJournal {
+    fn favorites(&self, id: &ProfileId) -> Result<Vec<Favorite>, StorageError> {
+        let favorites = lock(&self.favorites);
+        let own = favorites.iter().filter(|(owner, _)| owner == id);
+        let mut own: Vec<_> = own.map(|(_, favorite)| favorite.clone()).collect();
+        own.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(own)
+    }
+
+    fn save_favorite(
+        &self,
+        id: &ProfileId,
+        favorite: &Favorite,
+        replace: bool,
+    ) -> Result<Naming, StorageError> {
+        let mut favorites = lock(&self.favorites);
+        let mut own = favorites.iter_mut().filter(|(owner, _)| owner == id);
+        match own.find(|(_, old)| old.name == favorite.name) {
+            Some(_) if !replace => return Ok(Naming::Taken),
+            Some((_, old)) => *old = favorite.clone(),
+            None => favorites.push((id.clone(), favorite.clone())),
+        }
+        Ok(Naming::Done)
+    }
+
+    fn rename_favorite(
+        &self,
+        id: &ProfileId,
+        from: &str,
+        to: &str,
+    ) -> Result<Naming, StorageError> {
+        let mut favorites = lock(&self.favorites);
+        let place = |name: &str| {
+            let mut all = favorites.iter();
+            all.position(|(owner, old)| owner == id && old.name == name)
+        };
+        if from != to && place(to).is_some() {
+            return Ok(Naming::Taken);
+        }
+        if let Some(index) = place(from) {
+            favorites[index].1.name = to.to_owned();
+        }
+        Ok(Naming::Done)
+    }
+
+    fn delete_favorite(&self, id: &ProfileId, name: &str) -> Result<(), StorageError> {
+        lock(&self.favorites).retain(|(owner, old)| owner != id || old.name != name);
+        Ok(())
     }
 }
 

@@ -4,6 +4,7 @@
 //! [`Snapshot`]. Una tarea en segundo plano es la única dueña de la sesión.
 
 use std::{
+    future::ready,
     io,
     ops::Range,
     pin::pin,
@@ -37,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     arrange::{Arranged, Arrangement, arrange},
     connections::{connect, finished},
-    export::{Export, Format},
+    export::{Export, Format, Inserts, Layout},
     history::{Entry, History},
 };
 
@@ -502,7 +503,7 @@ impl Tab {
     }
 
     /// Escribe un resultado en el archivo que cree `open`. Si aún no se ha leído
-    /// entero, lo lee. `None` si no existe ese resultado.
+    /// entero, lo lee. `None` si no existe ese resultado o el motor no usa ese formato.
     pub fn export(
         &self,
         result: usize,
@@ -510,11 +511,40 @@ impl Tab {
         open: impl FnOnce() -> io::Result<Box<dyn Output>> + Send + 'static,
     ) -> Option<Export> {
         let set = self.snapshot.borrow().results.get(result).cloned()?;
+        let layout = self.layout(set.clone(), format)?;
         let unread = matches!(set.view(0..0).status, Status::Receiving | Status::Paused);
         let reading = unread.then(|| ReadAll::start(&self.visible));
         let changes = self.snapshot.subscribe();
-        let export = Export::start(&self.runtime, set, changes, format, open, reading);
+        let export = Export::start(&self.runtime, set, changes, layout, open, reading);
         Some(export)
+    }
+
+    fn layout(
+        &self,
+        set: Arc<ResultSet>,
+        format: Format,
+    ) -> Option<BoxFuture<'static, Result<Layout, String>>> {
+        let name = match format {
+            Format::Csv => return Some(Box::pin(ready(Ok(Layout::csv(set.columns()))))),
+            Format::Json => return Some(Box::pin(ready(Ok(Layout::json(set.columns()))))),
+            Format::Sql { table } => table,
+        };
+        let sql = self.change_sql()?;
+        let namespace = self.server.connector.namespace(&self.server.target);
+        let origins = set.columns().iter().filter_map(|c| c.origin.as_ref());
+        let mut origins = origins.map(|origin| &origin.table);
+        let origin = origins.next();
+        let origin = origin.filter(|first| origins.all(|other| other == *first));
+        let described = origin.map(|origin| self.table(origin.clone()));
+        Some(Box::pin(async move {
+            let table = match described {
+                // Puede ser una vista, o una tabla que ya no existe.
+                Some(described) => described.await.ok(),
+                None => None,
+            };
+            let rows = Inserts::new(sql, set.columns(), table.as_ref(), &name, &namespace);
+            rows.map(Layout::Sql)
+        }))
     }
 
     pub fn snapshot(&self) -> Snapshot {

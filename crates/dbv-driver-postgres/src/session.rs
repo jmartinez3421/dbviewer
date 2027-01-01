@@ -4,7 +4,7 @@ use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
         BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
-        Request, ResultStream, Session, SessionState, Transaction,
+        Program, ProgramKind, Request, ResultStream, Session, SessionState, Transaction,
     },
     edit::Table,
     error::{DbError, ErrorKind},
@@ -23,6 +23,7 @@ use crate::{
     connect::Endpoint,
     ddl, edit,
     error::translate,
+    programs,
     status::{Status, Tap},
     stream::PgStream,
 };
@@ -227,6 +228,7 @@ impl Session for PgSession {
                 Transaction::Rollback => "ROLLBACK".to_owned(),
                 Transaction::Savepoint(name) => format!("SAVEPOINT {}", quote(name)),
                 Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
+                Transaction::Release(name) => format!("RELEASE SAVEPOINT {}", quote(name)),
             };
             self.settle().await?;
             // PostgreSQL la revertiría y diría que fue bien.
@@ -321,6 +323,22 @@ impl Session for PgSession {
 
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
         Box::pin(ddl::definition(self, object))
+    }
+
+    fn routines<'a>(&'a mut self, parent: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(programs::routines(self, parent))
+    }
+
+    fn triggers<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(programs::triggers(self, object))
+    }
+
+    fn source<'a>(
+        &'a mut self,
+        kind: ProgramKind,
+        path: &'a [String],
+    ) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(programs::source(self, kind, path))
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {

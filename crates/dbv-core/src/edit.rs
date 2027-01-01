@@ -3,7 +3,10 @@
 //! Cada sentencia busca su fila por la clave y por los valores que se leyeron, así que
 //! debe afectar exactamente a una. Si no, alguien cambió la fila entretanto.
 
-use crate::value::{LogicalType, Value};
+use crate::{
+    page::ValueRef,
+    value::{LogicalType, Value},
+};
 
 /// Una tabla con lo necesario para cambiar sus filas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,16 @@ pub struct TableColumn {
     pub nullable: bool,
     /// `false` si su valor lo calcula siempre el servidor.
     pub writable: bool,
+    /// La numera siempre el servidor, pero una fila nueva puede traer su número con
+    /// [`ChangeSql::overriding`].
+    pub numbered: bool,
+}
+
+impl TableColumn {
+    /// Una fila que viene de otro sitio puede traer su valor.
+    pub fn loadable(&self) -> bool {
+        self.writable || self.numbered
+    }
 }
 
 /// Valor escrito por el usuario.
@@ -75,6 +88,80 @@ pub trait ChangeSql: Send + Sync {
 
     /// Final de un `insert` en el que todo lo pone el servidor.
     fn defaults(&self) -> &'static str;
+
+    /// Lo que va delante de `values` para imponer el número de las columnas que numera
+    /// siempre el servidor.
+    fn overriding(&self) -> &'static str {
+        ""
+    }
+}
+
+/// Filas que se añaden a una tabla, varias en cada sentencia.
+#[derive(Clone)]
+pub struct Insert {
+    head: String,
+}
+
+impl Insert {
+    /// `overriding` indica que alguna columna la numera siempre el servidor.
+    pub fn new<'a>(
+        sql: &dyn ChangeSql,
+        path: &[String],
+        columns: impl IntoIterator<Item = &'a str>,
+        overriding: bool,
+    ) -> Self {
+        let path: Vec<_> = path.iter().map(|name| sql.name(name)).collect();
+        let columns: Vec<_> = columns.into_iter().map(|name| sql.name(name)).collect();
+        let overriding = if overriding { sql.overriding() } else { "" };
+        let (path, columns) = (path.join("."), columns.join(", "));
+        Self {
+            head: format!("insert into {path} ({columns}) {overriding}values\n"),
+        }
+    }
+
+    /// Principio de la sentencia. Detrás van las filas, entre paréntesis y separadas por
+    /// comas.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    pub fn statement(&self, rows: &[String]) -> String {
+        format!("{}{}", self.head, rows.join(",\n"))
+    }
+}
+
+/// Escribe un valor leído de la base de datos. `nested` da el texto de una lista o un
+/// documento. Un valor recortado se escribe recortado.
+pub fn written(
+    sql: &dyn ChangeSql,
+    value: ValueRef<'_>,
+    nested: impl FnOnce(&Value) -> String,
+) -> String {
+    let float = |value: f64| match value.is_finite() {
+        true => format!("{value:?}"),
+        false => sql.text(&value.to_string()),
+    };
+    // `NaN` e infinito solo se entienden como texto.
+    let decimal = |text: &str| match text.ends_with(|last: char| last.is_ascii_digit()) {
+        true => text.to_owned(),
+        false => sql.text(text),
+    };
+    match value {
+        ValueRef::Null | ValueRef::Other(Value::Null) => "null".into(),
+        ValueRef::Bool(v) | ValueRef::Other(&Value::Bool(v)) => v.to_string(),
+        ValueRef::Int(v) | ValueRef::Other(&Value::Int(v)) => v.to_string(),
+        ValueRef::UInt(v) | ValueRef::Other(&Value::UInt(v)) => v.to_string(),
+        ValueRef::Float(v) | ValueRef::Other(&Value::Float(v)) => float(v),
+        ValueRef::Decimal(v) => decimal(v),
+        ValueRef::Text(v) => sql.text(v),
+        ValueRef::Other(other) => match other {
+            Value::Decimal(v) => decimal(v),
+            Value::Text(v) | Value::Json(v) => sql.text(v),
+            Value::Temporal { text, .. } | Value::Native { text, .. } => sql.text(text),
+            Value::Bytes(bytes) => sql.bytes(bytes),
+            other => sql.text(&nested(other)),
+        },
+    }
 }
 
 /// Escribe lo que tecleó el usuario como un valor de la columna.

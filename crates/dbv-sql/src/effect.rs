@@ -63,6 +63,32 @@ fn transaction(text: &str, syntax: &Syntax) -> Kind {
     }
 }
 
+/// Las sentencias se pueden ejecutar en una sola transacción y revertir todas juntas: no
+/// abren ni cierran ninguna, y el motor admite ahí lo que hacen.
+pub fn is_revertible<'a>(statements: impl IntoIterator<Item = &'a str>, syntax: &Syntax) -> bool {
+    statements.into_iter().all(|text| {
+        // Para conocer una sentencia basta con su principio, y puede ser enorme.
+        let words: Vec<_> = words(text, syntax)
+            .take(6)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let start: Vec<_> = words.iter().map(String::as_str).collect();
+        let apart = match start[..] {
+            // En PostgreSQL equivalen a `commit` y `rollback`.
+            ["end" | "abort" | "vacuum", ..] => true,
+            ["create" | "drop", "database" | "tablespace", ..] | ["alter", "system", ..] => true,
+            ["create" | "drop" | "reindex", ..] => start.contains(&"concurrently"),
+            _ => false,
+        };
+        !apart
+            && match transaction(&start.join(" "), syntax) {
+                Kind::Begins | Kind::Ends => false,
+                Kind::Commits => !syntax.ddl_commits,
+                Kind::Other => true,
+            }
+    })
+}
+
 /// Crea, cambia o borra tablas: lo que se sabía de ellas ya no vale.
 pub fn restructures(text: &str, syntax: &Syntax) -> bool {
     let text = text.to_ascii_lowercase();
@@ -136,6 +162,27 @@ pub fn danger(text: &str, syntax: &Syntax) -> Option<Danger> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cannot_be_reverted_is_recognized() {
+        let whole = |text, syntax| is_revertible([text], &syntax);
+        for text in [
+            "begin",
+            "commit",
+            "/* ya */ END",
+            "vacuum t",
+            "create unique index concurrently i on t (a)",
+            "create database d",
+        ] {
+            assert!(!whole(text, Syntax::POSTGRES), "{text}");
+        }
+        for text in ["create table t (a int)", "insert into t values ('commit')"] {
+            assert!(whole(text, Syntax::POSTGRES), "{text}");
+        }
+        assert!(!whole("create table t (a int)", Syntax::MYSQL));
+        assert!(whole("create temporary table t (a int)", Syntax::MYSQL));
+        assert!(whole("insert into t values (1)", Syntax::MYSQL));
+    }
 
     #[test]
     fn what_destroys_many_rows_is_recognized() {

@@ -15,20 +15,21 @@ use dbv_core::{
     export::Output,
     results::{Cell as Read, Status},
 };
-use dbv_sql::split::statement_is;
 use dbv_sql::{
     effect::{Danger, commits_silently, danger, restructures},
     format::format,
     split,
 };
+use dbv_sql::{source::single_table, split::statement_is};
 use dbv_storage::export::ExportFile;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, actions,
+    assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState, ShowCompletions},
         resizable::{h_resizable, resizable_panel, v_resizable},
@@ -44,6 +45,7 @@ use crate::{
     grid::{CellInput as Cell, Grid},
     inspect::{Inspector, InspectorEvent},
     panes::Pane,
+    style::{self, Tone},
 };
 
 mod edit;
@@ -257,6 +259,8 @@ impl QueryView {
                 let text = editor.read(cx).value();
                 view.unformatted.take_if(|noted| *noted != text);
                 view.pending = None;
+                // El error que explicaba ya no es de este texto.
+                editor.update(cx, |editor, cx| editor.clear_diagnostic_popover(cx));
                 cx.emit(EditorEvent::Edited);
             }
             InputEvent::Blur => cx.emit(EditorEvent::Blurred),
@@ -769,7 +773,7 @@ impl QueryView {
             return;
         };
         let home = env::home_dir().unwrap_or_default();
-        let name = format!("resultado.{}", format.extension());
+        let name = format!("{}.{}", self.source_name(), format.extension());
         let path = cx.prompt_for_new_path(&home, Some(&name));
         self.failure = None;
         self.choosing = Some(cx.spawn(async move |view, cx| {
@@ -798,13 +802,25 @@ impl QueryView {
         }));
     }
 
+    /// Nombre para un archivo con el resultado que se ve: el de su tabla, si es una.
+    fn source_name(&self) -> String {
+        let source = self.snapshot.sources.get(self.shown);
+        let text = source.and_then(|statement| self.texts.get(*statement));
+        let table = text.and_then(|text| single_table(text, self.tab.syntax()));
+        let named = table.map(|table| table.replace(['/', ':'], "_"));
+        named.unwrap_or_else(|| "resultado".into())
+    }
+
     fn write(
         &mut self,
         result: usize,
-        format: FileFormat,
+        mut format: FileFormat,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let (FileFormat::Sql { table }, Some(name)) = (&mut format, path.file_stem()) {
+            *table = name.to_string_lossy().into_owned();
+        }
         let target = path.clone();
         let open = move || Ok(Box::new(ExportFile::create(&target)?) as Box<dyn Output>);
         let Some(export) = self.tab.export(result, format, open) else {
@@ -945,6 +961,10 @@ impl QueryView {
 
 fn describe(exporting: &Exporting) -> String {
     let rows = count(exporting.progress.rows, "fila", "filas");
+    let rows = match &exporting.progress.table {
+        Some(table) => format!("{rows} para la tabla «{table}»"),
+        None => rows,
+    };
     let path = exporting.path.display();
     let whole = match exporting.arranged {
         true => " Es el resultado entero, sin el filtro ni el orden.",
@@ -1013,11 +1033,77 @@ fn count(n: u64, one: &str, many: &str) -> String {
 }
 
 impl QueryView {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let phase = &self.snapshot.phase;
+        let (runnable, cancellable) = (phase.is_runnable(), phase.is_cancellable());
+        let explains = !self.tab.syntax().explain.is_empty();
+        let danger = cx.theme().danger;
+        let button = |id: &'static str, icon: IconName, name: &'static str| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .accessibility_label(name)
+        };
+        let stop = Icon::new(IconName::CircleStop);
+        let stop = match cancellable {
+            true => stop.text_color(danger),
+            false => stop,
+        };
+        style::bar(cx)
+            .child(
+                Button::new("run")
+                    .primary()
+                    .small()
+                    .icon(IconName::Play)
+                    .label("Ejecutar")
+                    .tooltip_with_action("La sentencia del cursor", &Run, Some(CONTEXT))
+                    .disabled(!runnable)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.finish_and(Self::run, window, cx);
+                    })),
+            )
+            .child(
+                button("run-all", IconName::ListChecks, "Ejecutar todo")
+                    .label("Ejecutar todo")
+                    .tooltip_with_action("Todas las sentencias", &RunAll, Some(CONTEXT))
+                    .disabled(!runnable)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.finish_and(Self::run_all, window, cx);
+                    })),
+            )
+            .child(
+                button("cancel", IconName::CircleStop, "Cancelar")
+                    .icon(stop)
+                    .tooltip("Cancelar la consulta")
+                    .disabled(!cancellable)
+                    .on_click(cx.listener(|view, _, _, cx| view.cancel(cx))),
+            )
+            .child(style::divider(cx))
+            .child(
+                button("format", IconName::TextAlignStart, "Formatear")
+                    .tooltip_with_action("Formatear", &Format, Some(CONTEXT))
+                    .on_click(cx.listener(|view, _, window, cx| view.format(window, cx))),
+            )
+            .children(explains.then(|| {
+                let tip = "Explicar: ver el plan sin ejecutar la sentencia";
+                button("explain", IconName::Route, "Explicar")
+                    .tooltip_with_action(tip, &Explain, Some(CONTEXT))
+                    .disabled(!runnable)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.finish_and(Self::explain, window, cx);
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(self.render_transaction(cx))
+    }
+
     /// Modo de la pestaña y, si hay una transacción abierta, cómo cerrarla.
     fn render_transaction(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let manual = self.tab.is_manual();
         let end = |id: &'static str, label: &'static str, end: End| {
             Button::new(id)
+                .small()
                 .label(label)
                 .disabled(!self.snapshot.can_end(end))
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1033,11 +1119,14 @@ impl QueryView {
         });
         div()
             .flex()
-            .gap_2()
+            .flex_shrink_0()
+            .gap_1()
             .children(buttons.into_iter().flatten())
             .child(
                 Button::new("manual")
                     .ghost()
+                    .small()
+                    .icon(IconName::Lock)
                     .label("Modo manual")
                     .tooltip("Los cambios no se guardan hasta que los confirmes")
                     .selected(manual)
@@ -1049,23 +1138,11 @@ impl QueryView {
     fn render_pending(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let question = self.pending.as_ref()?.question.clone();
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_2()
-                .pb_2()
-                .child(
-                    div()
-                        .id("question")
-                        .role(Role::Status)
-                        .aria_label(question.clone())
-                        .test_support()
-                        .min_w_0()
-                        .child(question),
-                )
+            style::notice("question", Tone::Warning, question, cx)
+                .child(div().flex_1())
                 .child(
                     Button::new("run-anyway")
+                        .small()
                         .danger()
                         .label("Ejecutar de todos modos")
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1076,6 +1153,7 @@ impl QueryView {
                 )
                 .child(
                     Button::new("dont-run")
+                        .small()
                         .label("No ejecutar")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.pending = None;
@@ -1099,19 +1177,15 @@ impl QueryView {
         let last = self.shown + 1 == self.snapshot.results.len();
         let more = last && self.snapshot.phase == Phase::Paused && self.reading.is_none();
         Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
+            style::bar(cx)
                 .gap_3()
-                .px_2()
-                .pb_2()
                 .text_sm()
                 .child(
                     div().w(px(220.)).child(
                         Input::new(&self.filter)
                             .id("filter-rows")
                             .aria_label("Filtrar filas")
+                            .prefix(Icon::new(IconName::Search).xsmall().text_color(muted))
                             .small(),
                     ),
                 )
@@ -1136,16 +1210,49 @@ impl QueryView {
         )
     }
 
+    /// Lo que se ve mientras no hay filas.
+    fn render_nothing(&self, cx: &App) -> gpui_kit::AnyElement {
+        let (icon, title, hint) = match &self.snapshot.phase {
+            Phase::Idle => (
+                IconName::Table2,
+                "Aquí aparecerán las filas",
+                "Ejecuta la consulta en la que está el cursor.",
+            ),
+            Phase::Finished(Outcome::Failed(_)) => (
+                IconName::CircleX,
+                "La consulta ha fallado",
+                "Debajo se explica por qué.",
+            ),
+            Phase::Finished(_) => (
+                IconName::CircleCheck,
+                "No hay filas que enseñar",
+                "La sentencia no ha devuelto ningún resultado.",
+            ),
+            _ => return div().into_any_element(),
+        };
+        style::empty(icon, title, hint, cx)
+    }
+
     fn render_rows(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         if let Some(review) = self.render_review() {
             return review;
         }
         if let Some(plan) = &self.plan {
-            let plan = Editor::new(plan).aria_label("Plan").readonly(true);
+            let plan = Editor::new(plan)
+                .aria_label("Plan")
+                .bordered(false)
+                .readonly(true);
             return plan.h_full().into_any_element();
         }
+        if self.snapshot.results.is_empty() {
+            return self.render_nothing(cx);
+        }
         let panes = self.panes.as_ref();
-        let table = DataTable::new(&self.table).bordered(false);
+        // Las filas heredan el tamaño de la letra.
+        let table = DataTable::new(&self.table)
+            .bordered(false)
+            .with_size(px(28.));
+        let table = div().size_full().text_sm().child(table);
         let inspector = self.inspector.as_ref();
         let inspector = inspector.map(|(inspector, _)| inspector.clone().into_any_element());
         match self.render_large(cx).or(inspector) {
@@ -1170,7 +1277,11 @@ impl QueryView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_2()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().title_bar)
                 .text_sm()
                 .child(
                     div()
@@ -1203,9 +1314,13 @@ impl QueryView {
                 .id("results")
                 .flex()
                 .flex_shrink_0()
+                .items_center()
                 .gap_1()
+                .h(px(style::BAR_HEIGHT))
                 .px_2()
-                .pb_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().title_bar)
                 .overflow_x_scroll()
                 .children((0..count).map(|index| {
                     Button::new(("result", index))
@@ -1223,19 +1338,25 @@ impl Render for QueryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = &self.snapshot.phase;
         let failed = matches!(phase, Phase::Finished(Outcome::Failed(_)));
-        let (runnable, cancellable) = (phase.is_runnable(), phase.is_cancellable());
         let status = SharedString::from(self.status());
-        let explains = !self.tab.syntax().explain.is_empty();
         let panes = self.panes.as_ref();
         let exportable = self.snapshot.results.get(self.shown).is_some();
+        let inserts = self.tab.change_sql().is_some();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
-        let (session, session_color) = match self.snapshot.session {
-            None => ("Sin conectar", muted),
-            Some(SessionState::Ready) => ("Conectada", muted),
-            Some(SessionState::InTransaction) => ("Transacción abierta", theme.warning),
-            Some(SessionState::FailedTransaction) => ("Transacción fallida: reviértela", danger),
-            Some(SessionState::Lost) => ("Conexión perdida", danger),
+        let status_bar = theme.status_bar;
+        let (session, tone) = match self.snapshot.session {
+            None => ("Sin conectar", Tone::Quiet),
+            Some(SessionState::Ready) => ("Conectada", Tone::Success),
+            Some(SessionState::InTransaction) => ("Transacción abierta", Tone::Warning),
+            Some(SessionState::FailedTransaction) => {
+                ("Transacción fallida: reviértela", Tone::Danger)
+            }
+            Some(SessionState::Lost) => ("Conexión perdida", Tone::Danger),
+        };
+        let session_color = match tone {
+            Tone::Success => muted,
+            tone => tone.color(cx),
         };
         Self::listen(div(), cx)
             .key_context(CONTEXT)
@@ -1252,6 +1373,8 @@ impl Render for QueryView {
             .size_full()
             .flex()
             .flex_col()
+            .child(self.render_toolbar(cx))
+            .children(self.render_pending(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     EDITOR
@@ -1261,12 +1384,25 @@ impl Render for QueryView {
                                 div()
                                     .id("editor")
                                     .test_support()
+                                    // El aviso de un error puede tapar los botones.
+                                    .on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                                        if !inside {
+                                            view.editor.update(cx, |editor, cx| {
+                                                editor.clear_diagnostic_popover(cx);
+                                            });
+                                        }
+                                    }))
                                     .size_full()
                                     .flex()
                                     .flex_col()
-                                    .child(div().flex_1().min_h_0().child(
-                                        Editor::new(&self.editor).aria_label("Consulta").h_full(),
-                                    ))
+                                    .child(
+                                        div().flex_1().min_h_0().child(
+                                            Editor::new(&self.editor)
+                                                .aria_label("Consulta")
+                                                .bordered(false)
+                                                .h_full(),
+                                        ),
+                                    )
                                     .child(self.assist.clone()),
                             ),
                         )
@@ -1276,70 +1412,6 @@ impl Render for QueryView {
                                     .size_full()
                                     .flex()
                                     .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .p_2()
-                                            .child(
-                                                Button::new("run")
-                                                    .primary()
-                                                    .label("Ejecutar")
-                                                    .disabled(!runnable)
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.finish_and(Self::run, window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("run-all")
-                                                    .label("Ejecutar todo")
-                                                    .disabled(!runnable)
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.finish_and(
-                                                                Self::run_all,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("format")
-                                                    .ghost()
-                                                    .label("Formatear")
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.format(window, cx)
-                                                        },
-                                                    )),
-                                            )
-                                            .children(explains.then(|| {
-                                                Button::new("explain")
-                                                    .ghost()
-                                                    .label("Explicar")
-                                                    .tooltip(
-                                                        "Ver el plan sin ejecutar la sentencia",
-                                                    )
-                                                    .disabled(!runnable)
-                                                    .on_click(cx.listener(|view, _, window, cx| {
-                                                        view.finish_and(Self::explain, window, cx);
-                                                    }))
-                                            }))
-                                            .child(
-                                                Button::new("cancel")
-                                                    .label("Cancelar")
-                                                    .disabled(!cancellable)
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        view.cancel(cx)
-                                                    })),
-                                            )
-                                            .child(div().flex_1())
-                                            .child(self.render_transaction(cx)),
-                                    )
-                                    .children(self.render_pending(cx))
                                     .children(self.render_results(cx))
                                     .children(self.render_scope(cx))
                                     .child(div().flex_1().min_h_0().child(self.render_rows(cx)))
@@ -1370,11 +1442,16 @@ impl Render for QueryView {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
+                    .items_center()
                     .gap_3()
-                    .p_2()
+                    .min_h(px(28.))
+                    .px_3()
+                    .py_1()
                     .border_t_1()
                     .border_color(border)
-                    .text_sm()
+                    .bg(status_bar)
+                    .text_xs()
                     .child(
                         div()
                             .id("status")
@@ -1387,13 +1464,14 @@ impl Render for QueryView {
                             .child(status),
                     )
                     .children(exportable.then(|| {
-                        let export = |id: &'static str, label, format| {
+                        let export = |id: &'static str, label, format: FileFormat| {
                             Button::new(id)
                                 .ghost()
                                 .xsmall()
+                                .icon(IconName::Download)
                                 .label(label)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.export(format, cx);
+                                    view.export(format.clone(), cx);
                                 }))
                         };
                         div()
@@ -1403,6 +1481,7 @@ impl Render for QueryView {
                                 Button::new("inspect")
                                     .ghost()
                                     .xsmall()
+                                    .icon(IconName::PanelRight)
                                     .label("Inspector")
                                     .tooltip("Ver entera la celda elegida")
                                     .selected(self.inspector.is_some())
@@ -1412,6 +1491,12 @@ impl Render for QueryView {
                             )
                             .child(export("export-csv", "Exportar CSV", FileFormat::Csv))
                             .child(export("export-json", "Exportar JSON", FileFormat::Json))
+                            .children(inserts.then(|| {
+                                let format = FileFormat::Sql {
+                                    table: String::new(),
+                                };
+                                export("export-sql", "Exportar SQL", format)
+                            }))
                     }))
                     .child(
                         div()
@@ -1420,7 +1505,11 @@ impl Render for QueryView {
                             .test_support()
                             .aria_label(session)
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_color(session_color)
+                            .child(style::dot(tone, cx))
                             .child(session),
                     ),
             )

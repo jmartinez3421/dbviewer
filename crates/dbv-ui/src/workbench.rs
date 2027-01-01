@@ -1,21 +1,23 @@
 //! Una conexión abierta: su árbol de objetos y sus pestañas.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use dbv_app::{
     connections::Source,
     drafts::Drafts,
+    import::Kind,
     tab::{End, Outcome, Phase},
 };
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, PathPromptOptions,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, actions,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         resizable::{h_resizable, resizable_panel},
     },
@@ -26,13 +28,16 @@ use gpui_kit::{
 
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
+    favorites::{self, FavoritesView, Opened, SaveBar, SaveBarEvent},
     history::{Chosen, HistoryView},
+    import::{ImportEvent, ImportView},
     panes::Pane,
     query::{EditorEvent, QueryView},
+    style::{self, Tone},
     themes,
 };
 
-actions!(workbench, [ReopenTab]);
+actions!(workbench, [ReopenTab, SaveFavorite]);
 
 const CONTEXT: &str = "Workbench";
 
@@ -43,12 +48,23 @@ pub const REOPEN_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-t"
 };
 
+/// Atajo para guardar la pestaña en favoritos.
+pub const FAVORITE_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-s"
+} else {
+    "ctrl-s"
+};
+
 /// Como mucho, lo que se puede perder si la aplicación termina de golpe.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT)),
+        KeyBinding::new(FAVORITE_KEYS, SaveFavorite, Some(CONTEXT)),
+    ]);
+    cx.bind_keys(favorites::keys());
 }
 
 /// Ya se puede dejar la conexión.
@@ -59,6 +75,9 @@ pub enum Left {
     /// Para cerrar la ventana.
     Window,
 }
+
+/// Título de una pestaña nueva.
+const UNTITLED: &str = "Consulta";
 
 const EXPLORER: Pane = Pane {
     name: "explorer",
@@ -86,14 +105,27 @@ struct Tab {
     _edits: Subscription,
 }
 
+/// Lo que está a la vista en lugar de la pestaña activa.
+enum Panel {
+    /// Su vista está aparte, porque sigue en marcha al ocultarla.
+    Import,
+    History(Entity<HistoryView>, #[allow(dead_code)] Subscription),
+    Favorites(Entity<FavoritesView>, #[allow(dead_code)] Subscription),
+}
+
 pub struct Workbench {
     name: SharedString,
     source: Source,
     explorer: Entity<ExplorerView>,
     tabs: Vec<Tab>,
     active: usize,
-    /// A la vista en lugar de la pestaña activa.
-    history: Option<(Entity<HistoryView>, Subscription)>,
+    panel: Option<Panel>,
+    /// La última importación. Sigue en marcha aunque se mire otra cosa.
+    importing: Option<(Entity<ImportView>, Subscription)>,
+    /// Espera a que se elija el archivo que se va a importar.
+    choosing: Option<Task<()>>,
+    /// Pregunta con qué nombre guardar la pestaña activa.
+    naming: Option<(Entity<SaveBar>, Subscription)>,
     /// Cierre que espera confirmación, porque revertiría una transacción.
     closing: Option<Closing>,
     /// Algo que se pidió desde el árbol y no se pudo hacer.
@@ -111,12 +143,19 @@ impl EventEmitter<Left> for Workbench {}
 impl Workbench {
     pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let explorer = source.explorer();
-        let explorer = cx.new(|cx| ExplorerView::new(explorer, window, cx));
+        let importable = source.importer().is_some();
+        let explorer = cx.new(|cx| {
+            let mut view = ExplorerView::new(explorer, window, cx);
+            view.set_importable(importable);
+            view
+        });
         let events = cx.subscribe_in(
             &explorer,
             window,
             |bench, _, event, window, cx| match event {
                 ExplorerEvent::Data(path) => bench.show_data(path, window, cx),
+                ExplorerEvent::Import(path) => bench.choose_file(Some(path.clone()), cx),
+                ExplorerEvent::RunFile => bench.choose_file(None, cx),
                 ExplorerEvent::Definition(path, definition) => {
                     let name = path.last().map_or("", String::as_str);
                     bench.failure = None;
@@ -137,7 +176,10 @@ impl Workbench {
             explorer,
             tabs: Vec::new(),
             active: 0,
-            history: None,
+            panel: None,
+            importing: None,
+            choosing: None,
+            naming: None,
             closing: None,
             failure: None,
             saving: None,
@@ -151,7 +193,7 @@ impl Workbench {
             Err(error) => (Vec::new(), 0, Some(SharedString::from(error.0.clone()))),
         };
         if restored.is_empty() {
-            bench.add("Consulta", "select 1", window, cx);
+            bench.add(UNTITLED, "select 1", window, cx);
         }
         for tab in restored {
             bench.restore(tab, window, cx);
@@ -211,7 +253,8 @@ impl Workbench {
             _edits: edits,
         });
         self.active = self.tabs.len() - 1;
-        self.history = None;
+        self.panel = None;
+        self.naming = None;
         self.closing = None;
         self.failure = None;
         cx.notify();
@@ -282,18 +325,137 @@ impl Workbench {
     }
 
     fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history = match self.history.take() {
-            Some(_) => None,
-            None => {
+        self.naming = None;
+        self.panel = match self.panel.take() {
+            Some(Panel::History(..)) => None,
+            _ => {
                 let history = self.source.history().clone();
                 let view = cx.new(|cx| HistoryView::new(history, window, cx));
                 let chosen = cx.subscribe_in(&view, window, |bench, _, chosen, window, cx| {
                     let Chosen(text) = chosen;
-                    bench.add("Consulta", text, window, cx);
+                    bench.add(UNTITLED, text, window, cx);
                 });
-                Some((view, chosen))
+                Some(Panel::History(view, chosen))
             }
         };
+        cx.notify();
+    }
+
+    /// Pregunta qué archivo importar. Sin `table`, es un script.
+    fn choose_file(&mut self, table: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.failure = None;
+        if self.is_importing(cx) {
+            self.panel = Some(Panel::Import);
+            self.naming = None;
+            self.failure = Some("Espera a que termine la importación en marcha.".into());
+            return cx.notify();
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Importar".into()),
+        });
+        self.choosing = Some(cx.spawn(async move |bench, cx| {
+            let chosen = chosen.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.choosing = None;
+                match chosen {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            bench.import(path, table, cx);
+                        }
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(error)) => {
+                        let message = format!("No se pudo elegir el archivo: {error}");
+                        bench.failure = Some(message.into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn import(&mut self, path: PathBuf, table: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let Some(importer) = self.source.importer() else {
+            return;
+        };
+        // Un script dice por sí mismo a qué tablas van sus filas.
+        let table = table.filter(|_| Kind::of(&path) == Kind::Rows);
+        let production = self.source.is_production();
+        let view = cx.new(|cx| ImportView::new(importer, path, table, production, cx));
+        let events = cx.subscribe(&view, |bench, _, event, cx| {
+            match event {
+                ImportEvent::Close => {
+                    bench.importing = None;
+                    bench.panel.take_if(|panel| matches!(panel, Panel::Import));
+                }
+                ImportEvent::Restructured => bench.explorer.read(cx).refresh(),
+            }
+            cx.notify();
+        });
+        self.importing = Some((view, events));
+        self.panel = Some(Panel::Import);
+        self.naming = None;
+    }
+
+    fn is_importing(&self, cx: &App) -> bool {
+        let importing = self.importing.as_ref();
+        importing.is_some_and(|(view, _)| view.read(cx).is_running())
+    }
+
+    fn toggle_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.panel = match self.panel.take() {
+            Some(Panel::Favorites(..)) => None,
+            _ => {
+                let favorites = self.source.favorites().clone();
+                let view = cx.new(|cx| FavoritesView::new(favorites, window, cx));
+                let opened = cx.subscribe_in(&view, window, |bench, _, opened, window, cx| {
+                    let Opened(favorite) = opened;
+                    bench.add(&favorite.name, &favorite.text, window, cx);
+                    bench.focus_editor(window, cx);
+                });
+                Some(Panel::Favorites(view, opened))
+            }
+        };
+        cx.notify();
+    }
+
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let editor = tab.query.read(cx).editor().clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
+    /// Pregunta el nombre para guardar la pestaña activa. Propone su título, que es
+    /// el del favorito si se abrió desde uno.
+    fn name_favorite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let title = match tab.title.as_ref() {
+            UNTITLED => "",
+            title => title,
+        };
+        let (favorites, query) = (self.source.favorites().clone(), tab.query.clone());
+        let bar = cx.new(|cx| SaveBar::new(favorites, title, query, window, cx));
+        let events = cx.subscribe_in(&bar, window, |bench, _, event, window, cx| {
+            bench.naming = None;
+            if let SaveBarEvent::Saved(name) = event
+                && let Some(tab) = bench.tabs.get_mut(bench.active)
+            {
+                tab.title = name.clone();
+                tab.unsaved = true;
+            }
+            bench.focus_editor(window, cx);
+            bench.save(cx);
+            cx.notify();
+        });
+        self.panel = None;
+        self.naming = Some((bar, events));
         cx.notify();
     }
 
@@ -322,8 +484,11 @@ impl Workbench {
         }
     }
 
-    /// Cerrar eso revertiría alguna transacción o perdería cambios de una tabla.
+    /// Cerrar eso cortaría una importación, revertiría alguna transacción o perdería cambios de una tabla.
     fn any_open(&self, closing: Closing, cx: &App) -> bool {
+        if matches!(closing, Closing::Everything(_)) && self.is_importing(cx) {
+            return true;
+        }
         let mut closed = self.closed_by(closing).iter();
         closed.any(|tab| {
             let query = tab.query.read(cx);
@@ -368,7 +533,8 @@ impl Workbench {
                 };
                 let place = bench.tabs.iter().position(|tab| tab.query == stuck);
                 bench.active = place.unwrap_or(bench.active);
-                bench.history = None;
+                bench.panel = None;
+                bench.naming = None;
                 let message = "No se ha cerrado nada: esta transacción no se pudo confirmar.";
                 bench.failure = Some(message.into());
                 cx.notify();
@@ -389,7 +555,8 @@ impl Workbench {
             self.closing = Some(closing);
             if let Closing::Tab(index) = closing {
                 self.active = index;
-                self.history = None;
+                self.panel = None;
+                self.naming = None;
             }
             cx.notify();
             return;
@@ -397,6 +564,7 @@ impl Workbench {
         self.closing = None;
         match closing {
             Closing::Tab(index) if index < self.tabs.len() => {
+                self.naming = None;
                 // Lo último que se escribió también se podrá recuperar.
                 self.save(cx);
                 let closed = self.tabs.remove(index);
@@ -406,7 +574,7 @@ impl Workbench {
                     self.active = self.active.saturating_sub(1);
                 }
                 if self.tabs.is_empty() {
-                    self.add("Consulta", "", window, cx);
+                    self.add(UNTITLED, "", window, cx);
                 }
             }
             Closing::Tab(_) => {}
@@ -423,32 +591,31 @@ impl Workbench {
                 open |= query.in_transaction();
                 changed |= query.has_changes(cx);
             }
+            let importing = matches!(closing, Closing::Everything(_)) && self.is_importing(cx);
             let question = match (closing, open, changed) {
+                _ if importing => "Hay una importación en marcha, que se cancelaría.",
                 (Closing::Tab(_), _, false) => "La pestaña tiene una transacción abierta.",
                 (Closing::Everything(_), _, false) => "Hay pestañas con una transacción abierta.",
                 (_, false, true) => "Hay cambios en la tabla sin aplicar.",
                 (_, true, true) => "Hay una transacción abierta y cambios en la tabla sin aplicar.",
             };
             let leave = match open {
+                _ if importing => "Cancelar y cerrar",
                 true => "Revertir y cerrar",
                 false => "Descartar y cerrar",
             };
             // Confirmar la transacción no aplicaría los cambios de la tabla.
-            let commits = open && !changed;
+            let commits = open && !changed && !importing;
             let mut open = self.closed_by(closing).iter().map(|tab| tab.query.read(cx));
             let can_commit = open.all(|query| {
                 let snapshot = query.tab().snapshot();
                 !snapshot.in_transaction() || snapshot.can_end(End::Commit)
             });
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .pb_2()
-                .child(div().min_w_0().child(question))
+            style::notice("closing", Tone::Warning, question, cx)
+                .child(div().flex_1())
                 .children(commits.then(|| {
                     Button::new("commit-leave")
+                        .small()
                         .label("Confirmar y cerrar")
                         .disabled(!can_commit)
                         .on_click(cx.listener(move |bench, _, window, cx| {
@@ -457,6 +624,7 @@ impl Workbench {
                 }))
                 .child(
                     Button::new("leave")
+                        .small()
                         .danger()
                         .label(leave)
                         .on_click(cx.listener(move |bench, _, window, cx| {
@@ -465,6 +633,7 @@ impl Workbench {
                 )
                 .child(
                     Button::new("stay")
+                        .small()
                         .label("Seguir aquí")
                         .on_click(cx.listener(|bench, _, _, cx| {
                             bench.closing = None;
@@ -472,39 +641,49 @@ impl Workbench {
                         })),
                 )
         });
-        let bar = div()
+        let production = self.source.is_production();
+        let danger = cx.theme().danger;
+        let connection = div()
             .flex()
+            .min_w_0()
             .items_center()
-            .gap_3()
-            .p_2()
+            .gap_1()
             .child(
                 Button::new("back")
                     .ghost()
-                    .label("‹ Conexiones")
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .label("Conexiones")
                     .on_click(cx.listener(|bench, _, window, cx| {
                         bench.close(Closing::Everything(Left::Connection), false, window, cx);
                     })),
             )
-            .child(self.name.clone())
-            .children(
-                self.source
-                    .is_production()
-                    .then(|| production("production", cx)),
+            .child(style::divider(cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .px_1()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.name.clone()),
             )
-            .child(div().flex_1())
-            .child(themes::picker());
-        let danger = cx.theme().danger;
-        div()
-            .when(self.source.is_production(), |bar| {
-                bar.border_t_4().border_color(danger)
+            .children(production.then(|| self::production("production", cx)));
+        let bar = style::title_bar(cx)
+            .when(production, |bar| {
+                bar.border_b_2()
+                    .border_color(danger)
+                    .bg(cx.theme().title_bar.blend(danger.opacity(0.12)))
             })
-            .child(bar)
-            .children(warning)
+            .child(connection)
+            .child(themes::picker(cx));
+        div().child(bar).children(warning)
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (border, muted, selected) = (theme.border, theme.muted_foreground, theme.tab_active);
+        let (accent, hover) = (theme.primary, theme.list_hover);
         div()
             .id("tabs")
             .role(Role::TabList)
@@ -512,10 +691,13 @@ impl Workbench {
             .flex_shrink_0()
             .items_center()
             .overflow_x_scroll()
+            .h(px(style::BAR_HEIGHT))
+            .pr_2()
             .border_b_1()
             .border_color(border)
+            .bg(theme.tab_bar)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let active = index == self.active && self.history.is_none();
+                let active = index == self.active && self.panel.is_none();
                 div()
                     .id(("tab", index))
                     .role(Role::Tab)
@@ -525,24 +707,36 @@ impl Workbench {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .h_full()
                     .max_w(px(220.))
                     .pl_3()
-                    .pr_1()
-                    .py_1()
+                    .pr_1p5()
                     .border_r_1()
                     .border_color(border)
                     .text_sm()
                     .cursor_pointer()
-                    .when(active, |tab| tab.bg(selected))
-                    .when(!active, |tab| tab.text_color(muted))
+                    .relative()
+                    .when(active, |tab| {
+                        let line = div().absolute().bottom_0().left_0().right_0();
+                        tab.bg(selected).child(line.h(px(2.)).bg(accent))
+                    })
+                    .when(!active, |tab| {
+                        tab.text_color(muted).hover(|tab| tab.bg(hover))
+                    })
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
-                        bench.history = None;
+                        bench.panel = None;
+                        bench.naming = None;
                         bench.closing = None;
                         bench.failure = None;
                         cx.notify();
                     }))
+                    .child(
+                        Icon::new(IconName::SquareTerminal)
+                            .xsmall()
+                            .text_color(if active { accent } else { muted }),
+                    )
                     .child(div().min_w_0().truncate().child(tab.title.clone()))
                     .child(
                         Button::new(("close-tab", index))
@@ -563,7 +757,7 @@ impl Workbench {
                     .icon(IconName::Plus)
                     .tooltip("Nueva consulta")
                     .on_click(cx.listener(|bench, _, window, cx| {
-                        bench.add("Consulta", "", window, cx);
+                        bench.add(UNTITLED, "", window, cx);
                     })),
             )
             .child(
@@ -575,12 +769,49 @@ impl Workbench {
                     .on_click(cx.listener(|bench, _, window, cx| bench.reopen(window, cx))),
             )
             .child(div().flex_1())
+            .children(self.importing.as_ref().map(|_| {
+                Button::new("importing")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Upload)
+                    .label("Importación")
+                    .selected(matches!(self.panel, Some(Panel::Import)))
+                    .on_click(cx.listener(|bench, _, _, cx| {
+                        bench.naming = None;
+                        bench.panel = match bench.panel.take() {
+                            Some(Panel::Import) => None,
+                            _ => Some(Panel::Import),
+                        };
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                Button::new("save-favorite")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Star)
+                    .tooltip("Guardar esta consulta en favoritos")
+                    .on_click(cx.listener(|bench, _, window, cx| {
+                        bench.name_favorite(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("favorites")
+                    .ghost()
+                    .small()
+                    .label("Favoritos")
+                    .selected(matches!(self.panel, Some(Panel::Favorites(..))))
+                    .on_click(cx.listener(|bench, _, window, cx| {
+                        bench.toggle_favorites(window, cx);
+                    })),
+            )
             .child(
                 Button::new("history")
                     .ghost()
                     .small()
+                    .icon(IconName::ScrollText)
                     .label("Historial")
-                    .selected(self.history.is_some())
+                    .selected(matches!(self.panel, Some(Panel::History(..))))
                     .on_click(cx.listener(|bench, _, window, cx| {
                         bench.toggle_history(window, cx);
                     })),
@@ -590,27 +821,18 @@ impl Workbench {
 
 /// Marca de una conexión de producción.
 pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyElement {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .role(Role::Status)
-        .aria_label("Producción")
-        .test_support()
-        .flex_shrink_0()
-        .px_2()
-        .rounded_md()
-        .text_sm()
-        .bg(theme.danger)
-        .text_color(theme.danger_foreground)
-        .child("Producción")
-        .into_any_element()
+    style::badge(id, Tone::Danger, "Producción", cx)
 }
 
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
-        let content = match &self.history {
-            Some((history, _)) => Some(history.clone().into_any_element()),
+        let content = match &self.panel {
+            Some(Panel::History(view, _)) => Some(view.clone().into_any_element()),
+            Some(Panel::Favorites(view, _)) => Some(view.clone().into_any_element()),
+            Some(Panel::Import) => {
+                let importing = self.importing.as_ref();
+                importing.map(|(view, _)| view.clone().into_any_element())
+            }
             None => {
                 let tab = self.tabs.get(self.active);
                 tab.map(|tab| tab.query.clone().into_any_element())
@@ -620,22 +842,18 @@ impl Render for Workbench {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|bench, _: &ReopenTab, window, cx| bench.reopen(window, cx)))
+            .on_action(cx.listener(|bench, _: &SaveFavorite, window, cx| {
+                bench.name_favorite(window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
             .child(self.render_bar(cx))
-            .children(self.failure.clone().map(|failure| {
-                div()
-                    .id("failure")
-                    .role(Role::Status)
-                    .aria_label(failure.clone())
-                    .test_support()
-                    .px_3()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(danger)
-                    .child(failure)
-            }))
+            .children(
+                self.failure
+                    .clone()
+                    .map(|failure| style::notice("failure", Tone::Danger, failure, cx)),
+            )
             .child(
                 div().flex_1().min_h_0().child(
                     EXPLORER
@@ -648,6 +866,7 @@ impl Render for Workbench {
                                     .flex()
                                     .flex_col()
                                     .child(self.render_tabs(cx))
+                                    .children(self.naming.as_ref().map(|(bar, _)| bar.clone()))
                                     .child(div().flex_1().min_h_0().children(content)),
                             ),
                         ),

@@ -24,10 +24,12 @@ use dbv_ui::{
     icons::Icons,
     query::{self, QueryView},
     shell::{self, Quit, Shell},
-    themes, workbench,
+    style, themes, workbench,
 };
 use directories::ProjectDirs;
-use gpui_kit::{App, AppContext as _, Menu, MenuItem, QuitMode, TaskExt as _, WindowOptions};
+use gpui_kit::{
+    App, AppContext as _, Menu, MenuItem, QuitMode, TaskExt as _, TitlebarOptions, WindowOptions,
+};
 use tokio::runtime::Handle;
 
 /// Conexión indicada en la línea de órdenes, si la hay.
@@ -74,7 +76,7 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     themes::init(theme.as_deref(), save, cx);
     let pending = connections.clone();
     cx.on_app_quit(move |_| pending.flush()).detach();
-    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+    gpui_kit::open_window(style::window_options(), cx, move |window, cx| {
         let shell = cx.new(|cx| Shell::new(connections, warning, cx));
         shell::guard(&shell, window, cx);
         themes::follow(window, cx);
@@ -96,7 +98,16 @@ fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connectio
         credentials,
     } = connection;
     let tab = Tab::open(runtime, connector, target, credentials, results);
-    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+    themes::init(None, |_| {}, cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("DBViewer".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        themes::follow(window, cx);
         cx.new(|cx| QueryView::new(tab, text, window, cx))
     })
     .detach_and_log_err(cx);
