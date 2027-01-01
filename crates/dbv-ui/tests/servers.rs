@@ -542,13 +542,22 @@ fn dumped(command: &mut Command, server: &Server) -> PathBuf {
 
 /// Filtra el árbol sin abrir nada y devuelve los objetos que enseña.
 async fn filtered(connector: Arc<dyn Connector>, target: Target, password: &str) -> Vec<String> {
+    filtered_by(connector, target, password, "dbv_escondida").await
+}
+
+async fn filtered_by(
+    connector: Arc<dyn Connector>,
+    target: Target,
+    password: &str,
+    text: &str,
+) -> Vec<String> {
     let credentials = Credentials {
         password: Secret::new(password),
         ..Credentials::default()
     };
     let explorer = Explorer::open(&Handle::current(), connector, target, credentials);
     let mut changes = explorer.changes();
-    for text in ["", "dbv_escondida"] {
+    for text in ["", text] {
         explorer.filter(text);
         let loading = |row: &dbv_app::explorer::Row| row.content == Content::Loading;
         let ready = changes.wait_for(|_| !explorer.rows().iter().any(loading));
@@ -569,10 +578,10 @@ async fn the_filter_finds_a_table_nobody_has_opened() {
     let place = target("localhost", 5432, "postgres", "postgres", "disable");
     let found = filtered(Arc::new(PostgresConnector), place, "postgres").await;
     let expected = [
-        "dbv_filtro",
-        "dbv_filtro.dbv_escondida",
-        "information_schema",
-        "pg_catalog",
+        "postgres.dbv_filtro",
+        "postgres.dbv_filtro.dbv_escondida",
+        "postgres.information_schema",
+        "postgres.pg_catalog",
     ];
     assert_eq!(found, expected);
 
@@ -616,4 +625,36 @@ async fn the_filter_finds_a_collection_nobody_has_opened() {
         "local",
     ];
     assert_eq!(found, expected);
+}
+
+/// Una tabla de otra base de datos se encuentra con el filtro y se describe allí.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita PostgreSQL"]
+async fn postgres_shows_every_database() {
+    let s = postgres();
+    s.run("drop database if exists \"Dbv otra\"").await;
+    s.run("create database \"Dbv otra\"").await;
+    let mut place = target("localhost", 5432, "postgres", "postgres", "disable");
+    let secret = Credentials {
+        password: Secret::new("postgres"),
+        ..Credentials::default()
+    };
+    let connector: Arc<dyn Connector> = Arc::new(PostgresConnector);
+    let other = place.with_database("Dbv otra");
+    let other = tab(connector.clone(), other, secret.clone());
+    run(&other, "create table dbv_ajena (id int primary key)").await;
+
+    let option = (Target::ALL_DATABASES.to_owned(), "true".to_owned());
+    place.options.extend([option]);
+    let found = filtered_by(connector.clone(), place.clone(), "postgres", "dbv_ajena").await;
+    let table = ["Dbv otra", "public", "dbv_ajena"];
+    assert!(found.contains(&table.join(".")), "{found:?}");
+    assert!(!found.iter().any(|path| path.starts_with("template")));
+
+    let explorer = Explorer::open(&Handle::current(), connector, place, secret);
+    let table: Vec<_> = table.iter().map(|name| (*name).to_owned()).collect();
+    let definition = explorer.definition(&table).await.unwrap();
+    assert!(definition.contains("dbv_ajena"), "{definition}");
+    drop((explorer, other));
+    s.run("drop database \"Dbv otra\" with (force)").await;
 }

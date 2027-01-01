@@ -50,6 +50,15 @@ impl Connector for PostgresConnector {
         vec!["public".into()]
     }
 
+    fn database(&self, target: &Target) -> Option<String> {
+        // Sin nombre, el servidor usa el del usuario.
+        let name = match target.database.is_empty() {
+            true => &target.user,
+            false => &target.database,
+        };
+        Some(name.clone())
+    }
+
     fn is_internal(&self, container: &[String]) -> bool {
         // PostgreSQL reserva el prefijo `pg_`.
         matches!(container, [schema] if schema == "information_schema" || schema.starts_with("pg_"))

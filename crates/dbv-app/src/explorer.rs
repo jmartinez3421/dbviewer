@@ -33,7 +33,12 @@ use crate::{
 /// Lo que se espera a la base de datos para sugerir algo.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// Nombres desde la raíz hasta un objeto.
+/// Sesiones que se conservan para no volver a conectar, cada una en su base de datos. Los
+/// servidores suelen limitar las conexiones de un usuario.
+const MAX_SESSIONS: usize = 3;
+
+/// Nombres desde la raíz hasta un objeto. Si cada sesión está atada a una base de datos, el
+/// primero es siempre el de la base de datos, aunque el árbol solo enseñe una.
 pub type Path = Vec<String>;
 
 /// Línea visible del árbol.
@@ -83,6 +88,8 @@ pub struct Explorer {
     runtime: Handle,
     syntax: Syntax,
     namespace: Vec<String>,
+    /// La de la conexión, si cada sesión está atada a una.
+    database: Option<String>,
 }
 
 /// Consulta los mismos objetos que el árbol, sin abrirlos en él.
@@ -92,10 +99,18 @@ pub(crate) struct Catalog {
     jobs: mpsc::UnboundedSender<Job>,
     changes: watch::Sender<()>,
     closed: CancellationToken,
+    /// Base de datos en la que se buscan, si cada sesión está atada a una.
+    root: Path,
 }
 
 #[derive(Default)]
 struct Tree {
+    /// Desde dónde se enseña.
+    root: Path,
+    /// Las rutas empiezan por la base de datos.
+    separate: bool,
+    /// Lo último que se leyó era de esta base de datos.
+    reading: Option<String>,
     levels: HashMap<Path, Level>,
     open: HashSet<Path>,
     /// En minúsculas.
@@ -140,7 +155,9 @@ enum Job {
 /// Lo que se puede pedir a la sesión.
 #[derive(Clone, Copy)]
 enum Question<'a> {
-    Page(&'a Load),
+    Databases,
+    /// Con la ruta que entiende la sesión.
+    Page(&'a Load, &'a [String]),
     Definition(&'a [String], Option<ProgramKind>),
 }
 
@@ -184,31 +201,44 @@ impl Explorer {
         credentials: Credentials,
     ) -> Self {
         let (jobs, queue) = mpsc::unbounded_channel();
+        let database = connector.database(&target);
+        let mut tree = Tree {
+            separate: database.is_some(),
+            ..Tree::default()
+        };
+        let own: Path = database.iter().cloned().collect();
+        match database.is_some() && target.shows_all_databases() {
+            // La de la conexión se abre sola: es la que más se usa.
+            true => drop(tree.open.insert(own)),
+            false => tree.root = own,
+        }
         let explorer = Self {
             connector: connector.clone(),
-            tree: Arc::default(),
+            tree: Arc::new(Mutex::new(tree)),
             jobs,
             changes: watch::Sender::new(()),
             closed: CancellationToken::new(),
             runtime: runtime.clone(),
             syntax: connector.syntax(),
             namespace: connector.namespace(&target),
+            database: database.clone(),
         };
         let worker = Worker {
             connector,
             target,
             credentials,
+            database,
             tree: explorer.tree.clone(),
             changes: explorer.changes.clone(),
         };
         let closed = explorer.closed.clone();
         runtime.spawn(async move {
-            let mut session = None;
+            let mut sessions = Vec::new();
             tokio::select! {
                 () = closed.cancelled() => {}
-                () = worker.work(queue, &mut session) => {}
+                () = worker.work(queue, &mut sessions) => {}
             }
-            if let Some(session) = session {
+            for (_, session) in sessions {
                 session.close().await;
             }
         });
@@ -249,7 +279,8 @@ impl Explorer {
         let mut tree = lock(&self.tree);
         tree.generation += 1;
         tree.levels.clear();
-        if let Some(load) = tree.start(&[]) {
+        let root = tree.root.clone();
+        if let Some(load) = tree.start(&root) {
             let _ = self.jobs.send(Job::Load(load));
         }
         drop(tree);
@@ -259,8 +290,32 @@ impl Explorer {
     pub fn rows(&self) -> Vec<Row> {
         let tree = lock(&self.tree);
         let mut rows = Vec::new();
-        tree.draw(&mut Vec::new(), &mut rows);
+        tree.draw(&mut tree.root.clone(), &mut rows);
+        for row in &mut rows {
+            row.depth -= tree.root.len();
+        }
         rows
+    }
+
+    /// Enseña todas las bases de datos, y cada una necesita su conexión.
+    pub fn shows_databases(&self) -> bool {
+        let tree = lock(&self.tree);
+        tree.separate && tree.root.is_empty()
+    }
+
+    /// Bases de datos que se pueden elegir. Solo las hay si [`Self::shows_databases`] y ya
+    /// se han leído.
+    pub fn databases(&self) -> Vec<String> {
+        if !self.shows_databases() {
+            return Vec::new();
+        }
+        let tree = lock(&self.tree);
+        let items = tree.levels.get([].as_slice()).map(|level| &level.items);
+        let names = items.into_iter().flatten().filter_map(|item| match item {
+            Item::Object { name, .. } => Some(name.clone()),
+            _ => None,
+        });
+        names.collect()
     }
 
     /// Lee el texto que crea un objeto.
@@ -298,11 +353,20 @@ impl Explorer {
 
     /// Sugerencias para escribir, con los objetos de esta conexión.
     pub fn completer(&self) -> Completer {
+        self.completer_in(None)
+    }
+
+    /// Como [`Self::completer`], con los objetos de otra base de datos.
+    pub fn completer_in(&self, database: Option<&str>) -> Completer {
+        // Si una sesión llega a todas, no hay nada que elegir.
+        let own = self.database.as_deref();
+        let root = own.map(|own| database.unwrap_or(own).to_owned());
         let catalog = Catalog {
             tree: self.tree.clone(),
             jobs: self.jobs.clone(),
             changes: self.changes.clone(),
             closed: self.closed.clone(),
+            root: root.into_iter().collect(),
         };
         Completer::new(
             self.runtime.clone(),
@@ -359,8 +423,9 @@ impl Catalog {
     /// Indica si se conoce todo lo que hay en un nivel. Si no, que falte algo no quiere
     /// decir que no exista.
     pub(crate) fn is_complete(&self, path: &[String]) -> bool {
+        let path = [self.root.as_slice(), path].concat();
         let tree = lock(&self.tree);
-        let level = tree.levels.get(path);
+        let level = tree.levels.get(&path);
         level.is_some_and(|level| matches!(level.status, Status::Complete))
     }
 
@@ -371,9 +436,10 @@ impl Catalog {
     /// Lo que se conoce de un nivel. Si no se había leído, lo lee. Tras un fallo no
     /// insiste: se reintenta desde el árbol.
     async fn level<T>(&self, path: &[String], pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
+        let path = [self.root.as_slice(), path].concat();
         let mut changes = self.changes.subscribe();
         let ready = async {
-            while !self.read(path) {
+            while !self.read(&path) {
                 tokio::select! {
                     () = self.closed.cancelled() => return,
                     changed = changes.changed() => if changed.is_err() { return },
@@ -383,7 +449,7 @@ impl Catalog {
         // Con lo que haya llegado en ese tiempo ya se puede ayudar.
         let _ = timeout(PATIENCE, ready).await;
         let tree = lock(&self.tree);
-        let items = tree.levels.get(path).map(|level| level.items.iter());
+        let items = tree.levels.get(&path).map(|level| level.items.iter());
         items.into_iter().flatten().filter_map(pick).collect()
     }
 
@@ -428,7 +494,12 @@ impl Tree {
     /// Prepara la lectura de un contenedor si el filtro tiene que buscar en él. Los que
     /// fallaron no se reintentan con cada letra.
     fn search(&mut self, path: &[String], connector: &dyn Connector) -> Option<Load> {
-        if self.filter.is_empty() || self.levels.contains_key(path) || connector.is_internal(path) {
+        // Las sugerencias pudieron leer otras bases de datos que aquí no se enseñan.
+        let hidden = !path.starts_with(&self.root);
+        if self.filter.is_empty() || hidden || self.levels.contains_key(path) {
+            return None;
+        }
+        if connector.is_internal(self.inside(path).1) {
             return None;
         }
         let load = self.start(path)?;
@@ -436,6 +507,14 @@ impl Tree {
             searching: true,
             ..load
         })
+    }
+
+    /// Separa la base de datos de una ruta de lo que hay dentro de ella.
+    fn inside<'a>(&self, path: &'a [String]) -> (Option<&'a String>, &'a [String]) {
+        match path.split_first() {
+            Some((database, rest)) if self.separate => (Some(database), rest),
+            _ => (None, path),
+        }
     }
 
     /// Contenedores que se conocen, leídos o no.
@@ -455,7 +534,10 @@ impl Tree {
     /// Elige lo siguiente que hay que leer. Lo que solo busca el filtro va al final.
     fn next(&mut self, pending: &mut VecDeque<Load>) -> Option<Load> {
         let wanted = |load: &Load| !load.searching || self.open.contains(&load.path);
-        let at = pending.iter().position(wanted).unwrap_or(0);
+        let at = pending.iter().position(wanted);
+        // Ir saltando de una base de datos a otra obligaría a reconectar cada vez.
+        let same = |load: &Load| self.inside(&load.path).0 == self.reading.as_ref();
+        let at = at.or_else(|| pending.iter().position(same)).unwrap_or(0);
         let load = pending.remove(at)?;
         if load.generation != self.generation {
             return None;
@@ -465,6 +547,7 @@ impl Tree {
             self.levels.remove(&load.path);
             return None;
         }
+        self.reading = self.inside(&load.path).0.cloned();
         Some(load)
     }
 
@@ -587,17 +670,18 @@ struct Worker {
     connector: Arc<dyn Connector>,
     target: Target,
     credentials: Credentials,
+    /// La del destino, si cada sesión está atada a una.
+    database: Option<String>,
     tree: Arc<Mutex<Tree>>,
     changes: watch::Sender<()>,
 }
 
+/// Sesiones abiertas y su base de datos. La última es la que se usó hace menos.
+type Sessions = Vec<(Option<String>, Box<dyn Session>)>;
+
 impl Worker {
     /// Los niveles se turnan página a página: uno muy largo no retrasa a los demás.
-    async fn work(
-        &self,
-        mut queue: mpsc::UnboundedReceiver<Job>,
-        session: &mut Option<Box<dyn Session>>,
-    ) {
+    async fn work(&self, mut queue: mpsc::UnboundedReceiver<Job>, sessions: &mut Sessions) {
         let mut pending = VecDeque::new();
         loop {
             let job = match pending.is_empty() {
@@ -617,8 +701,9 @@ impl Worker {
                     program,
                     reply,
                 }) => {
-                    let question = Question::Definition(&path, program);
-                    let answer = self.ask(session, question).await;
+                    let (database, path) = self.inside(&path);
+                    let question = Question::Definition(path, program);
+                    let answer = self.ask(sessions, database, question).await;
                     let _ = reply.send(answer.map(|answer| match answer {
                         Answer::Definition(text) => text,
                         Answer::Page(..) => unreachable!("se pidió el DDL"),
@@ -632,30 +717,54 @@ impl Worker {
                 self.changes.send_replace(());
                 continue;
             };
-            let answer = self.ask(session, Question::Page(&load)).await;
+            let (database, inside) = self.inside(&load.path);
+            let question = match self.database.is_some() && load.path.is_empty() {
+                true => Question::Databases,
+                false => Question::Page(&load, inside),
+            };
+            let answer = self.ask(sessions, database, question).await;
             pending.extend(self.store(load, answer));
             self.changes.send_replace(());
         }
     }
 
+    /// Separa la base de datos en la que hay que preguntar. Lo que no es de ninguna se
+    /// pregunta en la de la conexión.
+    fn inside<'a>(&'a self, path: &'a [String]) -> (Option<&'a str>, &'a [String]) {
+        match (&self.database, path.split_first()) {
+            (Some(_), Some((database, rest))) => (Some(database), rest),
+            (own, _) => (own.as_deref(), path),
+        }
+    }
+
     async fn ask(
         &self,
-        slot: &mut Option<Box<dyn Session>>,
+        sessions: &mut Sessions,
+        database: Option<&str>,
         question: Question<'_>,
     ) -> DbResult<Answer> {
         loop {
-            let reused = slot.is_some();
-            let session = match slot {
-                Some(session) => session,
+            let known = sessions
+                .iter()
+                .position(|(of, _)| of.as_deref() == database);
+            let reused = known.is_some();
+            let mut session = match known {
+                Some(at) => sessions.remove(at).1,
                 None => {
-                    let opened = connect(&*self.connector, &self.target, &self.credentials);
-                    slot.insert(opened.await?)
+                    if sessions.len() == MAX_SESSIONS {
+                        // Despedirse no debe retrasar lo que se ha pedido.
+                        tokio::spawn(sessions.remove(0).1.close());
+                    }
+                    let other = database.filter(|name| self.database.as_deref() != Some(name));
+                    let target = other.map(|name| self.target.with_database(name));
+                    let target = target.as_ref().unwrap_or(&self.target);
+                    connect(&*self.connector, target, &self.credentials).await?
                 }
             };
             let answer = timeout(CONNECT_TIMEOUT, answer(session.as_mut(), question)).await;
             let lost = session.state() == SessionState::Lost;
-            if answer.is_err() || lost {
-                *slot = None;
+            if answer.is_ok() && !lost {
+                sessions.push((database.map(str::to_owned), session));
             }
             match answer {
                 // El servidor pudo cerrarla mientras no se usaba.
@@ -714,7 +823,8 @@ impl Worker {
         });
         let children: Vec<(Path, bool)> = names.collect();
         level.items.extend(items);
-        let routines = next.is_none() && load.part == Part::Objects && !load.path.is_empty();
+        let inside = !self.inside(&load.path).1.is_empty();
+        let routines = next.is_none() && load.part == Part::Objects && inside;
         if next.is_none() && !routines {
             level.status = Status::Complete;
         }
@@ -757,8 +867,16 @@ fn folders(items: Vec<Item>) -> Vec<(ProgramKind, Vec<Item>)> {
 }
 
 async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<Answer> {
-    let load = match question {
-        Question::Page(load) => load,
+    let (load, path) = match question {
+        Question::Page(load, path) => (load, path),
+        Question::Databases => {
+            let databases = session.databases().await?.into_iter();
+            let items = databases.map(|name| Item::Object {
+                name,
+                kind: ObjectKind::Catalog,
+            });
+            return Ok(Answer::Page(items.collect(), None));
+        }
         Question::Definition(path, program) => {
             let text = match program {
                 Some(kind) => session.source(kind, path).await,
@@ -768,14 +886,14 @@ async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<A
         }
     };
     if load.part == Part::Routines {
-        let routines = session.routines(&load.path).await?;
+        let routines = session.routines(path).await?;
         let items = routines.into_iter().map(Item::Program).collect();
         return Ok(Answer::Page(items, None));
     }
     if load.part == Part::Details {
-        let fields = session.fields(&load.path).await?;
-        let keys = session.keys(&load.path).await?;
-        let triggers = session.triggers(&load.path).await?;
+        let fields = session.fields(path).await?;
+        let keys = session.keys(path).await?;
+        let triggers = session.triggers(path).await?;
         let fields = fields.into_iter().map(|field| Content::Field {
             name: field.name,
             native_type: field.native_type,
@@ -794,7 +912,7 @@ async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<A
             None,
         ));
     }
-    let listing = session.list(&load.path, load.cursor.clone()).await?;
+    let listing = session.list(path, load.cursor.clone()).await?;
     let items = listing.objects.into_iter().map(|object| Item::Object {
         name: object.name,
         kind: object.kind,

@@ -54,6 +54,7 @@ pub struct MockConnector {
     listings: usize,
     own: Vec<OwnTable>,
     programs: Vec<Program>,
+    databases: Vec<String>,
 }
 
 /// Una tabla con sus columnas y sus claves foráneas.
@@ -70,7 +71,15 @@ impl MockConnector {
             listings: usize::MAX,
             own: Vec::new(),
             programs: Vec::new(),
+            databases: Vec::new(),
         }
+    }
+
+    /// Ata cada sesión a la base de datos de su destino. Cada una tiene además la tabla
+    /// `solo_` seguida de su nombre.
+    pub fn with_databases(mut self, names: &[&str]) -> Self {
+        self.databases = names.iter().map(|name| (*name).to_owned()).collect();
+        self
     }
 
     /// Lee los scripts como otro motor.
@@ -161,26 +170,35 @@ impl Connector for MockConnector {
         vec!["principal".into()]
     }
 
+    fn database(&self, target: &Target) -> Option<String> {
+        (!self.databases.is_empty()).then(|| target.database.clone())
+    }
+
     fn test<'a>(&'a self, _: &'a Target, _: &'a Credentials) -> BoxFuture<'a, TestReport> {
         Box::pin(self.connect())
     }
 
     fn open<'a>(
         &'a self,
-        _: &'a Target,
+        target: &'a Target,
         _: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
         Box::pin(async {
             for (_, result) in self.connect().await.stages {
                 result?;
             }
+            let mut own = self.own.clone();
+            if let Some(database) = self.database(target) {
+                own.push((format!("solo_{database}"), vec!["id".into()], Vec::new()));
+            }
             let session: Box<dyn Session> = Box::new(MockSession {
                 profile: self.profile,
                 latency: self.latency,
                 tables: self.tables,
                 listings: self.listings,
-                own: self.own.clone(),
+                own,
                 programs: self.programs.clone(),
+                databases: self.databases.clone(),
                 capabilities: capabilities(self.profile),
                 state: SessionState::Ready,
                 active: Arc::default(),
@@ -239,6 +257,7 @@ struct MockSession {
     listings: usize,
     own: Vec<OwnTable>,
     programs: Vec<Program>,
+    databases: Vec<String>,
     capabilities: Capabilities,
     state: SessionState,
     active: Arc<Active>,
@@ -362,6 +381,13 @@ impl Session for MockSession {
             self.check_alive()?;
             sleep(self.latency).await;
             Ok(())
+        })
+    }
+
+    fn databases(&mut self) -> BoxFuture<'_, DbResult<Vec<String>>> {
+        Box::pin(async {
+            self.check_alive()?;
+            Ok(self.databases.clone())
         })
     }
 

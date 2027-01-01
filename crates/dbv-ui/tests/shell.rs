@@ -67,6 +67,10 @@ impl Connector for FakePostgres {
         self.0.namespace(target)
     }
 
+    fn database(&self, target: &Target) -> Option<String> {
+        self.0.database(target)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         if accepts(t, c) {
             return self.0.test(t, c);
@@ -914,4 +918,65 @@ fn a_file_with_statements_is_run(cx: &mut TestAppContext) {
     f.wait("el final", |f| {
         f.label("import-status") == "Cancelado. No se ha guardado nada."
     });
+}
+
+#[gpui_kit::test]
+fn every_database_of_the_server_can_be_used(cx: &mut TestAppContext) {
+    let engine = MockConnector::new(Profile::Relational);
+    let engine = engine.with_tables(0).with_databases(&["archivo", "tienda"]);
+    let (mut f, stores) = open_with(cx, engine);
+    enter(&mut f);
+    assert!(!f.exists("database"), "solo se ve la de la conexión");
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    f.click(("edit", 0_usize));
+    f.click("all-databases");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("open", 0_usize)));
+    f.click(("open", 0_usize));
+    f.wait("las bases de datos", |f| f.shows("archivo, base de datos"));
+    f.wait("la propia, abierta", |f| f.shows("principal, esquema"));
+    assert!(f.shows("Base de datos: tienda"));
+
+    // Una tabla de otra se lee en una pestaña conectada a ella.
+    f.click(("node", 0_usize));
+    f.wait("su esquema", |f| {
+        f.label("database").ends_with("tienda") && f.exists(("node", 3_usize))
+    });
+    f.click(("node", 1_usize));
+    f.wait("su tabla", |f| f.shows("solo_archivo, tabla"));
+    f.click(("data", 2_usize));
+    f.wait_status("1000 filas");
+    assert!(f.shows("Base de datos: archivo"));
+
+    // Lo siguiente se abre en la misma, y se recuerda.
+    f.click("new-tab");
+    assert!(f.shows("Base de datos: archivo"));
+    f.write("editor", "begin");
+    f.advance(SAVE_DELAY);
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    f.wait("las pestañas", |_| {
+        let (tabs, _) = stores.workspace.open_tabs(&id).unwrap();
+        let places: Vec<_> = tabs.iter().map(|tab| tab.database.as_deref()).collect();
+        places.ends_with(&[Some("archivo"), Some("archivo")])
+    });
+
+    // Con una transacción abierta no se cambia.
+    f.click("run");
+    f.wait_status("Hecho");
+    let choose = |f: &mut Fixture<'_>| {
+        f.click("database");
+        f.wait("el menú", |f| f.exists("popup-menu"));
+        // La segunda.
+        f.click(1_usize);
+    };
+    choose(&mut f);
+    f.wait("el aviso", |f| f.exists("failure"));
+    assert!(f.shows("Base de datos: archivo"));
+    f.click("rollback");
+    f.wait_status("revertid");
+    choose(&mut f);
+    f.wait("la otra", |f| f.shows("Base de datos: tienda"));
+    f.click("run");
+    f.wait_status("Hecho");
 }

@@ -52,6 +52,12 @@ pub trait Connector: Send + Sync {
     /// Donde se buscan los objetos que se escriben sin decir de qué esquema son.
     fn namespace(&self, target: &Target) -> Vec<String>;
 
+    /// Base de datos a la que queda atada una sesión con ese destino: para ver otra hay que
+    /// abrir una conexión nueva. `None` si desde una sesión se llega a todas.
+    fn database(&self, _target: &Target) -> Option<String> {
+        None
+    }
+
     /// Contenedores con los objetos internos del motor. Al buscar por nombre no se leen si
     /// nadie los ha abierto.
     fn is_internal(&self, _container: &[String]) -> bool {
@@ -84,6 +90,25 @@ pub struct Target {
     pub tunnel: Option<Tunnel>,
     /// Opciones propias del motor.
     pub options: BTreeMap<String, String>,
+}
+
+impl Target {
+    /// Opción para enseñar todas las bases de datos del servidor, y no solo la indicada.
+    /// Solo cuenta si [`Connector::database`] dice que cada sesión está atada a una.
+    pub const ALL_DATABASES: &'static str = "all_databases";
+
+    pub fn shows_all_databases(&self) -> bool {
+        let option = self.options.get(Self::ALL_DATABASES);
+        option.is_some_and(|value| value == "true")
+    }
+
+    /// El mismo servidor, con otra base de datos.
+    pub fn with_database(&self, name: &str) -> Self {
+        Self {
+            database: name.to_owned(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Servidor SSH intermedio. El destino se resuelve y se alcanza desde él.
@@ -191,6 +216,12 @@ pub trait Session: Send {
     fn transaction(&mut self, command: Transaction) -> BoxFuture<'_, DbResult<SessionState>>;
 
     fn ping(&mut self) -> BoxFuture<'_, DbResult<()>>;
+
+    /// Bases de datos del servidor a las que se puede conectar el usuario, por nombre. Solo
+    /// se pide si [`Connector::database`] dice que la sesión está atada a una.
+    fn databases(&mut self) -> BoxFuture<'_, DbResult<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// Objetos contenidos en `parent`, por páginas. Una ruta vacía es la raíz.
     fn list<'a>(

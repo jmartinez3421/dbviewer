@@ -41,6 +41,8 @@ pub enum ExplorerEvent {
     Data(Path),
     /// Ver el texto que crea un objeto, ya leído, o por qué no se pudo leer.
     Definition(Path, DbResult<String>),
+    /// Escribir una consulta en una base de datos.
+    Query(Path),
     /// Añadir a una tabla las filas de un archivo.
     Import(Path),
     /// Ejecutar un archivo con sentencias.
@@ -110,8 +112,19 @@ impl ExplorerView {
         self.explorer.refresh();
     }
 
-    pub fn completer(&self) -> Completer {
-        self.explorer.completer()
+    /// Sin `database`, la de la conexión.
+    pub fn completer(&self, database: Option<&str>) -> Completer {
+        self.explorer.completer_in(database)
+    }
+
+    /// El árbol enseña varias bases de datos, y cada una necesita su conexión.
+    pub fn shows_databases(&self) -> bool {
+        self.explorer.shows_databases()
+    }
+
+    /// Las que se conocen, si [`Self::shows_databases`].
+    pub fn databases(&self) -> Vec<String> {
+        self.explorer.databases()
     }
 
     fn click(&mut self, path: &Path, kind: ObjectKind, clicks: usize, cx: &mut Context<Self>) {
@@ -165,7 +178,8 @@ impl ExplorerView {
             Content::Object { name, kind, open } => {
                 let (path, kind, open) = (row.path.clone(), *kind, *open);
                 let (data, definition) = (path.clone(), path.clone());
-                let target = path.clone();
+                let (target, database) = (path.clone(), path.clone());
+                let separate = kind == ObjectKind::Catalog && self.explorer.shows_databases();
                 let receives =
                     self.importable && matches!(kind, ObjectKind::Table | ObjectKind::Collection);
                 let arrow = if open {
@@ -183,6 +197,19 @@ impl ExplorerView {
                     .child(Icon::new(arrow).xsmall().text_color(muted))
                     .child(Icon::new(icon(kind)).xsmall().text_color(color(kind, cx)))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .when(separate, |line| {
+                        line.child(
+                            hidden(Button::new(("query", index)))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::SquareTerminal)
+                                .tooltip("Nueva consulta en esta base de datos")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(ExplorerEvent::Query(database.clone()));
+                                })),
+                        )
+                    })
                     .when(!kind.is_container(), |line| {
                         line.child(
                             hidden(Button::new(("definition", index)))

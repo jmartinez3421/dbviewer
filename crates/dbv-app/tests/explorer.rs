@@ -41,6 +41,10 @@ impl Connector for Counting {
         self.inner.namespace(target)
     }
 
+    fn database(&self, target: &Target) -> Option<String> {
+        self.inner.database(target)
+    }
+
     fn is_internal(&self, _: &[String]) -> bool {
         self.internal
     }
@@ -72,13 +76,22 @@ fn explore(inner: MockConnector, failures: usize) -> (Explorer, Arc<Counting>) {
 
 /// Con `internal`, todos los esquemas son internos del motor.
 fn explore_as(inner: MockConnector, failures: usize, internal: bool) -> (Explorer, Arc<Counting>) {
+    explore_in(inner, failures, internal, Target::default())
+}
+
+fn explore_in(
+    inner: MockConnector,
+    failures: usize,
+    internal: bool,
+    target: Target,
+) -> (Explorer, Arc<Counting>) {
     let connector = Arc::new(Counting {
         inner,
         opened: AtomicUsize::new(0),
         failures,
         internal,
     });
-    let (target, credentials) = (Target::default(), Credentials::default());
+    let credentials = Credentials::default();
     let explorer = Explorer::open(&Handle::current(), connector.clone(), target, credentials);
     (explorer, connector)
 }
@@ -404,4 +417,84 @@ async fn the_filter_finds_routines_in_closed_folders() {
     explorer.filter("TOTAL(T");
     let found = ["-principal", "  -Function 2", "    total(text) numeric"];
     assert_eq!(draw(&explorer.rows()), found);
+}
+
+/// Cada sesión solo ve su base de datos. La de la conexión es «tienda».
+fn databases(names: &[&str], all: bool) -> (Explorer, Arc<Counting>) {
+    let option = (Target::ALL_DATABASES.to_owned(), all.to_string());
+    let target = Target {
+        database: "tienda".into(),
+        options: [option].into(),
+        ..Target::default()
+    };
+    explore_in(
+        mock().with_tables(0).with_databases(names),
+        0,
+        false,
+        target,
+    )
+}
+
+#[tokio::test]
+async fn only_the_own_database_is_shown_unless_asked() {
+    let (explorer, connector) = databases(&["archivo", "tienda"], false);
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows), ["+principal"]);
+    assert_eq!(rows[0].path, path(&["tienda", "principal"]));
+    explorer.toggle(&rows[0].path);
+    let own = ["-principal", "  +solo_tienda"];
+    assert_eq!(draw(&settled(&explorer).await), own);
+    assert!(!explorer.shows_databases());
+
+    // Una pestaña puede seguir en otra: se sugieren sus tablas, sin enseñarlas aquí.
+    let completer = explorer.completer_in(Some("archivo"));
+    let text = "select * from solo_";
+    let found = completer.suggest(text.into(), text.len()).await;
+    assert_eq!(found.items[0].label, "solo_archivo");
+    explorer.filter("solo");
+    assert_eq!(draw(&settled(&explorer).await), own);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn every_database_is_read_with_its_own_connection() {
+    let (explorer, connector) = databases(&["archivo", "tienda"], true);
+    // La de la conexión ya está abierta.
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows), ["+archivo", "-tienda", "  +principal"]);
+    assert_eq!(explorer.databases(), ["archivo", "tienda"]);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 1);
+
+    explorer.toggle(&path(&["archivo"]));
+    settled(&explorer).await;
+    explorer.toggle(&path(&["archivo", "principal"]));
+    settled(&explorer).await;
+    explorer.toggle(&path(&["archivo", "principal", "solo_archivo"]));
+    let rows = settled(&explorer).await;
+    let opened = [
+        "-archivo",
+        "  -principal",
+        "    -solo_archivo",
+        "      id: text",
+        "      solo_archivo_pkey (id)",
+        "+tienda",
+    ];
+    assert_eq!(draw(&rows)[..4], opened[..4]);
+    let definition = explorer.definition(&rows[2].path).await.unwrap();
+    assert_eq!(definition, "create table principal.solo_archivo");
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 2);
+
+    explorer.refresh();
+    assert_eq!(settled(&explorer).await, rows);
+}
+
+#[tokio::test]
+async fn the_filter_visits_each_database_once() {
+    let names = ["a", "b", "c", "d", "e", "tienda"];
+    let (explorer, connector) = databases(&names, true);
+    settled(&explorer).await;
+    explorer.filter("solo_d");
+    let found = ["-d", "  -principal", "    +solo_d"];
+    assert_eq!(draw(&settled(&explorer).await), found);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), names.len());
 }

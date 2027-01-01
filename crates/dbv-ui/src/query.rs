@@ -25,13 +25,14 @@ use dbv_storage::export::ExportFile;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, actions,
+    Styled as _, Subscription, Task, WeakEntity, Window, actions,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState, ShowCompletions},
+        menu::{DropdownMenu as _, PopupMenuItem},
         resizable::{h_resizable, resizable_panel, v_resizable},
         table::{DataTable, TableEvent, TableState},
     },
@@ -42,6 +43,7 @@ use gpui_kit::{
 
 use crate::{
     assist::{self, Assist},
+    explorer::ExplorerView,
     grid::{CellInput as Cell, Grid},
     inspect::{Inspector, InspectorEvent},
     panes::Pane,
@@ -185,6 +187,8 @@ pub enum EditorEvent {
     Blurred,
     /// Lo que se ejecutó pudo crear, cambiar o borrar tablas.
     Restructured,
+    /// Se quiere seguir en otra base de datos, que necesita otra conexión.
+    Database(String),
 }
 
 impl EventEmitter<EditorEvent> for QueryView {}
@@ -211,6 +215,8 @@ pub struct QueryView {
     formatting: Option<Task<()>>,
     /// Hay que confirmar lo más destructivo.
     production: bool,
+    /// Base de datos en la que se ejecuta, si hay varias, y el árbol que las conoce.
+    database: Option<(SharedString, WeakEntity<ExplorerView>)>,
     /// Recuerda el tamaño de los paneles.
     panes: Option<Panes>,
     pending: Option<Pending>,
@@ -325,6 +331,7 @@ impl QueryView {
             unformatted: None,
             formatting: None,
             production: false,
+            database: None,
             panes: None,
             pending: None,
             exporting: None,
@@ -373,6 +380,11 @@ impl QueryView {
     /// Pide confirmación antes de lo más destructivo.
     pub fn set_production(&mut self, production: bool) {
         self.production = production;
+    }
+
+    /// Enseña en qué base de datos se ejecuta y deja elegir entre las del árbol.
+    pub fn set_database(&mut self, name: String, explorer: WeakEntity<ExplorerView>) {
+        self.database = Some((name.into(), explorer));
     }
 
     /// Recuerda ahí el tamaño de los paneles.
@@ -1134,7 +1146,40 @@ impl QueryView {
                     }))
             }))
             .child(div().flex_1())
+            .children(self.render_database(cx))
             .child(self.render_transaction(cx))
+    }
+
+    /// En qué base de datos se ejecuta, y las demás a las que se puede pasar.
+    fn render_database(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (current, explorer) = self.database.clone()?;
+        let view = cx.entity().downgrade();
+        let menu = Button::new("database")
+            .ghost()
+            .small()
+            .icon(IconName::Database)
+            .label(current.clone())
+            .accessibility_label(SharedString::from(format!("Base de datos: {current}")))
+            .tooltip("Base de datos en la que se ejecuta")
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, cx| {
+                let names = explorer.upgrade().map(|tree| tree.read(cx).databases());
+                let mut names = names.unwrap_or_default();
+                if !names.iter().any(|name| *name == current) {
+                    names.insert(0, current.to_string());
+                }
+                names.into_iter().fold(menu.scrollable(true), |menu, name| {
+                    let (view, same) = (view.clone(), name == current);
+                    let item = PopupMenuItem::new(name.clone()).checked(same);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        if !same {
+                            let chosen = EditorEvent::Database(name.clone());
+                            let _ = view.update(cx, |_, cx| cx.emit(chosen));
+                        }
+                    }))
+                })
+            });
+        Some(div().flex_shrink_0().max_w(px(240.)).child(menu))
     }
 
     /// Modo de la pestaña y, si hay una transacción abierta, cómo cerrarla.

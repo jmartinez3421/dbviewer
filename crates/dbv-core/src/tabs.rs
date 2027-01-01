@@ -16,6 +16,8 @@ pub struct SavedTab {
     pub key: String,
     pub title: String,
     pub text: String,
+    /// `None` si es la de la conexión.
+    pub database: Option<String>,
 }
 
 /// Como los demás almacenes, puede esperar al disco.

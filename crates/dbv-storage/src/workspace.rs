@@ -22,7 +22,7 @@ use dbv_core::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
@@ -239,6 +239,9 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
             ) STRICT",
         )?;
     }
+    if from < 7 {
+        transaction.execute_batch("ALTER TABLE tab ADD COLUMN database TEXT")?;
+    }
     transaction.pragma_update(None, "user_version", VERSION)?;
     transaction.commit()
 }
@@ -428,6 +431,7 @@ fn saved_tab(row: &Row<'_>) -> rusqlite::Result<SavedTab> {
         key: row.get(0)?,
         title: row.get(1)?,
         text: row.get(2)?,
+        database: row.get(3)?,
     })
 }
 
@@ -436,12 +440,12 @@ impl TabStore for Workspace {
         let db = self.db();
         let mut statement = db
             .prepare(
-                "SELECT key, title, text, changed FROM tab
+                "SELECT key, title, text, database, changed FROM tab
                  WHERE profile = ?1 AND closed IS NULL ORDER BY id",
             )
             .map_err(tab_failure)?;
         let rows = statement
-            .query_map([&id.0], |row| Ok((saved_tab(row)?, row.get::<_, i64>(3)?)))
+            .query_map([&id.0], |row| Ok((saved_tab(row)?, row.get::<_, i64>(4)?)))
             .map_err(tab_failure)?;
         let rows: Vec<_> = rows.collect::<Result<_, _>>().map_err(tab_failure)?;
         let last = rows.iter().enumerate().max_by_key(|(_, (_, at))| *at);
@@ -452,9 +456,18 @@ impl TabStore for Workspace {
     fn save_tab(&self, id: &ProfileId, tab: &SavedTab, at: SystemTime) -> Result<(), StorageError> {
         let save = |db: &Connection| {
             db.execute(
-                "INSERT INTO tab (key, profile, title, text, changed) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (key) DO UPDATE SET title = ?3, text = ?4, changed = ?5",
-                params![tab.key, id.0, tab.title, tab.text, millis(since_epoch(at))],
+                "INSERT INTO tab (key, profile, title, text, changed, database)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (key) DO UPDATE
+                 SET title = ?3, text = ?4, changed = ?5, database = ?6",
+                params![
+                    tab.key,
+                    id.0,
+                    tab.title,
+                    tab.text,
+                    millis(since_epoch(at)),
+                    tab.database
+                ],
             )
         };
         self.record(save).map(drop).map_err(tab_failure)
@@ -479,7 +492,7 @@ impl TabStore for Workspace {
                 "UPDATE tab SET closed = NULL WHERE id =
                  (SELECT id FROM tab WHERE profile = ?1 AND closed IS NOT NULL
                   AND trim(text) <> '' ORDER BY closed DESC, id DESC LIMIT 1)
-                 RETURNING key, title, text",
+                 RETURNING key, title, text, database",
                 [&id.0],
                 saved_tab,
             )
@@ -829,6 +842,7 @@ mod tests {
             key: key.into(),
             title: "Consulta".into(),
             text: text.into(),
+            database: None,
         }
     }
 
@@ -914,15 +928,20 @@ mod tests {
         workspace
             .save_tab(&id, &tab("b", "dos y medio"), at(4))
             .unwrap();
+        let other = SavedTab {
+            database: Some("otra".into()),
+            ..tab("c", "tres")
+        };
+        workspace.save_tab(&id, &other, at(3)).unwrap();
         workspace.close_tab("a", at(5)).unwrap();
         drop(workspace);
 
         let workspace = open(&path);
         let (tabs, last) = workspace.open_tabs(&id).unwrap();
-        assert_eq!(tabs, [tab("b", "dos y medio"), tab("c", "tres")]);
+        assert_eq!(tabs, [tab("b", "dos y medio"), other]);
         assert_eq!(last, 0);
-        let other = ProfileId("2".into());
-        assert_eq!(workspace.open_tabs(&other).unwrap(), (Vec::new(), 0));
+        let second = ProfileId("2".into());
+        assert_eq!(workspace.open_tabs(&second).unwrap(), (Vec::new(), 0));
         workspace.delete(&id).unwrap();
         assert!(workspace.open_tabs(&id).unwrap().0.is_empty());
     }

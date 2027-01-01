@@ -96,6 +96,8 @@ pub struct ConnectionForm {
     replica_set: Entity<InputState>,
     /// Los servidores se buscan por DNS. Solo en MongoDB.
     srv: bool,
+    /// El árbol enseña todas las bases de datos. Solo en PostgreSQL: los demás ya lo hacen.
+    all_databases: bool,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -170,6 +172,7 @@ impl ConnectionForm {
             auth_source: input(&option("auth_source"), false),
             replica_set: input(&option("replica_set"), false),
             srv: option("srv") == "true",
+            all_databases: target.shows_all_databases(),
             ssh_host: input(tunnel.map_or("", |tunnel| &tunnel.host), false),
             ssh_port: input(&ssh_port, false),
             ssh_user: input(tunnel.map_or("", |tunnel| &tunnel.user), false),
@@ -222,6 +225,10 @@ impl ConnectionForm {
                 form.fail(message, cx);
             }
         })
+    }
+
+    fn is_postgres(&self) -> bool {
+        ENGINES[self.engine].id == "postgres"
     }
 
     fn is_mongo(&self) -> bool {
@@ -329,6 +336,11 @@ impl ConnectionForm {
                 false => options.insert(name.into(), value),
             };
         }
+        let all = self.all_databases && self.is_postgres();
+        match all {
+            true => options.insert(Target::ALL_DATABASES.into(), "true".into()),
+            false => options.remove(Target::ALL_DATABASES),
+        };
         profile.target.host = host;
         profile.target.port = port;
         profile.target.user = user;
@@ -442,7 +454,7 @@ impl ConnectionForm {
     /// Supabase no conserva la sesión en ese puerto, y sin ella no hay
     /// transacciones ni cancelación fiables.
     fn uses_transaction_pooler(&self, cx: &Context<Self>) -> bool {
-        ENGINES[self.engine].id == "postgres" && self.text(&self.port, cx) == "6543"
+        self.is_postgres() && self.text(&self.port, cx) == "6543"
     }
 
     /// Lo que solo tiene MongoDB.
@@ -679,6 +691,17 @@ impl Render for ConnectionForm {
                         "Base de datos",
                         &self.database,
                     )))
+                    .when(self.is_postgres(), |form| {
+                        form.child(
+                            Checkbox::new("all-databases")
+                                .label("Mostrar todas las bases de datos del servidor")
+                                .checked(self.all_databases)
+                                .on_change(cx.listener(|form, checked, _, cx| {
+                                    form.all_databases = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(row().child(field("password", password, &self.password)))
                     .when(self.is_mongo(), |form| form.child(self.render_mongo(cx)))
                     .child(
