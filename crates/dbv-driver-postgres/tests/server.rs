@@ -634,3 +634,20 @@ async fn a_network_cut_while_committing_leaves_the_outcome_unknown() {
     let (result, ()) = tokio::join!(session.transaction(Transaction::Commit), cut);
     assert_eq!(result.unwrap_err().kind, ErrorKind::OutcomeUnknown);
 }
+
+#[tokio::test]
+#[ignore = "necesita un servidor PostgreSQL"]
+async fn a_late_failure_is_not_taken_for_a_commit() {
+    let mut session = open().await;
+    session.transaction(Transaction::Begin).await.unwrap();
+    {
+        // Falla en la última fila, cuando ya nadie está leyendo.
+        let text = "select 1 / (200000 - n) from generate_series(1, 200000) n";
+        let mut stream = session.execute(request(text)).await.unwrap();
+        first_page(&mut *stream).await;
+    }
+    let error = session.transaction(Transaction::Commit).await.unwrap_err();
+    assert_eq!(error.session, SessionState::FailedTransaction);
+    let state = session.transaction(Transaction::Rollback).await;
+    assert_eq!(state, Ok(SessionState::Ready));
+}

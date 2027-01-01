@@ -88,6 +88,8 @@ impl Entry {
             Outcome::Done { duration, .. } => (Ending::Done, *duration),
             Outcome::Cancelled => (Ending::Cancelled, self.started.elapsed()),
             Outcome::Stopped(_) | Outcome::Failed(_) => (Ending::Failed, self.started.elapsed()),
+            // No es una consulta: no llega aquí.
+            Outcome::Ended(_) => return,
         };
         self.queue.send(move |store| {
             if let Some(number) = self.number.get() {

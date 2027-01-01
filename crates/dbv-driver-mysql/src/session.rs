@@ -100,7 +100,6 @@ impl MySession {
             capabilities: Capabilities {
                 transactions: Some(Transactions {
                     savepoints: true,
-                    transactional_ddl: false,
                     error_aborts: false,
                 }),
                 cancellation: Cancellation::OnServer,

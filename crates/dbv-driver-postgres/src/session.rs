@@ -72,7 +72,6 @@ impl PgSession {
             capabilities: Capabilities {
                 transactions: Some(Transactions {
                     savepoints: true,
-                    transactional_ddl: true,
                     error_aborts: true,
                 }),
                 cancellation: Cancellation::OnServer,
@@ -229,6 +228,14 @@ impl Session for PgSession {
                 Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
             };
             self.settle().await?;
+            // PostgreSQL la revertiría y diría que fue bien.
+            if command == Transaction::Commit && self.state() == SessionState::FailedTransaction {
+                return Err(DbError::new(
+                    ErrorKind::Server,
+                    "La transacción falló, así que no se puede confirmar. Solo queda revertirla.",
+                    SessionState::FailedTransaction,
+                ));
+            }
             let result = self.client.batch_execute(&text).await;
             let result = self.finish(result, &text).await;
             match result {

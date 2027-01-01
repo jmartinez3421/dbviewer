@@ -43,6 +43,7 @@ pub enum Profile {
 #[derive(Debug, Clone)]
 pub struct MockConnector {
     profile: Profile,
+    syntax: Syntax,
     latency: Duration,
     fail_at: Option<Stage>,
     tables: usize,
@@ -53,11 +54,18 @@ impl MockConnector {
     pub fn new(profile: Profile) -> Self {
         Self {
             profile,
+            syntax: Syntax::default(),
             latency: Duration::ZERO,
             fail_at: None,
             tables: 250,
             listings: usize::MAX,
         }
+    }
+
+    /// Lee los scripts como otro motor.
+    pub fn with_syntax(mut self, syntax: Syntax) -> Self {
+        self.syntax = syntax;
+        self
     }
 
     /// Espera antes de cada página y de cada orden.
@@ -109,7 +117,7 @@ impl Connector for MockConnector {
     }
 
     fn syntax(&self) -> Syntax {
-        Syntax::default()
+        self.syntax
     }
 
     fn preview(&self, _: &[String]) -> String {
@@ -152,7 +160,6 @@ fn capabilities(profile: Profile) -> Capabilities {
     Capabilities {
         transactions: relational.then_some(Transactions {
             savepoints: true,
-            transactional_ddl: true,
             error_aborts: true,
         }),
         cancellation: Cancellation::OnServer,
@@ -227,10 +234,8 @@ impl MockSession {
         }
         match (command, self.state) {
             (Transaction::Begin, Ready) => Ok(InTransaction),
-            // Confirmar una transacción fallida la revierte, como hacen motores reales.
-            (Transaction::Commit | Transaction::Rollback, InTransaction | FailedTransaction) => {
-                Ok(Ready)
-            }
+            (Transaction::Commit, InTransaction)
+            | (Transaction::Rollback, InTransaction | FailedTransaction) => Ok(Ready),
             (Transaction::Savepoint(_), InTransaction) => Ok(InTransaction),
             (Transaction::RollbackTo(_), InTransaction | FailedTransaction) => Ok(InTransaction),
             _ => Err(DbError::new(

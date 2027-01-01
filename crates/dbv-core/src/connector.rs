@@ -169,7 +169,8 @@ pub trait Session: Send {
         request: Request,
     ) -> BoxFuture<'a, DbResult<Box<dyn ResultStream + 'a>>>;
 
-    /// Devuelve el estado resultante.
+    /// Devuelve el estado resultante. Confirmar una transacción fallida es un error y
+    /// la deja como estaba.
     fn transaction(&mut self, command: Transaction) -> BoxFuture<'_, DbResult<SessionState>>;
 
     fn ping(&mut self) -> BoxFuture<'_, DbResult<()>>;

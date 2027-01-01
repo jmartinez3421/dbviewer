@@ -16,8 +16,6 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Transactions {
     pub savepoints: bool,
-    /// El DDL participa en la transacción en lugar de confirmarla.
-    pub transactional_ddl: bool,
     /// Un error obliga a revertir antes de seguir.
     pub error_aborts: bool,
 }
@@ -36,7 +34,7 @@ pub enum Level {
     Schema,
 }
 
-/// Reglas para leer un script y separar sus sentencias.
+/// Reglas para leer un script, separar sus sentencias y saber qué harían.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Syntax {
     /// `$$ … $$`, y textos `e'…'` con escapes.
@@ -53,6 +51,8 @@ pub struct Syntax {
     pub compound_bodies: bool,
     /// La orden `delimiter` cambia el separador.
     pub delimiter_command: bool,
+    /// Cambiar la estructura confirma la transacción abierta.
+    pub ddl_commits: bool,
 }
 
 impl Syntax {
@@ -64,6 +64,7 @@ impl Syntax {
         backslash_escapes: false,
         compound_bodies: false,
         delimiter_command: false,
+        ddl_commits: false,
     };
 
     pub const MYSQL: Self = Self {
@@ -74,5 +75,6 @@ impl Syntax {
         backslash_escapes: true,
         compound_bodies: true,
         delimiter_command: true,
+        ddl_commits: true,
     };
 }

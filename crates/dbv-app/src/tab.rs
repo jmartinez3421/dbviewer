@@ -6,7 +6,10 @@
 use std::{
     ops::Range,
     pin::pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,7 +17,7 @@ use dbv_core::{
     capabilities::Syntax,
     connector::{
         CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request, Session,
-        SessionState, StreamEvent, Target,
+        SessionState, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     results::{ResultSet, ResultStore, Status, StoreError},
@@ -37,6 +40,9 @@ const AHEAD: u64 = 1_000;
 /// Tiempo que se da al servidor para cancelar antes de cerrar la conexión.
 const GRACE: Duration = Duration::from_secs(5);
 
+const RECONNECTED: &str = "Es una conexión nueva: se perdieron las variables, las tablas \
+                           temporales y la transacción que hubiera en la anterior.";
+
 const MAX_NOTICES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +53,8 @@ pub enum Phase {
     /// Hay más filas, pero nadie las ha pedido todavía.
     Paused,
     Cancelling,
+    /// Se está cerrando la transacción. No se puede cancelar: no se sabría cómo acabó.
+    Ending(End),
     Finished(Outcome),
 }
 
@@ -62,6 +70,13 @@ impl Phase {
     }
 }
 
+/// Cómo se cierra una transacción.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Commit,
+    Rollback,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Done {
@@ -72,6 +87,7 @@ pub enum Outcome {
     /// Se dejó de leer por un límite propio. Las filas recibidas se conservan.
     Stopped(String),
     Failed(DbError),
+    Ended(End),
 }
 
 /// Estado visible de la pestaña. Copiarlo es barato: las filas se comparten.
@@ -87,8 +103,26 @@ pub struct Snapshot {
     pub session: Option<SessionState>,
 }
 
+impl Snapshot {
+    /// Hay una transacción sin cerrar, aunque haya fallado.
+    pub fn in_transaction(&self) -> bool {
+        matches!(
+            self.session,
+            Some(SessionState::InTransaction | SessionState::FailedTransaction)
+        )
+    }
+
+    /// La transacción se puede cerrar así ahora mismo.
+    pub fn can_end(&self, end: End) -> bool {
+        let failed = self.session == Some(SessionState::FailedTransaction);
+        self.phase.is_runnable() && self.in_transaction() && (end == End::Rollback || !failed)
+    }
+}
+
 /// Al descartarla se abandona la consulta y se cierra la sesión.
 pub struct Tab {
+    /// Cada sentencia va en una transacción, que hay que cerrar.
+    manual: AtomicBool,
     history: Option<History>,
     syntax: Syntax,
     jobs: mpsc::UnboundedSender<Job>,
@@ -113,9 +147,20 @@ struct Run {
 }
 
 struct Job {
-    entry: Option<Entry>,
     run: Run,
+    work: Work,
+}
+
+enum Work {
+    Script(Script),
+    End(End),
+}
+
+struct Script {
+    entry: Option<Entry>,
     statements: Vec<String>,
+    /// Abre una transacción si no la hay.
+    manual: bool,
 }
 
 impl Tab {
@@ -154,6 +199,7 @@ impl Tab {
         };
         runtime.spawn(worker.work(queue));
         Self {
+            manual: AtomicBool::new(false),
             history: None,
             syntax,
             jobs,
@@ -174,6 +220,48 @@ impl Tab {
         &self.syntax
     }
 
+    /// En modo manual, lo que se ejecute queda pendiente hasta llamar a [`Tab::end`].
+    /// Cambiar de modo no toca la transacción que ya estuviera abierta.
+    pub fn set_manual(&self, manual: bool) {
+        self.manual.store(manual, Ordering::Relaxed);
+    }
+
+    pub fn is_manual(&self) -> bool {
+        self.manual.load(Ordering::Relaxed)
+    }
+
+    /// Cierra la transacción abierta y conserva los resultados a la vista. Devuelve
+    /// `false`, sin hacer nada, si no la hay, si falló y se quiere confirmar o si hay
+    /// una sentencia en marcha.
+    pub fn end(&self, end: End) -> bool {
+        let mut current = self.current();
+        let previous = self.snapshot();
+        if !previous.can_end(end) {
+            return false;
+        }
+        self.replace(&mut current);
+        self.snapshot.send_modify(|snapshot| {
+            snapshot.execution = current.execution;
+            snapshot.phase = Phase::Ending(end);
+            snapshot.notices.clear();
+        });
+        let job = Job {
+            run: current.clone(),
+            work: Work::End(end),
+        };
+        self.jobs.send(job).is_ok()
+    }
+
+    /// Abandona lo que hubiera en marcha y prepara lo siguiente.
+    fn replace(&self, current: &mut Run) {
+        current.abandon.cancel();
+        *current = Run {
+            execution: ExecutionId(current.execution.0 + 1),
+            cancel: CancellationToken::new(),
+            abandon: CancellationToken::new(),
+        };
+    }
+
     /// Ejecuta una sentencia y descarta los resultados anteriores. Devuelve
     /// `false`, sin hacer nada, si hay otra en marcha.
     pub fn run(&self, text: &str) -> bool {
@@ -189,12 +277,7 @@ impl Tab {
         if !previous.phase.is_runnable() {
             return false;
         }
-        current.abandon.cancel();
-        *current = Run {
-            execution: ExecutionId(current.execution.0 + 1),
-            cancel: CancellationToken::new(),
-            abandon: CancellationToken::new(),
-        };
+        self.replace(&mut current);
         self.visible.send_replace(Visible::default());
         let connected = previous.session.is_some_and(|s| s != SessionState::Lost);
         self.snapshot.send_replace(Snapshot {
@@ -210,9 +293,12 @@ impl Tab {
             session: previous.session,
         });
         let job = Job {
-            entry: self.record(source, &statements),
             run: current.clone(),
-            statements,
+            work: Work::Script(Script {
+                entry: self.record(source, &statements),
+                statements,
+                manual: self.is_manual(),
+            }),
         };
         self.jobs.send(job).is_ok()
     }
@@ -309,17 +395,23 @@ struct Worker {
 impl Worker {
     async fn work(self, mut queue: mpsc::UnboundedReceiver<Job>) {
         let mut slot: Option<Box<dyn Session>> = None;
-        while let Some(mut job) = queue.recv().await {
-            if job.run.abandon.is_cancelled() {
+        while let Some(Job { run, work }) = queue.recv().await {
+            if run.abandon.is_cancelled() {
                 continue;
             }
-            let outcome = self.execute(&mut slot, &job).await;
-            // Si otra la sustituyó a media lectura, no se sabe cómo habría acabado.
-            if let Some(entry) = job.entry.take_if(|_| !job.run.abandon.is_cancelled()) {
-                entry.finish(&outcome);
-            }
+            let outcome = match work {
+                Work::End(end) => self.end(&mut slot, &run, end).await,
+                Work::Script(mut script) => {
+                    let outcome = self.execute(&mut slot, &run, &script).await;
+                    // Si otra la sustituyó a media lectura, no se sabe cómo habría acabado.
+                    if let Some(entry) = script.entry.take_if(|_| !run.abandon.is_cancelled()) {
+                        entry.finish(&outcome);
+                    }
+                    outcome
+                }
+            };
             let session = slot.as_ref().map(|session| session.state());
-            self.update(&job.run, |snapshot| {
+            self.update(&run, |snapshot| {
                 snapshot.phase = Phase::Finished(outcome);
                 snapshot.session = session.or(snapshot.session);
             });
@@ -349,9 +441,41 @@ impl Worker {
         });
     }
 
+    async fn end(&self, slot: &mut Option<Box<dyn Session>>, run: &Run, end: End) -> Outcome {
+        for set in &self.snapshot.borrow().results {
+            if matches!(set.view(0..0).status, Status::Paused | Status::Receiving) {
+                let reason = "Se dejó de leer al cerrar la transacción.";
+                set.set_status(Status::Partial(reason.into()));
+            }
+        }
+        let Some(mut session) = slot.take() else {
+            return Outcome::Failed(DbError::connection_lost());
+        };
+        let command = match end {
+            End::Commit => Transaction::Commit,
+            End::Rollback => Transaction::Rollback,
+        };
+        let ended = tokio::select! {
+            ended = session.transaction(command) => ended,
+            // La pestaña se cerró. Un servidor que no responde no debe retenerla.
+            () = async { run.abandon.cancelled().await; sleep(GRACE).await } => {
+                return Outcome::Cancelled;
+            }
+        };
+        *slot = Some(session);
+        match ended {
+            Ok(_) => Outcome::Ended(end),
+            Err(error) => Outcome::Failed(error),
+        }
+    }
+
     /// Deja en `slot` la sesión si se puede volver a usar.
-    async fn execute(&self, slot: &mut Option<Box<dyn Session>>, job: &Job) -> Outcome {
-        let run = &job.run;
+    async fn execute(
+        &self,
+        slot: &mut Option<Box<dyn Session>>,
+        run: &Run,
+        script: &Script,
+    ) -> Outcome {
         let usable = slot.take_if(|s| s.state() != SessionState::Lost);
         let mut session = match usable {
             Some(session) => session,
@@ -364,16 +488,23 @@ impl Worker {
                     opened = connect(&*self.connector, &self.target, &self.credentials) => opened,
                 };
                 match opened {
-                    Ok(session) => session,
+                    Ok(session) => {
+                        self.update(run, |snapshot| {
+                            if snapshot.session == Some(SessionState::Lost) {
+                                add_notice(snapshot, RECONNECTED.into());
+                            }
+                        });
+                        session
+                    }
                     Err(error) => return Outcome::Failed(error),
                 }
             }
         };
-        self.update(run, |snapshot| snapshot.session = Some(session.state()));
+        self.show_state(run, session.as_ref());
         self.enter(run, Phase::Running);
         let canceller = session.canceller();
         let outcome = {
-            let mut reading = pin!(self.read(session.as_mut(), job));
+            let mut reading = pin!(self.read(session.as_mut(), run, script));
             tokio::select! {
                 // Cancelar va antes que seguir leyendo: si no, podrían colarse páginas.
                 biased;
@@ -399,20 +530,26 @@ impl Worker {
         Outcome::Cancelled
     }
 
-    async fn read(&self, session: &mut dyn Session, job: &Job) -> Outcome {
+    async fn read(&self, session: &mut dyn Session, run: &Run, script: &Script) -> Outcome {
         let mut results = 0;
         let (mut total, mut elapsed) = (None, Duration::ZERO);
-        for (index, text) in job.statements.iter().enumerate() {
+        for (index, text) in script.statements.iter().enumerate() {
+            self.update(run, |snapshot| snapshot.statement = index);
+            if script.manual && session.state() == SessionState::Ready {
+                if let Err(error) = session.transaction(Transaction::Begin).await {
+                    return failure(error);
+                }
+                self.show_state(run, session);
+            }
             // Una cancelación pudo llegar tarde para la sentencia anterior.
-            if job.run.cancel.is_cancelled() {
+            if run.cancel.is_cancelled() {
                 return Outcome::Cancelled;
             }
-            self.update(&job.run, |snapshot| snapshot.statement = index);
-            let last = index + 1 == job.statements.len();
-            match self
-                .read_statement(session, job, text, &mut results, last)
-                .await
-            {
+            let last = index + 1 == script.statements.len();
+            let outcome = self.read_statement(session, run, text, &mut results, last);
+            let outcome = outcome.await;
+            self.show_state(run, session);
+            match outcome {
                 Outcome::Done { affected, duration } => {
                     total = affected.map(|n| n + total.unwrap_or(0)).or(total);
                     elapsed += duration;
@@ -426,20 +563,24 @@ impl Worker {
         }
     }
 
+    fn show_state(&self, run: &Run, session: &dyn Session) {
+        self.update(run, |snapshot| snapshot.session = Some(session.state()));
+    }
+
     async fn read_statement(
         &self,
         session: &mut dyn Session,
-        job: &Job,
+        run: &Run,
         text: &str,
         results: &mut usize,
         last: bool,
     ) -> Outcome {
         let mut current: Option<Arc<ResultSet>> = None;
-        let receiving = self.receive(session, &job.run, text, results, &mut current, last);
+        let receiving = self.receive(session, run, text, results, &mut current, last);
         let outcome = receiving.await;
         if let Some(set) = current {
             set.set_status(match &outcome {
-                Outcome::Done { .. } => Status::Complete,
+                Outcome::Done { .. } | Outcome::Ended(_) => Status::Complete,
                 Outcome::Cancelled => Status::Partial("Consulta cancelada.".into()),
                 Outcome::Stopped(reason) => Status::Partial(reason.clone()),
                 Outcome::Failed(error) => Status::Failed(error.clone()),

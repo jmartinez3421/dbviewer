@@ -6,9 +6,9 @@ use dbv_core::{
     profile::{Profile, SecretKind, StorageError},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, actions,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _,
@@ -43,6 +43,32 @@ enum Screen {
         workbench: Entity<Workbench>,
         _events: Subscription,
     },
+}
+
+actions!(shell, [Quit]);
+
+/// Atajo para salir de la aplicación.
+pub const QUIT_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-q"
+} else {
+    "ctrl-q"
+};
+
+/// Al cerrar la ventana o salir, pregunta antes si se perdería una transacción.
+pub fn guard(shell: &Entity<Shell>, window: &Window, cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(QUIT_KEYS, Quit, None)]);
+    let asked = shell.downgrade();
+    let may_close = move |cx: &mut App| {
+        let may_close = asked.update(cx, |shell, cx| shell.may_close(cx));
+        may_close.unwrap_or(true)
+    };
+    let quitting = may_close.clone();
+    window.on_window_should_close(cx, move |_, cx| may_close(cx));
+    cx.on_action(move |_: &Quit, cx| {
+        if quitting(cx) {
+            cx.quit();
+        }
+    });
 }
 
 pub struct Shell {
@@ -86,6 +112,15 @@ impl Shell {
                 cx.notify();
             });
         }));
+    }
+
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.screen {
+            Screen::Workbench { workbench, .. } => {
+                workbench.update(cx, |workbench, cx| workbench.may_close(cx))
+            }
+            _ => true,
+        }
     }
 
     fn edit(&mut self, profile: Option<Profile>, window: &mut Window, cx: &mut Context<Self>) {
@@ -161,7 +196,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let workbench = cx.new(|cx| Workbench::new(name, source, window, cx));
-        let events = cx.subscribe(&workbench, |shell, _, _: &Left, cx| shell.reload(cx));
+        let events = cx.subscribe_in(
+            &workbench,
+            window,
+            |shell, _, left, window, cx| match left {
+                Left::Connection => shell.reload(cx),
+                Left::Window => window.remove_window(),
+            },
+        );
         self.screen = Screen::Workbench {
             workbench,
             _events: events,
