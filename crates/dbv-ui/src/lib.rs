@@ -19,4 +19,5 @@ pub mod shell;
 pub mod style;
 pub mod themes;
 mod tree;
+pub mod update;
 pub mod workbench;

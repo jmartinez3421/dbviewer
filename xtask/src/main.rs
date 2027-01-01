@@ -1,8 +1,11 @@
 //! - `cargo xtask check-deps`: hace cumplir la dirección de dependencias de la arquitectura.
 //! - `cargo xtask package`: crea el instalador de la aplicación para este Mac.
 //! - `cargo xtask package --universal`: crea el que se publica, para cualquier Mac.
+//! - `cargo xtask sign`: firma el instalador creado, con la clave de `FERROQUERY_UPDATE_KEY`.
+//! - `cargo xtask update-key`: crea la clave con la que se firman las versiones.
 
 mod package;
+mod sign;
 
 use std::{collections::BTreeSet, process::ExitCode};
 
@@ -20,6 +23,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("dbv-driver-mock", &["dbv-core"]),
     ("dbv-storage", &["dbv-core"]),
+    ("dbv-update", &[]),
     ("dbv-app", &["dbv-core", "dbv-mql", "dbv-sql"]),
     (
         "dbv-ui",
@@ -33,6 +37,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "dbv-sql",
             "dbv-storage",
             "dbv-transport",
+            "dbv-update",
         ],
     ),
 ];
@@ -96,7 +101,9 @@ fn main() -> ExitCode {
         ["check-deps"] => check_deps(),
         ["package"] => package::run(false),
         ["package", "--universal"] => package::run(true),
-        _ => Err("Uso: cargo xtask check-deps | package [--universal]".into()),
+        ["sign"] => sign::run(),
+        ["update-key"] => sign::create_key(),
+        _ => Err("Uso: cargo xtask check-deps | package [--universal] | sign | update-key".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

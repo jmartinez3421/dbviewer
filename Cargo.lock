@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "dbv-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dbv-app",
  "dbv-core",
@@ -1974,6 +1974,7 @@ dependencies = [
  "dbv-sql",
  "dbv-storage",
  "dbv-transport",
+ "dbv-update",
  "directories",
  "gpui-kit",
  "lsp-types",
@@ -1983,6 +1984,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "dbv-update"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -11238,6 +11250,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "cargo_metadata",
+ "dbv-update",
 ]
 
 [[package]]

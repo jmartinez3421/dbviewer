@@ -8,7 +8,11 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 2. Ábrela. macOS avisará de que no puede comprobar quién la ha hecho, porque no lleva la firma de una cuenta de desarrollador de Apple. Cierra el aviso.
 3. Abre Ajustes del Sistema > Privacidad y seguridad, baja hasta Seguridad y pulsa «Abrir igualmente».
 
-- Para actualizarla, ciérrala, repite los pasos y acepta reemplazarla. Las conexiones, las contraseñas y los favoritos se conservan. La aplicación no avisa de que hay una versión nueva.
+- **Avisa de las versiones nuevas** al pie de la ventana. Las busca al abrirse y una vez al día, y también con Ferroquery > Buscar actualizaciones…
+- **«Actualizar»** descarga la versión nueva y comprueba que es auténtica y que funciona en tu Mac. Se instala con «Reiniciar ahora» o al salir. Si hay una transacción abierta o cambios sin aplicar, pregunta antes de reiniciar. Las conexiones, las contraseñas y los favoritos se conservan.
+- **Desde la 0.1.0**, que aún no se actualizaba sola, ciérrala, repite los pasos de arriba y acepta reemplazarla. Sirve también si una actualización falla.
+- Solo se actualiza si está en Aplicaciones o en otra carpeta que puedas cambiar, no desde el disco del instalador.
+- Para buscar versiones solo se conecta a GitHub, sin enviar nada sobre ti ni tus conexiones.
 - macOS puede pedir la contraseña del Mac la primera vez que una versión nueva lee cada contraseña guardada en el llavero. Con «Permitir siempre» no vuelve a pedirla hasta la siguiente versión.
 - También puede pedir permiso para acceder a la red local si el servidor está en ella.
 
