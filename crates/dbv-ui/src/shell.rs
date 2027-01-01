@@ -342,7 +342,7 @@ impl Shell {
         let actions = div().flex().flex_shrink_0().items_center().gap_2();
         if self.deleting == Some(index) {
             return actions
-                .child("¿Borrar también su contraseña?")
+                .child("¿Borrar también su contraseña y sus favoritos?")
                 .child(
                     Button::new("confirm-delete")
                         .danger()

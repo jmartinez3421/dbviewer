@@ -20,7 +20,8 @@ use dbv_core::{
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
 use crate::{
-    drafts::Drafts, explorer::Explorer, history::History, journal::Queue, panes::Panes, tab::Tab,
+    drafts::Drafts, explorer::Explorer, favorites::Favorites, history::History, journal::Queue,
+    panes::Panes, tab::Tab,
 };
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
@@ -81,6 +82,7 @@ pub struct Source {
     production: bool,
     history: History,
     drafts: Drafts,
+    favorites: Favorites,
     panes: Panes,
     restored: Result<(Vec<SavedTab>, usize), StorageError>,
     results: Arc<ResultStore>,
@@ -112,6 +114,11 @@ impl Source {
     /// Donde se guardan sus pestañas.
     pub fn drafts(&self) -> &Drafts {
         &self.drafts
+    }
+
+    /// Consultas guardadas con un nombre.
+    pub fn favorites(&self) -> &Favorites {
+        &self.favorites
     }
 
     /// Tamaño de los paneles.
@@ -262,6 +269,11 @@ impl Connections {
                         this.journal.clone(),
                         profile.id.clone(),
                         profile.history,
+                    ),
+                    favorites: Favorites::new(
+                        this.journal.clone(),
+                        profile.id.clone(),
+                        connector.syntax(),
                     ),
                     drafts: Drafts::new(this.journal.clone(), profile.id, connector.syntax()),
                     panes: Panes::new(this.journal.clone()),

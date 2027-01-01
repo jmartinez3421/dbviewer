@@ -53,6 +53,7 @@ mod tests {
             IconName::ListTree,
             IconName::Plus,
             IconName::RefreshCw,
+            IconName::Star,
             IconName::Table,
             IconName::Table2,
             IconName::Undo2,

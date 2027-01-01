@@ -184,6 +184,14 @@ impl Fixture<'_> {
         });
     }
 
+    /// Con el foco donde esté.
+    pub fn press(&mut self, key: &str) {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        });
+    }
+
     pub fn exists(&mut self, id: impl Into<gpui_kit::ElementId>) -> bool {
         self.update(|window, cx| {
             window.render_frame(cx);

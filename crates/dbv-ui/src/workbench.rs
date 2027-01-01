@@ -26,13 +26,14 @@ use gpui_kit::{
 
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
+    favorites::{self, FavoritesView, Opened, SaveBar, SaveBarEvent},
     history::{Chosen, HistoryView},
     panes::Pane,
     query::{EditorEvent, QueryView},
     themes,
 };
 
-actions!(workbench, [ReopenTab]);
+actions!(workbench, [ReopenTab, SaveFavorite]);
 
 const CONTEXT: &str = "Workbench";
 
@@ -43,12 +44,23 @@ pub const REOPEN_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-t"
 };
 
+/// Atajo para guardar la pestaña en favoritos.
+pub const FAVORITE_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-s"
+} else {
+    "ctrl-s"
+};
+
 /// Como mucho, lo que se puede perder si la aplicación termina de golpe.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT)),
+        KeyBinding::new(FAVORITE_KEYS, SaveFavorite, Some(CONTEXT)),
+    ]);
+    cx.bind_keys(favorites::keys());
 }
 
 /// Ya se puede dejar la conexión.
@@ -59,6 +71,9 @@ pub enum Left {
     /// Para cerrar la ventana.
     Window,
 }
+
+/// Título de una pestaña nueva.
+const UNTITLED: &str = "Consulta";
 
 const EXPLORER: Pane = Pane {
     name: "explorer",
@@ -86,14 +101,21 @@ struct Tab {
     _edits: Subscription,
 }
 
+/// Lista a la vista en lugar de la pestaña activa.
+enum Panel {
+    History(Entity<HistoryView>, #[allow(dead_code)] Subscription),
+    Favorites(Entity<FavoritesView>, #[allow(dead_code)] Subscription),
+}
+
 pub struct Workbench {
     name: SharedString,
     source: Source,
     explorer: Entity<ExplorerView>,
     tabs: Vec<Tab>,
     active: usize,
-    /// A la vista en lugar de la pestaña activa.
-    history: Option<(Entity<HistoryView>, Subscription)>,
+    panel: Option<Panel>,
+    /// Pregunta con qué nombre guardar la pestaña activa.
+    naming: Option<(Entity<SaveBar>, Subscription)>,
     /// Cierre que espera confirmación, porque revertiría una transacción.
     closing: Option<Closing>,
     /// Algo que se pidió desde el árbol y no se pudo hacer.
@@ -137,7 +159,8 @@ impl Workbench {
             explorer,
             tabs: Vec::new(),
             active: 0,
-            history: None,
+            panel: None,
+            naming: None,
             closing: None,
             failure: None,
             saving: None,
@@ -151,7 +174,7 @@ impl Workbench {
             Err(error) => (Vec::new(), 0, Some(SharedString::from(error.0.clone()))),
         };
         if restored.is_empty() {
-            bench.add("Consulta", "select 1", window, cx);
+            bench.add(UNTITLED, "select 1", window, cx);
         }
         for tab in restored {
             bench.restore(tab, window, cx);
@@ -211,7 +234,8 @@ impl Workbench {
             _edits: edits,
         });
         self.active = self.tabs.len() - 1;
-        self.history = None;
+        self.panel = None;
+        self.naming = None;
         self.closing = None;
         self.failure = None;
         cx.notify();
@@ -282,18 +306,73 @@ impl Workbench {
     }
 
     fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history = match self.history.take() {
-            Some(_) => None,
-            None => {
+        self.naming = None;
+        self.panel = match self.panel.take() {
+            Some(Panel::History(..)) => None,
+            _ => {
                 let history = self.source.history().clone();
                 let view = cx.new(|cx| HistoryView::new(history, window, cx));
                 let chosen = cx.subscribe_in(&view, window, |bench, _, chosen, window, cx| {
                     let Chosen(text) = chosen;
-                    bench.add("Consulta", text, window, cx);
+                    bench.add(UNTITLED, text, window, cx);
                 });
-                Some((view, chosen))
+                Some(Panel::History(view, chosen))
             }
         };
+        cx.notify();
+    }
+
+    fn toggle_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.panel = match self.panel.take() {
+            Some(Panel::Favorites(..)) => None,
+            _ => {
+                let favorites = self.source.favorites().clone();
+                let view = cx.new(|cx| FavoritesView::new(favorites, window, cx));
+                let opened = cx.subscribe_in(&view, window, |bench, _, opened, window, cx| {
+                    let Opened(favorite) = opened;
+                    bench.add(&favorite.name, &favorite.text, window, cx);
+                    bench.focus_editor(window, cx);
+                });
+                Some(Panel::Favorites(view, opened))
+            }
+        };
+        cx.notify();
+    }
+
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let editor = tab.query.read(cx).editor().clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
+    /// Pregunta el nombre para guardar la pestaña activa. Propone su título, que es
+    /// el del favorito si se abrió desde uno.
+    fn name_favorite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let title = match tab.title.as_ref() {
+            UNTITLED => "",
+            title => title,
+        };
+        let (favorites, query) = (self.source.favorites().clone(), tab.query.clone());
+        let bar = cx.new(|cx| SaveBar::new(favorites, title, query, window, cx));
+        let events = cx.subscribe_in(&bar, window, |bench, _, event, window, cx| {
+            bench.naming = None;
+            if let SaveBarEvent::Saved(name) = event
+                && let Some(tab) = bench.tabs.get_mut(bench.active)
+            {
+                tab.title = name.clone();
+                tab.unsaved = true;
+            }
+            bench.focus_editor(window, cx);
+            bench.save(cx);
+            cx.notify();
+        });
+        self.panel = None;
+        self.naming = Some((bar, events));
         cx.notify();
     }
 
@@ -368,7 +447,8 @@ impl Workbench {
                 };
                 let place = bench.tabs.iter().position(|tab| tab.query == stuck);
                 bench.active = place.unwrap_or(bench.active);
-                bench.history = None;
+                bench.panel = None;
+                bench.naming = None;
                 let message = "No se ha cerrado nada: esta transacción no se pudo confirmar.";
                 bench.failure = Some(message.into());
                 cx.notify();
@@ -389,7 +469,8 @@ impl Workbench {
             self.closing = Some(closing);
             if let Closing::Tab(index) = closing {
                 self.active = index;
-                self.history = None;
+                self.panel = None;
+                self.naming = None;
             }
             cx.notify();
             return;
@@ -397,6 +478,7 @@ impl Workbench {
         self.closing = None;
         match closing {
             Closing::Tab(index) if index < self.tabs.len() => {
+                self.naming = None;
                 // Lo último que se escribió también se podrá recuperar.
                 self.save(cx);
                 let closed = self.tabs.remove(index);
@@ -406,7 +488,7 @@ impl Workbench {
                     self.active = self.active.saturating_sub(1);
                 }
                 if self.tabs.is_empty() {
-                    self.add("Consulta", "", window, cx);
+                    self.add(UNTITLED, "", window, cx);
                 }
             }
             Closing::Tab(_) => {}
@@ -515,7 +597,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let active = index == self.active && self.history.is_none();
+                let active = index == self.active && self.panel.is_none();
                 div()
                     .id(("tab", index))
                     .role(Role::Tab)
@@ -538,7 +620,8 @@ impl Workbench {
                     .when(!active, |tab| tab.text_color(muted))
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
-                        bench.history = None;
+                        bench.panel = None;
+                        bench.naming = None;
                         bench.closing = None;
                         bench.failure = None;
                         cx.notify();
@@ -563,7 +646,7 @@ impl Workbench {
                     .icon(IconName::Plus)
                     .tooltip("Nueva consulta")
                     .on_click(cx.listener(|bench, _, window, cx| {
-                        bench.add("Consulta", "", window, cx);
+                        bench.add(UNTITLED, "", window, cx);
                     })),
             )
             .child(
@@ -576,11 +659,31 @@ impl Workbench {
             )
             .child(div().flex_1())
             .child(
+                Button::new("save-favorite")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Star)
+                    .tooltip("Guardar esta consulta en favoritos")
+                    .on_click(cx.listener(|bench, _, window, cx| {
+                        bench.name_favorite(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("favorites")
+                    .ghost()
+                    .small()
+                    .label("Favoritos")
+                    .selected(matches!(self.panel, Some(Panel::Favorites(..))))
+                    .on_click(cx.listener(|bench, _, window, cx| {
+                        bench.toggle_favorites(window, cx);
+                    })),
+            )
+            .child(
                 Button::new("history")
                     .ghost()
                     .small()
                     .label("Historial")
-                    .selected(self.history.is_some())
+                    .selected(matches!(self.panel, Some(Panel::History(..))))
                     .on_click(cx.listener(|bench, _, window, cx| {
                         bench.toggle_history(window, cx);
                     })),
@@ -609,8 +712,9 @@ pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyEle
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
-        let content = match &self.history {
-            Some((history, _)) => Some(history.clone().into_any_element()),
+        let content = match &self.panel {
+            Some(Panel::History(view, _)) => Some(view.clone().into_any_element()),
+            Some(Panel::Favorites(view, _)) => Some(view.clone().into_any_element()),
             None => {
                 let tab = self.tabs.get(self.active);
                 tab.map(|tab| tab.query.clone().into_any_element())
@@ -620,6 +724,9 @@ impl Render for Workbench {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|bench, _: &ReopenTab, window, cx| bench.reopen(window, cx)))
+            .on_action(cx.listener(|bench, _: &SaveFavorite, window, cx| {
+                bench.name_favorite(window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -648,6 +755,7 @@ impl Render for Workbench {
                                     .flex()
                                     .flex_col()
                                     .child(self.render_tabs(cx))
+                                    .children(self.naming.as_ref().map(|(bar, _)| bar.clone()))
                                     .child(div().flex_1().min_h_0().children(content)),
                             ),
                         ),

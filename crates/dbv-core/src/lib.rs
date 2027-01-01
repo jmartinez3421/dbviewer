@@ -8,6 +8,7 @@ pub mod connector;
 pub mod edit;
 pub mod error;
 pub mod export;
+pub mod favorites;
 pub mod history;
 pub mod page;
 pub mod panes;

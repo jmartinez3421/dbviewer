@@ -9,6 +9,7 @@ pub mod drafts;
 pub mod edit;
 pub mod explorer;
 pub mod export;
+pub mod favorites;
 pub mod history;
 mod journal;
 pub mod panes;
