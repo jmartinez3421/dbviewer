@@ -11,3 +11,7 @@ workspace = true
 
 [dependencies]
 dbv-core.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+tempfile.workspace = true

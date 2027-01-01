@@ -1,9 +1,11 @@
 //! Páginas de resultados inmutables, guardadas por columnas.
 
+use serde::{Deserialize, Serialize};
+
 use crate::value::Value;
 
 /// Bloque inmutable de filas consecutivas de un conjunto de resultados.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     first_row: u64,
     rows: usize,
@@ -102,7 +104,7 @@ impl PageBuilder {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct PageColumn {
     nulls: Bitmap,
     data: ColumnData,
@@ -110,7 +112,7 @@ struct PageColumn {
 
 /// Una columna empieza vacía, adopta el tipo de su primer valor no nulo y pasa a
 /// `Mixed` si llega otro distinto, algo normal en bases de datos de documentos.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 enum ColumnData {
     #[default]
     Empty,
@@ -242,7 +244,7 @@ impl From<ValueRef<'_>> for Value {
 }
 
 /// Textos contiguos en un solo bloque, con el final de cada uno.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Strings {
     text: String,
     ends: Vec<usize>,
@@ -267,7 +269,7 @@ impl Strings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Bitmap {
     words: Vec<u64>,
     len: usize,

@@ -1,8 +1,10 @@
 //! Valores independientes del motor.
 
+use serde::{Deserialize, Serialize};
+
 /// Un valor con propietario. Los decimales y los tipos desconocidos viajan como
 /// texto exacto: nunca se convierten a coma flotante.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -34,7 +36,7 @@ pub enum Value {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TemporalKind {
     Date,
     Time,
