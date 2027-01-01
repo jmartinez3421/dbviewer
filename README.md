@@ -8,7 +8,7 @@
 
 Explora, consulta y edita PostgreSQL, MySQL y MongoDB desde la misma ventana.
 
-<a href="https://github.com/jmartinez3421/dbviewer/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
+<a href="https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
 Versión 0.2.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
 
@@ -81,7 +81,7 @@ El detalle de cada función está en el [manual](docs/manual.md).
 
 ## Instalar
 
-1. **[Descarga Ferroquery.dmg](https://github.com/jmartinez3421/dbviewer/releases/latest/download/Ferroquery.dmg)**, ábrelo y arrastra Ferroquery a Aplicaciones.
+1. **[Descarga Ferroquery.dmg](https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg)**, ábrelo y arrastra Ferroquery a Aplicaciones.
 2. **Ábrela.** macOS la bloqueará la primera vez, porque no lleva la firma de una cuenta de desarrollador de Apple. Cierra el aviso.
 3. **Dale permiso** en Ajustes del Sistema > Privacidad y seguridad, con el botón «Abrir igualmente».
 
@@ -105,7 +105,7 @@ La primera versión instalable.
 - Favoritos, y funciones, procedimientos y disparadores en el explorador.
 - Modo oscuro y aspecto nuevo en toda la aplicación.
 
-Todas las versiones están en [Releases](https://github.com/jmartinez3421/dbviewer/releases).
+Todas las versiones están en [Releases](https://github.com/jmartinez3421/ferroquery/releases).
 
 ## Lo que todavía no hace
 
