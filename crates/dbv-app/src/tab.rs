@@ -331,13 +331,15 @@ impl Worker {
         let outcome = {
             let mut reading = pin!(self.read(session.as_mut(), job));
             tokio::select! {
+                // Cancelar va antes que seguir leyendo: si no, podrían colarse páginas.
                 biased;
-                outcome = &mut reading => Some(outcome),
                 () = run.abandon.cancelled() => Some(Outcome::Cancelled),
                 () = run.cancel.cancelled() => tokio::select! {
-                    outcome = &mut reading => Some(outcome),
+                    biased;
                     _ = timeout(GRACE, stop(&*canceller, run.execution)) => None,
+                    outcome = &mut reading => Some(outcome),
                 },
+                outcome = &mut reading => Some(outcome),
             }
         };
         if let Some(outcome) = outcome {

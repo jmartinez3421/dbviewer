@@ -208,8 +208,7 @@ async fn cancelling_a_paused_read_keeps_its_rows() {
     f.tab.cancel();
     let (snapshot, outcome) = f.finished().await;
     assert_eq!(outcome, Outcome::Cancelled);
-    // Puede quedar alguna página ya enviada.
-    assert!((rows..rows + 1_000).contains(&window(&snapshot).total_rows));
+    assert_eq!(window(&snapshot).total_rows, rows);
     assert!(matches!(window(&snapshot).status, Status::Partial(_)));
 }
 
