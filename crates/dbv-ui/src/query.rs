@@ -1,17 +1,19 @@
 //! Editor, botones, tabla de resultados y estado de una pestaña.
 
-use std::{ops::Range, rc::Rc};
+use std::{env, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 use dbv_app::{
     complete::Completer,
+    export::{self, Export, Format as FileFormat, Progress},
     tab::{End, Outcome, Phase, Snapshot, Tab},
 };
-use dbv_core::{capabilities::Syntax, connector::SessionState};
+use dbv_core::{capabilities::Syntax, connector::SessionState, export::Output};
 use dbv_sql::{
     effect::{Danger, commits_silently, danger},
     format::format,
     split,
 };
+use dbv_storage::export::ExportFile;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -107,6 +109,15 @@ struct Pending {
     question: SharedString,
 }
 
+/// Último resultado que se llevó a un archivo.
+struct Exporting {
+    path: PathBuf,
+    progress: Progress,
+    /// Al descartarla se abandona.
+    export: Option<Export>,
+    _changes: Task<()>,
+}
+
 /// Cambios en el editor.
 pub enum EditorEvent {
     Edited,
@@ -132,6 +143,10 @@ pub struct QueryView {
     /// Hay que confirmar lo más destructivo.
     production: bool,
     pending: Option<Pending>,
+    exporting: Option<Exporting>,
+    /// Espera a que se elija el archivo.
+    choosing: Option<Task<()>>,
+    failure: Option<SharedString>,
     _changes: Task<()>,
     _edits: Subscription,
 }
@@ -174,6 +189,9 @@ impl QueryView {
             formatting: None,
             production: false,
             pending: None,
+            exporting: None,
+            choosing: None,
+            failure: None,
             _changes: listen,
             _edits: edits,
         }
@@ -329,6 +347,81 @@ impl QueryView {
         }
     }
 
+    /// Pregunta dónde guardar el resultado que se ve.
+    fn export(&mut self, format: FileFormat, cx: &mut Context<Self>) {
+        let Some(chosen) = self.snapshot.results.get(self.shown).cloned() else {
+            return;
+        };
+        let home = env::home_dir().unwrap_or_default();
+        let name = format!("resultado.{}", format.extension());
+        let path = cx.prompt_for_new_path(&home, Some(&name));
+        self.failure = None;
+        self.choosing = Some(cx.spawn(async move |view, cx| {
+            let path = path.await;
+            let _ = view.update(cx, |view, cx| {
+                view.choosing = None;
+                match path {
+                    Ok(Ok(Some(path))) => {
+                        // Con el diálogo abierto se pudo ejecutar otra cosa.
+                        let mut results = view.snapshot.results.iter();
+                        let index = results.position(|set| Arc::ptr_eq(set, &chosen));
+                        let started = index.is_some_and(|i| view.write(i, format, path, cx));
+                        if !started {
+                            let note = "No se ha exportado: el resultado ya no está a la vista.";
+                            view.failure = Some(note.into());
+                        }
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(error)) => {
+                        let note = format!("No se pudo elegir el archivo: {error}");
+                        view.failure = Some(note.into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn write(
+        &mut self,
+        result: usize,
+        format: FileFormat,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = path.clone();
+        let open = move || Ok(Box::new(ExportFile::create(&target)?) as Box<dyn Output>);
+        let Some(export) = self.tab.export(result, format, open) else {
+            return false;
+        };
+        let mut changes = export.progress();
+        let listen = cx.spawn(async move |view, cx| {
+            loop {
+                let progress = changes.borrow_and_update().clone();
+                let ended = progress.end.is_some();
+                let shown = view.update(cx, |view, cx| {
+                    if let Some(exporting) = &mut view.exporting {
+                        exporting.progress = progress;
+                        if ended {
+                            exporting.export = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                if ended || shown.is_err() || changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.exporting = Some(Exporting {
+            path,
+            progress: Progress::default(),
+            export: Some(export),
+            _changes: listen,
+        });
+        true
+    }
+
     fn show(&mut self, result: usize, cx: &mut Context<Self>) {
         self.shown = result;
         self.sync(cx);
@@ -405,6 +498,19 @@ impl QueryView {
                 join(&message, &received)
             }
         }
+    }
+}
+
+fn describe(exporting: &Exporting) -> String {
+    let rows = count(exporting.progress.rows, "fila", "filas");
+    let path = exporting.path.display();
+    match &exporting.progress.end {
+        None => format!("Exportando… {rows}"),
+        Some(export::End::Done { missing: None }) => format!("Exportado a {path}: {rows}."),
+        Some(export::End::Done {
+            missing: Some(reason),
+        }) => format!("Exportado incompleto a {path}: {rows}. {reason}"),
+        Some(export::End::Failed(reason)) => reason.clone(),
     }
 }
 
@@ -525,6 +631,43 @@ impl QueryView {
         )
     }
 
+    /// Avance o final de la última exportación.
+    fn render_export(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let exporting = self.exporting.as_ref();
+        let text = exporting.map(describe).map(SharedString::from);
+        let text = self.failure.clone().or(text)?;
+        let running = exporting.is_some_and(|exporting| exporting.export.is_some());
+        let stop = if running { "Cancelar" } else { "Cerrar" };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .text_sm()
+                .child(
+                    div()
+                        .id("export")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .test_support()
+                        .min_w_0()
+                        .child(text),
+                )
+                .child(
+                    Button::new("close-export")
+                        .ghost()
+                        .xsmall()
+                        .label(stop)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.exporting = None;
+                            view.failure = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     /// Un botón por resultado, si hay varios.
     fn render_results(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let count = self.snapshot.results.len();
@@ -555,6 +698,7 @@ impl Render for QueryView {
         let failed = matches!(phase, Phase::Finished(Outcome::Failed(_)));
         let (runnable, cancellable) = (phase.is_runnable(), phase.is_cancellable());
         let status = SharedString::from(self.status());
+        let exportable = self.snapshot.results.get(self.shown).is_some();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
         let (session, session_color) = match self.snapshot.session {
@@ -657,6 +801,7 @@ impl Render for QueryView {
                     .text_color(muted)
                     .child(note)
             }))
+            .children(self.render_export(cx))
             .children(self.snapshot.notices.iter().take(3).map(|notice| {
                 let notice = SharedString::from(notice.clone());
                 div().px_2().text_sm().text_color(muted).child(notice)
@@ -680,6 +825,22 @@ impl Render for QueryView {
                             .when(failed, |status| status.text_color(danger))
                             .child(status),
                     )
+                    .children(exportable.then(|| {
+                        let export = |id: &'static str, label, format| {
+                            Button::new(id)
+                                .ghost()
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.export(format, cx);
+                                }))
+                        };
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .child(export("export-csv", "Exportar CSV", FileFormat::Csv))
+                            .child(export("export-json", "Exportar JSON", FileFormat::Json))
+                    }))
                     .child(
                         div()
                             .id("session")

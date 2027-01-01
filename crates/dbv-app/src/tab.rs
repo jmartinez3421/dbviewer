@@ -4,6 +4,7 @@
 //! [`Snapshot`]. Una tarea en segundo plano es la única dueña de la sesión.
 
 use std::{
+    io,
     ops::Range,
     pin::pin,
     sync::{
@@ -20,6 +21,7 @@ use dbv_core::{
         SessionState, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
+    export::Output,
     results::{ResultSet, ResultStore, Status, StoreError},
 };
 use dbv_sql::secret::defines_secret;
@@ -31,8 +33,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::connections::connect;
-use crate::history::{Entry, History};
+use crate::{
+    connections::connect,
+    export::{Export, Format},
+    history::{Entry, History},
+};
 
 /// Filas que se leen por delante de la última visible.
 const AHEAD: u64 = 1_000;
@@ -125,6 +130,7 @@ pub struct Tab {
     manual: AtomicBool,
     history: Option<History>,
     syntax: Syntax,
+    runtime: Handle,
     jobs: mpsc::UnboundedSender<Job>,
     current: Mutex<Run>,
     visible: watch::Sender<Visible>,
@@ -136,6 +142,24 @@ pub struct Tab {
 struct Visible {
     result: usize,
     rows: Range<u64>,
+    /// Exportaciones que necesitan el resultado entero.
+    all: usize,
+}
+
+/// Mientras exista, el resultado se lee sin esperar a que se muestre.
+struct ReadAll(watch::Sender<Visible>);
+
+impl ReadAll {
+    fn start(visible: &watch::Sender<Visible>) -> Self {
+        visible.send_modify(|visible| visible.all += 1);
+        Self(visible.clone())
+    }
+}
+
+impl Drop for ReadAll {
+    fn drop(&mut self) {
+        self.0.send_modify(|visible| visible.all -= 1);
+    }
 }
 
 #[derive(Clone)]
@@ -202,6 +226,7 @@ impl Tab {
             manual: AtomicBool::new(false),
             history: None,
             syntax,
+            runtime: runtime.clone(),
             jobs,
             current: Mutex::new(run),
             visible,
@@ -278,7 +303,7 @@ impl Tab {
             return false;
         }
         self.replace(&mut current);
-        self.visible.send_replace(Visible::default());
+        self.show(0, 0..0);
         let connected = previous.session.is_some_and(|s| s != SessionState::Lost);
         self.snapshot.send_replace(Snapshot {
             execution: current.execution,
@@ -327,7 +352,26 @@ impl Tab {
     /// Indica qué filas se ven: se leen del servidor si aún no han llegado y se
     /// traen de disco si no están en memoria.
     pub fn show(&self, result: usize, rows: Range<u64>) {
-        self.visible.send_replace(Visible { result, rows });
+        self.visible.send_modify(|visible| {
+            visible.result = result;
+            visible.rows = rows;
+        });
+    }
+
+    /// Escribe un resultado en el archivo que cree `open`. Si aún no se ha leído
+    /// entero, lo lee. `None` si no existe ese resultado.
+    pub fn export(
+        &self,
+        result: usize,
+        format: Format,
+        open: impl FnOnce() -> io::Result<Box<dyn Output>> + Send + 'static,
+    ) -> Option<Export> {
+        let set = self.snapshot.borrow().results.get(result).cloned()?;
+        let unread = matches!(set.view(0..0).status, Status::Receiving | Status::Paused);
+        let reading = unread.then(|| ReadAll::start(&self.visible));
+        let changes = self.snapshot.subscribe();
+        let export = Export::start(&self.runtime, set, changes, format, open, reading);
+        Some(export)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -354,7 +398,7 @@ impl Drop for Tab {
 /// un desplazamiento rápido no acumula lecturas.
 async fn bring_visible(mut visible: watch::Receiver<Visible>, snapshot: watch::Sender<Snapshot>) {
     while visible.changed().await.is_ok() {
-        let Visible { result, rows } = visible.borrow_and_update().clone();
+        let Visible { result, rows, .. } = visible.borrow_and_update().clone();
         let set = snapshot.borrow().results.get(result).cloned();
         let Some(set) = set else { continue };
         let missing = set.view(rows).missing;
@@ -660,7 +704,7 @@ impl Worker {
             } else {
                 0
             };
-            end.saturating_add(AHEAD) > rows
+            visible.all > 0 || end.saturating_add(AHEAD) > rows
         };
         let mut visible = self.visible.clone();
         if wanted(&visible.borrow()) || run.cancel.is_cancelled() {

@@ -4,6 +4,7 @@ pub mod complete;
 pub mod connections;
 pub mod drafts;
 pub mod explorer;
+pub mod export;
 pub mod history;
 mod journal;
 pub mod tab;

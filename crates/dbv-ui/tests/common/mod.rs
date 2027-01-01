@@ -4,6 +4,7 @@
 #![allow(dead_code, reason = "cada archivo de pruebas usa una parte")]
 
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -112,6 +113,14 @@ impl Fixture<'_> {
     /// Cierra la ventana como lo haría el usuario. Devuelve `false` si no se cerró.
     pub fn close_window(&mut self) -> bool {
         VisualTestContext::from_window(self.window, self.cx).simulate_close()
+    }
+
+    /// Responde al diálogo que pregunta dónde guardar.
+    pub fn choose_path(&mut self, path: &Path) {
+        let path = path.to_owned();
+        self.cx
+            .simulate_new_path_selection(move |_| Some(path.clone()));
+        self.cx.run_until_parked();
     }
 
     pub fn is_open(&mut self) -> bool {
