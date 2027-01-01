@@ -82,6 +82,8 @@ pub fn danger(text: &str, syntax: &Syntax) -> Option<Danger> {
         "drop" => return Some(Danger::Drops),
         "truncate" => return Some(Danger::Truncates),
         "alter" if all.any(|word| word == "drop") => return Some(Danger::Drops),
+        // Solo `explain analyze` ejecuta la sentencia.
+        "explain" if !all.take(5).any(|word| word == "analyze") => return None,
         "update" | "delete" | "with" | "explain" | "select" | "insert" => {}
         _ => return None,
     }
@@ -165,6 +167,7 @@ mod tests {
             "insert into t values (1) on conflict (id) do update set a = 1",
             "select \"delete\" from t",
             "alter table t add a int",
+            "explain delete from t",
             "create table t (id int references u on delete cascade)",
             "grant update on t to ana",
         ] {

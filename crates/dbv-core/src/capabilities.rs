@@ -53,6 +53,9 @@ pub struct Syntax {
     pub delimiter_command: bool,
     /// Cambiar la estructura confirma la transacción abierta.
     pub ddl_commits: bool,
+    /// Lo que se antepone a una sentencia para ver su plan sin ejecutarla. Vacío si no se
+    /// puede.
+    pub explain: &'static str,
 }
 
 impl Syntax {
@@ -65,6 +68,7 @@ impl Syntax {
         compound_bodies: false,
         delimiter_command: false,
         ddl_commits: false,
+        explain: "explain ",
     };
 
     pub const MYSQL: Self = Self {
@@ -76,5 +80,6 @@ impl Syntax {
         compound_bodies: true,
         delimiter_command: true,
         ddl_commits: true,
+        explain: "explain format=tree ",
     };
 }

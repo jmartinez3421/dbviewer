@@ -328,3 +328,28 @@ fn filtering_says_over_which_rows(cx: &mut TestAppContext) {
     f.wait_status("30 filas");
     f.wait("todas", |f| f.shows("fila 1") && !f.exists("scope"));
 }
+
+#[gpui_kit::test]
+fn the_plan_is_read_as_text(cx: &mut TestAppContext) {
+    let mut f = common::open(cx, |runtime, window, cx| {
+        // El motor simulado no tiene planes: hace de ellos lo que sale de «rows».
+        let syntax = Syntax {
+            explain: "rows ",
+            ..Syntax::default()
+        };
+        let connector = MockConnector::new(Profile::Document).with_syntax(syntax);
+        let tab = tab_of(connector, runtime, Limits::default());
+        cx.new(|cx| QueryView::new(tab, "", window, cx))
+    });
+    f.write("editor", "nada;\n3");
+    f.click("explain");
+    f.wait("el plan", |f| f.shows("Plan"));
+    assert!(f.status().contains("3 filas"));
+    f.write("editor", "nada;\nmal");
+    f.update(|window, cx| window.press(query::EXPLAIN_KEYS, cx));
+    f.wait_status("Línea 2: Orden desconocida.");
+    f.write("editor", "rows 2");
+    f.click("run");
+    f.wait_status("2 filas");
+    assert!(!f.shows("Plan"));
+}

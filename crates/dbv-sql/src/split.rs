@@ -64,6 +64,13 @@ pub fn at(statements: &[Range<usize>], cursor: usize) -> Option<usize> {
     (!statements.is_empty()).then(|| count.saturating_sub(1))
 }
 
+/// Indica si una sentencia empieza por esa palabra, sin contar los comentarios.
+pub fn statement_is(statement: &str, word: &str, syntax: &Syntax) -> bool {
+    let mut tokens =
+        tokens(statement, syntax).skip_while(|(token, _)| matches!(token, Token::Space));
+    matches!(tokens.next(), Some((Token::Word(first), _)) if first.eq_ignore_ascii_case(word))
+}
+
 /// Palabras de un texto, sin las de comentarios ni las entrecomilladas.
 pub(crate) fn words<'a>(text: &'a str, syntax: &'a Syntax) -> impl Iterator<Item = &'a str> {
     tokens(text, syntax).filter_map(|(token, _)| match token {

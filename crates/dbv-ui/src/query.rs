@@ -5,7 +5,7 @@ use std::{env, mem, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::Duration
 use dbv_app::{
     arrange::{Arranged, Arrangement},
     complete::Completer,
-    export::{self, Export, Format as FileFormat, Progress},
+    export::{self, Export, Format as FileFormat, Progress, full_text},
     tab::{End, Outcome, Phase, ReadAll, Snapshot, Tab},
 };
 use dbv_core::{
@@ -14,6 +14,7 @@ use dbv_core::{
     export::Output,
     results::{Cell, Status},
 };
+use dbv_sql::split::statement_is;
 use dbv_sql::{
     effect::{Danger, commits_silently, danger},
     format::format,
@@ -43,7 +44,7 @@ use crate::{
     inspect::{self, Inspector},
 };
 
-actions!(query, [Format, Run, RunAll]);
+actions!(query, [Explain, Format, Run, RunAll]);
 
 const CONTEXT: &str = "Query";
 
@@ -71,6 +72,13 @@ pub const FORMAT_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-f"
 };
 
+/// Atajo para ver el plan.
+pub const EXPLAIN_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-e"
+} else {
+    "ctrl-shift-e"
+};
+
 /// Atajo para pedir sugerencias sin escribir nada.
 pub const SUGGEST_KEYS: &str = "ctrl-space";
 
@@ -82,6 +90,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(RUN_KEYS, Run, Some("Query > Input")),
         KeyBinding::new(SUGGEST_KEYS, ShowCompletions, Some("Query > Input")),
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some(CONTEXT)),
+        KeyBinding::new(EXPLAIN_KEYS, Explain, Some(CONTEXT)),
+        KeyBinding::new(EXPLAIN_KEYS, Explain, Some("Query > Input")),
         KeyBinding::new(FORMAT_KEYS, Format, Some(CONTEXT)),
         KeyBinding::new(FORMAT_KEYS, Format, Some("Query > Input")),
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some("Query > Input")),
@@ -93,6 +103,8 @@ pub fn init(cx: &mut App) {
 struct Script {
     text: SharedString,
     statements: Vec<Range<usize>>,
+    /// Su resultado es un plan, que se lee como texto.
+    plan: bool,
 }
 
 impl Script {
@@ -131,6 +143,14 @@ struct Exporting {
     /// Al descartarla se abandona.
     export: Option<Export>,
     _changes: Task<()>,
+}
+
+fn script(text: SharedString, statements: Vec<Range<usize>>) -> Script {
+    Script {
+        text,
+        statements,
+        plan: false,
+    }
 }
 
 /// Cambios en el editor.
@@ -173,6 +193,7 @@ pub struct QueryView {
     arranging: Option<Task<()>>,
     /// Se está leyendo lo que quedaba.
     reading: Option<ReadAll>,
+    plan: Option<Entity<EditorState>>,
     _filtered: Subscription,
     _edits: Subscription,
     _selection: Subscription,
@@ -225,6 +246,7 @@ impl QueryView {
                         view.filter
                             .update(cx, |filter, cx| filter.set_value("", window, cx));
                     }
+                    view.show_plan(window, cx);
                     if view.awaiting {
                         view.inspect(window, cx);
                     }
@@ -256,6 +278,7 @@ impl QueryView {
             forget_filter: false,
             arranging: None,
             reading: None,
+            plan: None,
             _filtered: filtered,
             _edits: edits,
             _selection: selection,
@@ -421,7 +444,52 @@ impl QueryView {
                 (chosen.clone(), vec![chosen])
             }
         };
-        self.ask(source, Script { text, statements }, cx);
+        self.ask(source, script(text, statements), cx);
+    }
+
+    /// Pide el plan de la sentencia del cursor, sin ejecutarla.
+    pub fn explain(&mut self, cx: &mut Context<Self>) {
+        let (syntax, editor) = (self.tab.syntax(), self.editor.read(cx));
+        let text = editor.value();
+        let all = split::statements(&text, syntax);
+        let chosen = split::at(&all, editor.cursor()).map(|index| all[index].clone());
+        let Some(chosen) = chosen.filter(|_| !syntax.explain.is_empty()) else {
+            return;
+        };
+        let asked = statement_is(&text[chosen.clone()], "explain", syntax);
+        let prefix = if asked { "" } else { syntax.explain };
+        // Se añade en su sitio para que las líneas de los errores sigan siendo las mismas.
+        let text = [&text[..chosen.start], prefix, &text[chosen.start..]].concat();
+        let range = chosen.start..chosen.end + prefix.len();
+        let script = Script {
+            text: text.into(),
+            statements: vec![range.clone()],
+            plan: true,
+        };
+        self.ask(range, script, cx);
+    }
+
+    /// Al terminar, reúne las líneas del plan.
+    fn show_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let done = matches!(self.snapshot.phase, Phase::Finished(Outcome::Done { .. }));
+        if !self.script.plan || !done || self.plan.is_some() {
+            return;
+        }
+        // Con varias columnas se entiende mejor como tabla.
+        let result = self.snapshot.results.first();
+        let Some(set) = result.filter(|set| set.columns().len() == 1) else {
+            return;
+        };
+        let window_of_rows = set.view(0..u64::MAX);
+        let lines = window_of_rows
+            .rows()
+            .map(|row| match window_of_rows.get(row, 0) {
+                Some(Cell::Loaded(value)) => full_text(value).unwrap_or_default(),
+                _ => "…".into(),
+            });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        self.plan = Some(cx.new(|cx| EditorState::new(window, cx).default_value(text)));
+        cx.notify();
     }
 
     /// Da formato a lo seleccionado o a todo el texto. Se puede deshacer.
@@ -464,7 +532,7 @@ impl QueryView {
     fn run_all(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         let statements = split::statements(&text, self.tab.syntax());
-        self.ask(0..text.len(), Script { text, statements }, cx);
+        self.ask(0..text.len(), script(text, statements), cx);
     }
 
     /// Ejecuta, salvo que antes haya algo que confirmar. `source` es la parte del texto
@@ -498,6 +566,7 @@ impl QueryView {
 
     fn start(&mut self, source: Range<usize>, script: Script, cx: &mut Context<Self>) {
         self.pending = None;
+        self.plan = None;
         let statements: Vec<_> = script.texts().map(str::to_owned).collect();
         if !statements.is_empty() && self.tab.run_script(&script.text[source], statements) {
             self.script = script;
@@ -856,6 +925,9 @@ impl QueryView {
     /// Filtro, su alcance y cómo ampliarlo.
     fn render_scope(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         self.snapshot.results.get(self.shown)?;
+        if self.plan.is_some() {
+            return None;
+        }
         let muted = cx.theme().muted_foreground;
         let scope = match &self.arranging {
             Some(_) => Some("Mirando las filas…".into()),
@@ -901,6 +973,10 @@ impl QueryView {
     }
 
     fn render_rows(&self) -> gpui_kit::AnyElement {
+        if let Some(plan) = &self.plan {
+            let plan = Editor::new(plan).aria_label("Plan").readonly(true);
+            return plan.h_full().into_any_element();
+        }
         let table = DataTable::new(&self.table).bordered(false);
         match &self.inspector {
             None => table.into_any_element(),
@@ -983,6 +1059,7 @@ impl Render for QueryView {
         let failed = matches!(phase, Phase::Finished(Outcome::Failed(_)));
         let (runnable, cancellable) = (phase.is_runnable(), phase.is_cancellable());
         let status = SharedString::from(self.status());
+        let explains = !self.tab.syntax().explain.is_empty();
         let exportable = self.snapshot.results.get(self.shown).is_some();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
@@ -997,6 +1074,7 @@ impl Render for QueryView {
             .key_context(CONTEXT)
             .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
             .on_action(cx.listener(|view, _: &Format, window, cx| view.format(window, cx)))
+            .on_action(cx.listener(|view, _: &Explain, _, cx| view.explain(cx)))
             .on_action(cx.listener(|view, _: &RunAll, _, cx| view.run_all(cx)))
             .size_full()
             .flex()
@@ -1050,6 +1128,18 @@ impl Render for QueryView {
                                                         },
                                                     )),
                                             )
+                                            .children(explains.then(|| {
+                                                Button::new("explain")
+                                                    .ghost()
+                                                    .label("Explicar")
+                                                    .tooltip(
+                                                        "Ver el plan sin ejecutar la sentencia",
+                                                    )
+                                                    .disabled(!runnable)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.explain(cx)
+                                                    }))
+                                            }))
                                             .child(
                                                 Button::new("cancel")
                                                     .label("Cancelar")
