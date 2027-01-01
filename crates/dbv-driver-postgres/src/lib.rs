@@ -16,6 +16,7 @@
 
 mod cancel;
 mod connect;
+mod ddl;
 mod error;
 mod session;
 mod status;

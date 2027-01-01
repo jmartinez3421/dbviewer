@@ -6,12 +6,12 @@ use std::{
 use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
-        BoxFuture, Canceller, Cursor, DbResult, Field, Listing, Object, ObjectKind, Request,
-        ResultStream, Session, SessionState, Transaction,
+        BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
+        Request, ResultStream, Session, SessionState, Transaction,
     },
     error::{DbError, ErrorKind},
 };
-use mysql_async::{Conn, Error, consts::StatusFlags, prelude::Queryable};
+use mysql_async::{Conn, Error, Row, consts::StatusFlags, prelude::Queryable};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
@@ -162,7 +162,7 @@ impl MySession {
     }
 }
 
-fn quote(identifier: &str) -> String {
+pub(crate) fn quote(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
@@ -287,6 +287,44 @@ impl Session for MySession {
         })
     }
 
+    fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>> {
+        Box::pin(async move {
+            if object.len() != 2 {
+                return Ok(Vec::new());
+            }
+            let rows = self.rows(KEYS, [object, object].concat()).await?;
+            let keys = rows.into_iter().map(|[name, kind, definition]| Key {
+                name,
+                kind: match kind.as_str() {
+                    "primary" => KeyKind::Primary,
+                    "unique" => KeyKind::Unique,
+                    "foreign" => KeyKind::Foreign,
+                    _ => KeyKind::Index,
+                },
+                definition,
+            });
+            let mut keys: Vec<_> = keys.collect();
+            keys.sort_by_key(|key| key.kind);
+            Ok(keys)
+        })
+    }
+
+    fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move {
+            let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
+            // También sirve para las vistas: el texto está en la misma columna.
+            let text = format!("show create table {}", path.join("."));
+            let row: Option<Row> = self
+                .call(text, |conn, text| Box::pin(conn.query_first(text)))
+                .await?;
+            let definition = row.and_then(|row| row.get::<String, _>(1));
+            definition.map(|text| text + ";\n").ok_or_else(|| {
+                let message = "MySQL no devolvió el DDL.";
+                DbError::new(ErrorKind::Internal, message, self.state())
+            })
+        })
+    }
+
     fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             if let Ok(conn) = self.take().await {
@@ -317,3 +355,21 @@ select column_name, cast(column_type as char), cast(data_type as char)
 from information_schema.columns
 where table_schema = ? and table_name = ?
 order by ordinal_position";
+
+const KEYS: &str = "\
+select cast(index_name as char),
+  case when index_name = 'PRIMARY' then 'primary' when non_unique = 0 then 'unique' else 'index' end,
+  concat(lower(index_type), ' (',
+    group_concat(coalesce(column_name, 'expresión') order by seq_in_index separator ', '), ')')
+from information_schema.statistics
+where table_schema = ? and table_name = ?
+group by index_name, non_unique, index_type
+union all
+select cast(constraint_name as char), 'foreign',
+  concat('(', group_concat(column_name order by ordinal_position separator ', '), ') REFERENCES ',
+    referenced_table_name, '(',
+    group_concat(referenced_column_name order by ordinal_position separator ', '), ')')
+from information_schema.key_column_usage
+where table_schema = ? and table_name = ? and referenced_table_name is not null
+group by constraint_name, referenced_table_name
+order by 1";

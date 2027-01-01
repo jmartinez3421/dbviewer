@@ -17,7 +17,7 @@ use tokio_postgres::{Config, NoTls, config::SslMode};
 
 use crate::{
     error::translate_startup,
-    session::PgSession,
+    session::{PgSession, quote},
     status::{Status, Tap},
 };
 
@@ -30,8 +30,7 @@ impl Connector for PostgresConnector {
     }
 
     fn preview(&self, object: &[String]) -> String {
-        let quote = |name: &String| format!("\"{}\"", name.replace('"', "\"\""));
-        let path: Vec<_> = object.iter().map(quote).collect();
+        let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
         format!("select * from {}", path.join("."))
     }
 

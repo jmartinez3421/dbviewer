@@ -13,6 +13,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState},
+        resizable::{resizable_panel, v_resizable},
         table::{DataTable, TableState},
     },
     div,
@@ -169,35 +170,54 @@ impl Render for QueryView {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .id("editor")
-                    .test_support()
-                    .child(Editor::new(&self.editor).aria_label("Consulta").h(px(160.))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .p_2()
-                    .child(
-                        Button::new("run")
-                            .primary()
-                            .label("Ejecutar")
-                            .disabled(!runnable)
-                            .on_click(cx.listener(|view, _, _, cx| view.run(cx))),
-                    )
-                    .child(
-                        Button::new("cancel")
-                            .label("Cancelar")
-                            .disabled(!cancellable)
-                            .on_click(cx.listener(|view, _, _, cx| view.cancel(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(DataTable::new(&self.table).bordered(false)),
+                div().flex_1().min_h_0().child(
+                    v_resizable("query")
+                        .child(
+                            resizable_panel()
+                                .size(px(160.))
+                                .size_range(px(60.)..px(2000.))
+                                .child(div().id("editor").test_support().size_full().child(
+                                    Editor::new(&self.editor).aria_label("Consulta").h_full(),
+                                )),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .p_2()
+                                            .child(
+                                                Button::new("run")
+                                                    .primary()
+                                                    .label("Ejecutar")
+                                                    .disabled(!runnable)
+                                                    .on_click(
+                                                        cx.listener(|view, _, _, cx| view.run(cx)),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("cancel")
+                                                    .label("Cancelar")
+                                                    .disabled(!cancellable)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.cancel(cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(DataTable::new(&self.table).bordered(false)),
+                                    ),
+                            ),
+                        ),
+                ),
             )
             .children(self.snapshot.notices.iter().take(3).map(|notice| {
                 let notice = SharedString::from(notice.clone());

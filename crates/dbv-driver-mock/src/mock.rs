@@ -7,8 +7,8 @@ use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
         BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Cursor, DbResult, Demand,
-        ExecutionId, Field, Listing, Object, ObjectKind, Request, ResultStream, Session,
-        SessionState, Stage, StreamEvent, Target, TestReport, Transaction,
+        ExecutionId, Field, Key, KeyKind, Listing, Object, ObjectKind, Request, ResultStream,
+        Session, SessionState, Stage, StreamEvent, Target, TestReport, Transaction,
     },
     error::{DbError, ErrorKind},
     page::PageBuilder,
@@ -367,6 +367,33 @@ impl Session for MockSession {
                     })
                     .into(),
             )
+        })
+    }
+
+    fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            let table = object
+                .last()
+                .filter(|_| self.profile == Profile::Relational);
+            let primary = table.map(|table| Key {
+                name: format!("{table}_pkey"),
+                kind: KeyKind::Primary,
+                definition: "(id)".into(),
+            });
+            Ok(primary.into_iter().collect())
+        })
+    }
+
+    fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            match self.profile {
+                Profile::Relational => Ok(format!("create table {}", object.join("."))),
+                Profile::Document => Err(self.unsupported("Una colección no tiene DDL.")),
+            }
         })
     }
 

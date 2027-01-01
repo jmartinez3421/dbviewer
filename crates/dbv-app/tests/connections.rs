@@ -316,3 +316,19 @@ async fn the_tunnel_secret_is_asked_too() {
     let test = f.connections.test(profile.clone(), both("clave", "paso"));
     assert!(test.await.unwrap().is_ok());
 }
+
+#[test]
+fn closing_the_application_does_not_break_what_is_waiting() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let f = {
+        let _inside = runtime.enter();
+        fixture()
+    };
+    runtime.shutdown_background();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(f.connections.list().as_mut().poll(&mut cx).is_pending());
+    let mut test = f.connections.test(profile(PasswordMode::Ask), nothing());
+    assert!(test.as_mut().poll(&mut cx).is_pending());
+}

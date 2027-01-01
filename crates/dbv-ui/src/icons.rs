@@ -8,7 +8,12 @@ use gpui_kit::{
 };
 
 // Los que usa la aplicación y no traen los componentes.
-icon_assets!(Own, [Database, Files, Table, Table2, X]);
+icon_assets!(
+    Own,
+    [
+        Code, Database, Files, KeyRound, Link, ListTree, Table, Table2, X
+    ]
+);
 
 pub struct Icons;
 
@@ -38,10 +43,14 @@ mod tests {
         for icon in [
             IconName::ChevronDown,
             IconName::ChevronRight,
+            IconName::Code,
             IconName::Database,
             IconName::Eye,
             IconName::Files,
             IconName::Folder,
+            IconName::KeyRound,
+            IconName::Link,
+            IconName::ListTree,
             IconName::Plus,
             IconName::RefreshCw,
             IconName::Table,

@@ -10,8 +10,8 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Credentials, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret,
-        Session, SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
+        Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     page::ValueRef,
@@ -505,6 +505,43 @@ async fn the_preview_reads_objects_with_awkward_names() {
     let preview = MySqlConnector.preview(&object);
     let output = run(&mut *session, &preview).await.unwrap();
     assert_eq!(output.rows, [[Value::Int(7)]]);
+}
+
+#[tokio::test]
+#[ignore = "necesita MySQL"]
+async fn keys_and_definitions_are_read() {
+    let mut session = open().await;
+    for text in [
+        "drop database if exists dbv_ddl",
+        "create database dbv_ddl",
+        "create table dbv_ddl.clientes (id int primary key)",
+        "create table dbv_ddl.pedidos (id int primary key, cliente int, nombre varchar(20), \
+         unique u (cliente, nombre), key n (nombre), \
+         constraint f foreign key (cliente) references dbv_ddl.clientes (id))",
+        "create view dbv_ddl.v as select id from dbv_ddl.pedidos",
+    ] {
+        run(&mut *session, text).await.unwrap();
+    }
+    let object = |name: &str| ["dbv_ddl".to_owned(), name.to_owned()];
+    let keys = session.keys(&object("pedidos")).await.unwrap();
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|key| (key.name.as_str(), key.kind, key.definition.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("PRIMARY", KeyKind::Primary, "btree (id)"),
+            ("u", KeyKind::Unique, "btree (cliente, nombre)"),
+            ("f", KeyKind::Foreign, "(cliente) REFERENCES clientes(id)"),
+            ("n", KeyKind::Index, "btree (nombre)"),
+        ]
+    );
+    let table = session.definition(&object("pedidos")).await.unwrap();
+    assert!(table.starts_with("CREATE TABLE `pedidos`"), "{table}");
+    let view = session.definition(&object("v")).await.unwrap();
+    assert!(view.contains("VIEW `dbv_ddl`.`v`"), "{view}");
+    assert!(session.definition(&object("nada")).await.is_err());
 }
 
 #[tokio::test]

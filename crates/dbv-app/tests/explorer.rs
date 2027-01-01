@@ -71,6 +71,9 @@ fn draw(rows: &[Row]) -> Vec<String> {
                 format!("{}{name}", if *open { "-" } else { "+" })
             }
             Content::Field { name, native_type } => format!("{name}: {native_type}"),
+            Content::Key {
+                name, definition, ..
+            } => format!("{name} {definition}"),
             Content::Loading => "…".into(),
             Content::Empty => "(vacío)".into(),
             Content::Failed(message) => format!("! {message}"),
@@ -115,6 +118,7 @@ async fn levels_load_when_they_are_opened() {
         "  -tabla_000",
         "    id: integer",
         "    nombre: text",
+        "    tabla_000_pkey (id)",
         "  +tabla_001",
     ];
     assert_eq!(draw(&settled(&explorer).await), fields);
@@ -244,4 +248,29 @@ async fn a_server_that_stops_answering_does_not_load_forever() {
         .unwrap();
     let rows = draw(&explorer.rows());
     assert_eq!(rows, ["! El servidor no respondió en 15 segundos."]);
+}
+
+#[tokio::test]
+async fn the_definition_is_read_while_a_long_level_loads() {
+    let slow = mock()
+        .with_tables(10_000)
+        .with_latency(Duration::from_millis(20));
+    let (explorer, _) = explore(slow, 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    let definition = explorer.definition(&path(&["principal", "tabla_000"]));
+    let definition = definition.await.unwrap();
+    assert_eq!(definition, "create table principal.tabla_000");
+    assert!(loading(&explorer.rows()));
+}
+
+#[tokio::test]
+async fn a_definition_that_cannot_be_read_is_an_error() {
+    let (explorer, _) = explore(MockConnector::new(Profile::Document), 0);
+    let definition = explorer.definition(&path(&["principal", "coleccion_000"]));
+    assert!(definition.await.is_err());
+    // Y no espera para siempre si el árbol se cierra.
+    let definition = explorer.definition(&path(&["principal", "coleccion_000"]));
+    drop(explorer);
+    assert!(definition.await.is_err());
 }

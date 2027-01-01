@@ -3,7 +3,7 @@
 //! Ningún método espera: devuelven un futuro que se puede atender desde cualquier
 //! ejecutor. El trabajo continúa aunque ese futuro se abandone.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::pending, panic::resume_unwind, sync::Arc, time::Duration};
 
 use dbv_core::{
     connector::{
@@ -16,7 +16,7 @@ use dbv_core::{
     },
     results::ResultStore,
 };
-use tokio::{runtime::Handle, time::timeout};
+use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
 use crate::{explorer::Explorer, tab::Tab};
 
@@ -264,7 +264,7 @@ impl Connections {
     ) -> BoxFuture<'static, T> {
         let this = self.clone();
         let task = self.runtime.spawn_blocking(move || work(&this));
-        Box::pin(async move { task.await.expect("la tarea no se cancela") })
+        Box::pin(finished(task))
     }
 
     fn spawn<T: Send + 'static>(
@@ -272,7 +272,17 @@ impl Connections {
         work: impl Future<Output = T> + Send + 'static,
     ) -> BoxFuture<'static, T> {
         let task = self.runtime.spawn(work);
-        Box::pin(async move { task.await.expect("la tarea no se cancela") })
+        Box::pin(finished(task))
+    }
+}
+
+/// Una tarea solo se cancela al cerrar la aplicación. Entonces ya no hay nadie a quien
+/// contestar, así que no termina nunca.
+async fn finished<T>(task: JoinHandle<T>) -> T {
+    match task.await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
+        Err(_) => pending().await,
     }
 }
 
