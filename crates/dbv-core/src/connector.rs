@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     capabilities::{Capabilities, Syntax},
+    edit::{ChangeSql, Table},
     error::DbError,
     page::Page,
     value::{Column, LogicalType},
@@ -37,6 +38,11 @@ pub trait Connector: Send + Sync {
 
     /// Consulta que lee todas las filas de un objeto, dado por su ruta completa.
     fn preview(&self, object: &[String]) -> String;
+
+    /// Cómo se cambian filas sueltas. `None` si el motor no lo admite.
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        None
+    }
 
     /// Donde se buscan los objetos que se escriben sin decir de qué esquema son.
     fn namespace(&self, target: &Target) -> Vec<String>;
@@ -187,6 +193,12 @@ pub trait Session: Send {
 
     /// Claves e índices de un objeto. Un índice que solo sostiene una clave no se repite.
     fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>>;
+
+    /// Describe la tabla de la que salió una columna, para cambiar sus filas. Si no se
+    /// pueden cambiar con seguridad, falla con [`ErrorKind::Unsupported`] y el motivo.
+    ///
+    /// [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
+    fn table<'a>(&'a mut self, origin: &'a [String]) -> BoxFuture<'a, DbResult<Table>>;
 
     /// Texto que crea el objeto, o lo más parecido que ofrezca el motor.
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>>;

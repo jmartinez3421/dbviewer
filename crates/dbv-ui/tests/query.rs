@@ -12,8 +12,13 @@ use dbv_core::{
     results::Limits,
 };
 use dbv_driver_mock::{MockConnector, Profile};
-use dbv_ui::query::{self, QueryView};
-use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+use dbv_ui::{
+    grid::Grid,
+    query::{self, QueryView},
+};
+use gpui_kit::{
+    AppContext as _, Entity, TestAppContext, component::table::TableState, test::TestWindowExt as _,
+};
 use tokio::runtime::Handle;
 
 fn tab(runtime: &Handle, limits: Limits) -> Tab {
@@ -352,4 +357,162 @@ fn the_plan_is_read_as_text(cx: &mut TestAppContext) {
     f.click("run");
     f.wait_status("2 filas");
     assert!(!f.shows("Plan"));
+}
+
+struct Editing<'a> {
+    f: Fixture<'a>,
+    table: Entity<TableState<Grid>>,
+}
+
+/// Ejecuta una consulta y devuelve su tabla.
+fn editing<'a>(cx: &'a mut TestAppContext, text: &str) -> Editing<'a> {
+    let mut view = None;
+    let f = common::open(cx, |runtime, window, cx| {
+        let tab = tab(runtime, Limits::default());
+        let query = cx.new(|cx| QueryView::new(tab, text, window, cx));
+        view.insert(query).clone()
+    });
+    let table = view.unwrap();
+    let table = table.read_with(f.app(), |view, _| view.table().clone());
+    let mut editing = Editing { f, table };
+    editing.f.click("run");
+    editing.f.wait_status("filas en");
+    editing
+}
+
+impl Editing<'_> {
+    fn select(&mut self, row: usize, column: usize) {
+        self.f.update(|window, cx| {
+            self.table.update(cx, |table, cx| {
+                table.set_selected_cell(row, column, cx);
+                gpui_kit::Focusable::focus_handle(table, cx).focus(window, cx);
+            });
+        });
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.f.update(|window, cx| {
+            window.render_frame(cx);
+            window.press(keys, cx);
+        });
+    }
+
+    /// Escribe en la celda sin aceptarla.
+    fn type_in(&mut self, row: usize, column: usize, text: &str) {
+        self.select(row, column);
+        self.press("enter");
+        self.f.wait("la celda abierta", |f| f.exists("cell"));
+        self.f.update(|window, cx| window.input(text, cx));
+    }
+
+    fn label(&mut self, id: &'static str) -> String {
+        self.f.update(|window, cx| {
+            window.render_frame(cx);
+            let found = window.try_find(id);
+            let label = found.and_then(|found| found.label().map(str::to_owned));
+            label.unwrap_or_default()
+        })
+    }
+}
+
+#[gpui_kit::test]
+fn a_cell_is_changed_reviewed_and_applied(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "select * from tabla 20");
+    e.type_in(1, 1, "nuevo");
+    e.press("enter");
+    assert!(!e.f.exists("cell"));
+    assert!(e.f.shows("nuevo") && !e.f.shows("fila 1"));
+    assert_eq!(e.label("changes"), "1 fila con cambios");
+    // El tabulador pasa a la celda siguiente.
+    e.type_in(2, 1, "otro");
+    e.press("tab");
+    assert!(e.f.exists("cell"));
+    e.f.update(|window, cx| window.input("9.5", cx));
+    e.f.click("review-changes");
+    assert_eq!(
+        e.label("changes"),
+        "2 sentencias. Se aplican todas o ninguna."
+    );
+    assert!(!e.f.exists("insert-row"));
+    e.f.click("apply-changes");
+    e.f.wait_status("Cambios guardados. 20 filas en");
+    // Se releen las filas: el motor simulado no guarda nada.
+    assert!(e.f.shows("fila 1") && !e.f.exists("changes"));
+}
+
+#[gpui_kit::test]
+fn a_conflict_keeps_the_changes(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "select * from tabla 20");
+    e.type_in(3, 1, "conflicto");
+    e.f.click("review-changes");
+    e.f.click("apply-changes");
+    e.f.wait_status("No se ha aplicado ningún cambio.");
+    assert!(e.f.shows("conflicto"));
+    assert_eq!(e.label("changes"), "1 fila con cambios");
+    // Ejecutar otra cosa los perdería.
+    e.f.click("run");
+    assert!(e.f.exists("run-anyway"));
+    e.f.click("dont-run");
+    e.f.click("reload-rows");
+    e.f.wait("las filas", |f| f.shows("fila 3"));
+    assert!(!e.f.exists("changes"));
+}
+
+#[gpui_kit::test]
+fn rows_are_added_and_deleted(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "select * from tabla 20");
+    e.f.click("insert-row");
+    e.f.wait("la fila nueva", |f| f.shows("por defecto"));
+    e.type_in(0, 1, "añadida");
+    e.press("enter");
+    e.select(2, 0);
+    e.f.click("delete-row");
+    assert_eq!(e.label("changes"), "2 filas con cambios");
+    // Una fila borrada no se edita.
+    e.press("enter");
+    assert!(!e.f.exists("cell"));
+    assert!(e.label("export").contains("marcada para borrar"));
+    e.f.click("undo-change");
+    assert_eq!(e.label("changes"), "1 fila con cambios");
+    e.select(5, 1);
+    e.f.click("set-null");
+    assert_eq!(e.label("changes"), "2 filas con cambios");
+    e.f.click("discard-changes");
+    assert!(!e.f.shows("añadida") && e.f.shows("fila 4"));
+}
+
+#[gpui_kit::test]
+fn a_wrong_value_stays_open_and_escape_forgets_it(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "select * from tabla 20");
+    e.type_in(1, 0, "uno");
+    e.press("enter");
+    assert!(e.f.exists("cell"));
+    assert_eq!(e.label("export"), "«id» necesita un número entero.");
+    e.press("escape");
+    assert!(!e.f.exists("cell") && !e.f.exists("changes") && !e.f.exists("export"));
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_edited_says_why(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "rows 20");
+    assert!(!e.f.exists("insert-row"));
+    e.select(1, 1);
+    e.press("enter");
+    assert!(e.label("export").contains("una única tabla"));
+    // Se puede ver igualmente.
+    assert!(e.f.exists("value-note"));
+}
+
+#[gpui_kit::test]
+fn long_values_are_edited_apart(cx: &mut TestAppContext) {
+    let mut e = editing(cx, "select * from tabla 20");
+    e.select(1, 1);
+    e.f.click("inspect");
+    e.f.click("edit-value");
+    e.f.wait("el editor", |f| f.exists("large"));
+    e.f.write("large", "una\ndos");
+    e.f.click("accept-large");
+    assert!(!e.f.exists("large"));
+    assert!(e.f.shows("una dos"));
+    assert_eq!(e.label("changes"), "1 fila con cambios");
 }

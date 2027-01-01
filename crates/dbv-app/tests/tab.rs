@@ -20,6 +20,7 @@ use dbv_core::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
     },
+    edit::ChangeSql,
     error::ErrorKind,
     export::Output,
     page::{Page, ValueRef},
@@ -47,6 +48,10 @@ impl Connector for Counting {
 
     fn preview(&self, object: &[String]) -> String {
         self.inner.preview(object)
+    }
+
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        self.inner.change_sql()
     }
 
     fn namespace(&self, target: &Target) -> Vec<String> {
@@ -709,4 +714,102 @@ async fn rows_are_sorted_and_filtered_without_reading_more() {
         rows.iter().all(here)
     })
     .await;
+}
+
+fn changes(statements: &[&str]) -> Vec<String> {
+    statements.iter().map(|text| (*text).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn changes_are_applied_together_and_keep_the_rows() {
+    let f = open();
+    f.run("select * from tabla 20");
+    f.finished().await;
+    assert_eq!(f.tab.snapshot().sources, [0]);
+    assert!(f.tab.apply(changes(&[
+        "update principal.tabla a",
+        "delete principal.tabla b"
+    ])));
+    let (done, _) = f.finished().await;
+    let applied = matches!(
+        done.phase,
+        Phase::Finished(Outcome::Applied { changes: 2, .. })
+    );
+    assert!(applied, "{:?}", done.phase);
+    assert_eq!(done.session, Some(SessionState::Ready));
+    assert_eq!(done.results.len(), 1);
+}
+
+#[tokio::test]
+async fn a_conflict_undoes_every_change() {
+    let f = open();
+    f.run("write");
+    f.finished().await;
+    f.tab.apply(changes(&[
+        "update principal.tabla a",
+        "update principal.tabla conflicto",
+    ]));
+    let (done, _) = f.finished().await;
+    let conflict = Outcome::Conflict { statement: 1 };
+    assert_eq!(done.phase, Phase::Finished(conflict.clone()));
+    assert_eq!(done.session, Some(SessionState::Ready));
+    // Una transacción ya abierta sigue como estaba.
+    f.run("begin");
+    f.finished().await;
+    f.tab.apply(changes(&["update principal.tabla conflicto"]));
+    let (done, _) = f.finished().await;
+    assert_eq!(
+        done.phase,
+        Phase::Finished(Outcome::Conflict { statement: 0 })
+    );
+    assert_eq!(done.session, Some(SessionState::InTransaction));
+    // También si la invalida un error.
+    f.tab.apply(changes(&["update principal.tabla a", "nada"]));
+    let (done, _) = f.finished().await;
+    assert!(matches!(done.phase, Phase::Finished(Outcome::Failed(_))));
+    assert_eq!(
+        (done.statement, done.session),
+        (1, Some(SessionState::InTransaction))
+    );
+}
+
+#[tokio::test]
+async fn in_manual_mode_changes_wait_for_the_user() {
+    let f = open();
+    f.tab.set_manual(true);
+    f.tab.apply(changes(&["update principal.tabla a"]));
+    let (done, _) = f.finished().await;
+    assert!(matches!(
+        done.phase,
+        Phase::Finished(Outcome::Applied { .. })
+    ));
+    assert_eq!(done.session, Some(SessionState::InTransaction));
+}
+
+#[tokio::test]
+async fn cancelled_changes_are_undone() {
+    let f = open();
+    f.tab
+        .apply(changes(&["update principal.tabla a", "sleep 600000"]));
+    f.until(|snapshot| snapshot.statement == 1).await;
+    f.tab.cancel();
+    let (done, _) = f.finished().await;
+    assert_eq!(done.phase, Phase::Finished(Outcome::Cancelled));
+    assert_eq!(done.session, Some(SessionState::Ready));
+}
+
+#[tokio::test]
+async fn a_table_is_described_without_stopping_the_reading() {
+    let f = open();
+    let origin = || vec!["principal".to_owned(), "tabla".to_owned()];
+    f.run("select * from tabla 20");
+    f.finished().await;
+    assert_eq!(f.tab.table(origin()).await.unwrap().keys, [[0]]);
+    assert_eq!(f.opened(), 1);
+    f.run("select * from tabla 100000");
+    f.until(|snapshot| snapshot.phase == Phase::Paused).await;
+    assert_eq!(f.tab.table(origin()).await.unwrap().keys, [[0]]);
+    assert_eq!(f.opened(), 2);
+    assert_eq!(f.tab.snapshot().phase, Phase::Paused);
+    assert!(f.tab.table(vec!["otra".into()]).await.is_err());
 }
