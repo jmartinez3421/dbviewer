@@ -8,9 +8,10 @@ use dbv_core::{
     value::{Column, Value},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
+    assets::IconName,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
@@ -19,6 +20,8 @@ use gpui_kit::{
     },
     div,
 };
+
+use crate::style;
 
 /// Más allá solo se ve el principio, para no retrasar la interfaz.
 const MAX_TEXT: usize = 1024 * 1024;
@@ -191,17 +194,14 @@ impl Render for Inspector {
             .border_l_1()
             .border_color(border)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
+                style::bar(cx)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .child(self.title.clone()),
                     )
                     .children(self.editable.then(|| {
@@ -224,7 +224,9 @@ impl Render for Inspector {
                         Button::new("close-inspector")
                             .ghost()
                             .xsmall()
-                            .label("Cerrar")
+                            .icon(IconName::X)
+                            .accessibility_label("Cerrar")
+                            .tooltip("Cerrar")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(InspectorEvent::Close))),
                     ),
             )
@@ -235,8 +237,8 @@ impl Render for Inspector {
                     .aria_label(self.note.clone())
                     .test_support()
                     .px_2()
-                    .pb_1()
-                    .text_sm()
+                    .py_1()
+                    .text_xs()
                     .text_color(muted)
                     .child(self.note.clone()),
             )
@@ -244,6 +246,7 @@ impl Render for Inspector {
                 div().flex_1().min_h_0().child(
                     Editor::new(&self.shown)
                         .aria_label("Valor")
+                        .bordered(false)
                         .readonly(true)
                         .h_full(),
                 ),

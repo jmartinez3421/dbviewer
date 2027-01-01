@@ -3,7 +3,7 @@
 
 use dbv_app::edit::{Editable, RowId, origin};
 use dbv_core::edit::NewValue;
-use gpui_kit::{Focusable as _, component::table::TableDelegate as _};
+use gpui_kit::{Focusable as _, FontWeight, component::table::TableDelegate as _};
 
 use super::*;
 
@@ -549,9 +549,15 @@ impl QueryView {
         }
         let busy = self.applying || self.describing.is_some();
         let button = |id: &'static str, label: &'static str, tip: &'static str, then: Then| {
+            let icon = match then {
+                Then::Insert => IconName::Plus,
+                Then::Delete => IconName::Trash,
+                _ => IconName::Ban,
+            };
             Button::new(id)
                 .ghost()
                 .xsmall()
+                .icon(icon)
                 .label(label)
                 .tooltip(tip)
                 .disabled(busy)
@@ -654,6 +660,7 @@ impl QueryView {
                 .py_1()
                 .border_t_1()
                 .border_color(cx.theme().border)
+                .bg(cx.theme().title_bar)
                 .text_sm()
                 .child(
                     div()
@@ -676,7 +683,12 @@ impl QueryView {
     pub(super) fn render_review(&self) -> Option<gpui_kit::AnyElement> {
         let review = self.review.as_ref()?;
         let sql = Editor::new(&review.shown).aria_label("SQL de los cambios");
-        Some(sql.readonly(true).h_full().into_any_element())
+        Some(
+            sql.bordered(false)
+                .readonly(true)
+                .h_full()
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_large(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
@@ -688,17 +700,14 @@ impl QueryView {
             .border_l_1()
             .border_color(cx.theme().border)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
+                style::bar(cx)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .child(large.title.clone()),
                     )
                     .child(
@@ -722,12 +731,12 @@ impl QueryView {
                     ),
             )
             .child(
-                div()
-                    .id("large")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(&large.state).aria_label("Valor nuevo").h_full()),
+                div().id("large").test_support().flex_1().min_h_0().child(
+                    Editor::new(&large.state)
+                        .aria_label("Valor nuevo")
+                        .bordered(false)
+                        .h_full(),
+                ),
             );
         Some(panel.into_any_element())
     }

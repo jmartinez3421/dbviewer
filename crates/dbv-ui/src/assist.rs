@@ -30,6 +30,7 @@ use serde_json::json;
 use crate::{
     complete::{Suggest, highlighter},
     highlight,
+    style::{self, Tone},
 };
 
 /// Espera a que se deje de escribir.
@@ -428,9 +429,10 @@ impl Render for Assist {
             return div();
         };
         let theme = cx.theme();
-        let (border, color) = match problem.severity {
-            Severity::Error => (theme.border, theme.danger),
-            Severity::Warning => (theme.border, theme.warning),
+        let border = theme.border;
+        let tone = match problem.severity {
+            Severity::Error => Tone::Danger,
+            Severity::Warning => Tone::Warning,
         };
         let place = format!("Línea {}", line(problem.range.start) + 1);
         let message = SharedString::from(format!("{place}: {}", problem.message));
@@ -451,8 +453,9 @@ impl Render for Assist {
             .py_1()
             .border_t_1()
             .border_color(border)
+            .bg(theme.title_bar)
             .text_sm()
-            .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
+            .child(style::dot(tone, cx))
             .child(
                 div()
                     .id("problem")

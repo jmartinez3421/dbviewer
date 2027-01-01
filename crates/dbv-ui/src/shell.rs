@@ -6,12 +6,13 @@ use dbv_core::{
     profile::{Profile, SecretKind, StorageError},
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, actions,
+    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, actions,
+    assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, InputState},
     },
@@ -22,6 +23,8 @@ use gpui_kit::{
 
 use crate::{
     form::{ConnectionForm, FormEvent, field},
+    style::{self, Tone},
+    themes,
     workbench::{Left, Workbench, production},
 };
 
@@ -259,78 +262,106 @@ impl Shell {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let (panel, accent, radius) = (theme.title_bar, theme.primary, theme.radius_lg);
         let empty = self.profiles.is_empty();
         div()
             .id("connections")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_4()
             .child(
                 div()
+                    .w_full()
+                    .min_h_full()
+                    .max_w(px(820.))
+                    .mx_auto()
+                    .p_6()
                     .flex()
-                    .justify_between()
-                    .child(div().text_xl().child("Conexiones"))
-                    .child(
-                        Button::new("new")
-                            .primary()
-                            .label("Nueva conexión")
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.edit(None, window, cx);
-                            })),
-                    ),
-            )
-            .when(empty, |list| {
-                let text = "Todavía no hay conexiones guardadas.";
-                list.child(div().text_color(muted).child(text))
-            })
-            .children(self.profiles.iter().enumerate().map(|(index, profile)| {
-                let target = &profile.target;
-                let address = match target.database.as_str() {
-                    "" => format!("{}@{}:{}", target.user, target.host, target.port),
-                    database => {
-                        format!("{}@{}:{}/{database}", target.user, target.host, target.port)
-                    }
-                };
-                let address = match &target.tunnel {
-                    Some(tunnel) => format!("{address} por {}", tunnel.host),
-                    None => address,
-                };
-                let mark = profile.production;
-                let mark = mark.then(|| production(("production", index), cx));
-                let name = SharedString::from(profile.name.clone());
-                let label = SharedString::from(format!("{name}, {address}"));
-                div()
-                    .id(("profile", index))
-                    .role(Role::ListItem)
-                    .test_support()
-                    .aria_label(label)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .p_3()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_md()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mb_2()
+                            .child(style::heading("Conexiones"))
+                            .child(
+                                Button::new("new")
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label("Nueva conexión")
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.edit(None, window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(empty, |list| {
+                        let title = "Todavía no hay conexiones guardadas";
+                        let hint = "Crea una para explorar sus tablas y consultarlas.";
+                        let empty = style::empty(IconName::Database, title, hint, cx);
+                        list.child(div().flex_1().child(empty))
+                    })
+                    .children(self.profiles.iter().enumerate().map(|(index, profile)| {
+                        let target = &profile.target;
+                        let address = match target.database.as_str() {
+                            "" => format!("{}@{}:{}", target.user, target.host, target.port),
+                            database => {
+                                format!(
+                                    "{}@{}:{}/{database}",
+                                    target.user, target.host, target.port
+                                )
+                            }
+                        };
+                        let address = match &target.tunnel {
+                            Some(tunnel) => format!("{address} por {}", tunnel.host),
+                            None => address,
+                        };
+                        let mark = profile.production;
+                        let mark = mark.then(|| production(("production", index), cx));
+                        let name = SharedString::from(profile.name.clone());
+                        let label = SharedString::from(format!("{name}, {address}"));
+                        div()
+                            .id(("profile", index))
+                            .role(Role::ListItem)
+                            .test_support()
+                            .aria_label(label)
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2p5()
+                            .border_1()
+                            .border_color(border)
+                            .rounded(radius)
+                            .bg(panel)
+                            .hover(|row| row.border_color(accent))
+                            .child(style::engine(&profile.engine, cx))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().truncate().child(name))
-                                    .children(mark),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(name),
+                                            )
+                                            .children(mark),
+                                    )
+                                    .child(
+                                        div().truncate().text_sm().text_color(muted).child(address),
+                                    ),
                             )
-                            .child(div().truncate().text_sm().text_color(muted).child(address)),
-                    )
-                    .child(self.render_actions(index, profile, cx))
-            }))
+                            .child(self.render_actions(index, profile, cx))
+                    })),
+            )
     }
 
     fn render_actions(
@@ -342,24 +373,30 @@ impl Shell {
         let actions = div().flex().flex_shrink_0().items_center().gap_2();
         if self.deleting == Some(index) {
             return actions
+                .text_sm()
                 .child("¿Borrar también su contraseña y sus favoritos?")
                 .child(
                     Button::new("confirm-delete")
                         .danger()
+                        .small()
                         .label("Borrar")
                         .on_click(cx.listener(move |shell, _, _, cx| shell.delete(index, cx))),
                 )
-                .child(Button::new("keep").label("Conservar").on_click(cx.listener(
-                    |shell, _, _, cx| {
-                        shell.deleting = None;
-                        cx.notify();
-                    },
-                )));
+                .child(
+                    Button::new("keep")
+                        .small()
+                        .label("Conservar")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.deleting = None;
+                            cx.notify();
+                        })),
+                );
         }
         let (opened, edited) = (profile.clone(), profile.clone());
         actions
             .child(
                 Button::new(("open", index))
+                    .small()
                     .label("Abrir")
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.open(opened.clone(), Passwords::default(), window, cx);
@@ -368,7 +405,10 @@ impl Shell {
             .child(
                 Button::new(("edit", index))
                     .ghost()
-                    .label("Editar")
+                    .small()
+                    .icon(IconName::Pencil)
+                    .accessibility_label("Editar")
+                    .tooltip("Editar")
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.edit(Some(edited.clone()), window, cx);
                     })),
@@ -376,7 +416,10 @@ impl Shell {
             .child(
                 Button::new(("delete", index))
                     .ghost()
-                    .label("Borrar")
+                    .small()
+                    .icon(IconName::Trash)
+                    .accessibility_label("Borrar")
+                    .tooltip("Borrar")
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.deleting = Some(index);
                         cx.notify();
@@ -387,7 +430,6 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
         let content = match &self.screen {
             Screen::List => self.render_list(cx).into_any_element(),
             Screen::Form { form, .. } => form.clone().into_any_element(),
@@ -403,12 +445,14 @@ impl Render for Shell {
                     profile.target.user, profile.name
                 );
                 div()
-                    .p_6()
+                    .w_full()
                     .max_w(px(480.))
+                    .mx_auto()
+                    .p_6()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(div().text_xl().child(title))
+                    .child(style::heading(title))
                     .children(reason.clone().map(|reason| div().text_sm().child(reason)))
                     .child(field("password", "Contraseña", password))
                     .children(tunnel.as_ref().map(|input| {
@@ -434,22 +478,30 @@ impl Render for Shell {
             }
             Screen::Workbench { workbench, .. } => workbench.clone().into_any_element(),
         };
+        // Una conexión abierta pone en la barra su nombre.
+        let bar = match &self.screen {
+            Screen::Workbench { .. } => None,
+            _ => Some(
+                style::title_bar(cx)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("DBViewer"),
+                    )
+                    .child(themes::picker(cx)),
+            ),
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .children(self.notice.clone().map(|notice| {
-                let notice = SharedString::from(notice);
-                div()
-                    .id("notice")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(notice.clone())
-                    .p_2()
-                    .text_sm()
-                    .text_color(danger)
-                    .child(notice)
-            }))
+            .children(bar)
+            .children(
+                self.notice
+                    .clone()
+                    .map(|notice| style::notice("notice", Tone::Danger, notice, cx)),
+            )
             .child(div().flex_1().min_h_0().child(content))
     }
 }

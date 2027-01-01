@@ -25,9 +25,13 @@ use dbv_storage::workspace::Workspace;
 use dbv_ui::{
     query::RUN_KEYS,
     shell::{self, Shell},
+    themes,
     workbench::{FAVORITE_KEYS, REOPEN_KEYS, SAVE_DELAY},
 };
-use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, px, test::TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, ScrollDelta, TestAppContext, component::Theme, point, px,
+    test::TestWindowExt as _,
+};
 
 /// Hace de PostgreSQL: solo acepta la contraseña «clave» y, por un túnel, «paso».
 struct FakePostgres(MockConnector);
@@ -149,6 +153,19 @@ fn a_connection_is_created_and_opened(cx: &mut TestAppContext) {
     f.wait_status("3 filas");
     f.click("back");
     f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+}
+
+#[gpui_kit::test]
+fn dark_mode_is_chosen_without_opening_a_connection(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    let dark = |f: &mut Fixture<'_>| f.update(|_, cx| Theme::global(cx).is_dark());
+    f.update(|_, cx| themes::init(Some("crema"), |_| {}, cx));
+    assert!(!dark(&mut f));
+    f.click("dark");
+    assert!(dark(&mut f));
+    // Vuelve al tema claro que se estaba usando.
+    f.click("dark");
+    f.update(|_, cx| assert_eq!(themes::current(cx), "crema"));
 }
 
 #[gpui_kit::test]
@@ -330,6 +347,7 @@ fn scroll_form(f: &mut Fixture<'_>) {
 
 /// Activa el túnel y deja a la vista sus campos.
 fn show_tunnel(f: &mut Fixture<'_>) {
+    scroll_form(f);
     f.click("tunnel");
     scroll_form(f);
 }
