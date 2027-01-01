@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
 use crate::{
     parts::{Part, parts, quote},
@@ -226,6 +226,9 @@ fn without<'a>(mut parts: Vec<Part<'a>>, start: usize, prefix: &str) -> Vec<Part
 
 /// Un nombre como hay que escribirlo: entre comillas solo si hace falta.
 pub fn identifier(name: &str, syntax: &Syntax) -> String {
+    if syntax.language == Language::MongoDb {
+        return name.to_owned();
+    }
     let plain = |c: char| {
         // PostgreSQL pasa a minúsculas lo que no va entre comillas.
         c == '_'

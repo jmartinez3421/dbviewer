@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 dbv-core.workspace = true
+dbv-mql.workspace = true
 dbv-sql.workspace = true
 getrandom.workspace = true
 serde.workspace = true

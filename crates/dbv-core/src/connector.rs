@@ -295,7 +295,7 @@ impl Default for Demand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     /// Las columnas no cambian dentro de un conjunto. Los motores de documentos
-    /// entregan una sola columna de tipo documento.
+    /// ponen una por cada campo de los primeros documentos; lo demás va en otra al final.
     SetStart {
         columns: Arc<[Column]>,
     },

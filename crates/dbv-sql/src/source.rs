@@ -1,6 +1,6 @@
 //! De qué tabla lee una consulta.
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
 use crate::split::{Token, tokens};
 
@@ -9,6 +9,9 @@ use crate::split::{Token, tokens};
 /// Ante la duda devuelve `None`: con dos tablas, aunque fueran la misma, una fila del
 /// resultado ya no es una fila de la tabla.
 pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
+    if syntax.language == Language::MongoDb {
+        return None;
+    }
     let mut depth = 0_usize;
     let mut started = false;
     // `None` antes de `from` y `Some(false)` detrás de sus tablas.

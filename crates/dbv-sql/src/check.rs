@@ -5,13 +5,14 @@
 
 use std::ops::Range;
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 use sqlparser::{
     dialect::{Dialect, MySqlDialect, PostgreSqlDialect},
     parser::{Parser, ParserError},
 };
 
 use crate::{
+    mongo,
     parts::{Part, parts},
     split::tokens,
 };
@@ -90,6 +91,9 @@ const COMMON: &[&str] = &[
 
 /// El primer error de una sentencia, que puede llevar delante el separador de la anterior.
 pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Problem> {
+    if syntax.language == Language::MongoDb {
+        return mongo::problem(text, range);
+    }
     let dialect: &dyn Dialect = match (syntax.dollar_quotes, syntax.backticks) {
         (true, _) => &PostgreSqlDialect {},
         (_, true) => &MySqlDialect {},

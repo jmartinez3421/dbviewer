@@ -1,8 +1,9 @@
 //! Qué haría una sentencia, para avisar antes. Es una ayuda y no una barrera: no ve lo
 //! que hacen las funciones, los disparadores o el SQL dinámico.
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
+use crate::mongo;
 use crate::split::{Token, tokens, words};
 
 /// Indica si alguna de las sentencias, ejecutadas en orden, confirmaría por su cuenta
@@ -91,6 +92,9 @@ pub fn is_revertible<'a>(statements: impl IntoIterator<Item = &'a str>, syntax: 
 
 /// Crea, cambia o borra tablas: lo que se sabía de ellas ya no vale.
 pub fn restructures(text: &str, syntax: &Syntax) -> bool {
+    if syntax.language == Language::MongoDb {
+        return dbv_mql::effect::restructures(text);
+    }
     let text = text.to_ascii_lowercase();
     let first = words(&text, syntax).next();
     first.is_some_and(|word| matches!(word, "create" | "alter" | "drop" | "rename"))
@@ -105,10 +109,15 @@ pub enum Danger {
     DeletesAll,
     Drops,
     Truncates,
+    /// El resultado sustituye a lo que hubiera en otra parte.
+    Replaces,
 }
 
 /// Lo más peligroso que haría una sentencia, si hay algo.
 pub fn danger(text: &str, syntax: &Syntax) -> Option<Danger> {
+    if syntax.language == Language::MongoDb {
+        return mongo::danger(text);
+    }
     let text = text.to_ascii_lowercase();
     let mut all = words(&text, syntax);
     match all.next()? {

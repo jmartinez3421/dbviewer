@@ -34,6 +34,8 @@ pub enum Value {
         type_name: String,
         text: String,
     },
+    /// El documento no tiene ese campo, que no es lo mismo que tenerlo nulo.
+    Missing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +51,12 @@ impl Value {
     /// Memoria aproximada que ocupa, incluido el propio `Value`.
     pub fn byte_size(&self) -> usize {
         let heap = match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::UInt(_) | Self::Float(_) => 0,
+            Self::Null
+            | Self::Missing
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::UInt(_)
+            | Self::Float(_) => 0,
             Self::Decimal(s) | Self::Text(s) | Self::Json(s) => s.len(),
             Self::Temporal { text, .. } => text.len(),
             Self::Bytes(b) => b.len(),

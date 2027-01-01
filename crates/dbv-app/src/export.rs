@@ -364,6 +364,7 @@ impl<W: Write> Writer<W> {
             Layout::Json(names) => {
                 let fields = names.iter().zip(values);
                 let fields: Vec<_> = fields
+                    .filter(|(_, value)| *value != ValueRef::Missing)
                     .map(|(name, value)| format!("{name}:{}", json(value)))
                     .collect();
                 let separator = if first { "\n" } else { ",\n" };
@@ -412,7 +413,7 @@ fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// Texto entero de un valor, sin perder precisión. `None` es un nulo.
 pub fn full_text(value: ValueRef<'_>) -> Option<String> {
     Some(match value {
-        ValueRef::Null | ValueRef::Other(Value::Null) => return None,
+        ValueRef::Null | ValueRef::Missing | ValueRef::Other(Value::Null) => return None,
         ValueRef::Bool(v) => v.to_string(),
         ValueRef::Int(v) => v.to_string(),
         ValueRef::UInt(v) => v.to_string(),
@@ -454,7 +455,7 @@ fn text(text: impl AsRef<str>) -> String {
 
 fn json(value: ValueRef<'_>) -> String {
     match value {
-        ValueRef::Null => "null".into(),
+        ValueRef::Null | ValueRef::Missing => "null".into(),
         ValueRef::Bool(v) => v.to_string(),
         ValueRef::Int(v) => v.to_string(),
         ValueRef::UInt(v) => v.to_string(),
@@ -477,7 +478,7 @@ fn decimal(value: &str) -> String {
 
 fn nested(value: &Value) -> String {
     match value {
-        Value::Null => "null".into(),
+        Value::Null | Value::Missing => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::UInt(v) => v.to_string(),

@@ -5,11 +5,16 @@
 
 use std::ops::Range;
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
+
+use crate::mongo;
 
 /// Lugar de cada sentencia, sin el separador ni los espacios de alrededor. Los
 /// comentarios de delante forman parte de ella; los que están solos se ignoran.
 pub fn statements(text: &str, syntax: &Syntax) -> Vec<Range<usize>> {
+    if syntax.language == Language::MongoDb {
+        return dbv_mql::split::statements(text);
+    }
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
         text,
@@ -66,6 +71,9 @@ pub fn at(statements: &[Range<usize>], cursor: usize) -> Option<usize> {
 
 /// Indica si una sentencia empieza por esa palabra, sin contar los comentarios.
 pub fn statement_is(statement: &str, word: &str, syntax: &Syntax) -> bool {
+    if syntax.language == Language::MongoDb {
+        return mongo::first_word(statement) == Some(word);
+    }
     let mut tokens =
         tokens(statement, syntax).skip_while(|(token, _)| matches!(token, Token::Space));
     matches!(tokens.next(), Some((Token::Word(first), _)) if first.eq_ignore_ascii_case(word))

@@ -5,19 +5,25 @@ use std::{collections::BTreeSet, process::ExitCode};
 /// Módulos propios de los que puede depender cada módulo.
 const ALLOWED: &[(&str, &[&str])] = &[
     ("dbv-core", &[]),
-    ("dbv-sql", &["dbv-core"]),
+    ("dbv-mql", &[]),
+    ("dbv-sql", &["dbv-core", "dbv-mql"]),
     ("dbv-transport", &["dbv-core"]),
     ("dbv-driver-postgres", &["dbv-core", "dbv-transport"]),
     ("dbv-driver-mysql", &["dbv-core", "dbv-transport"]),
+    (
+        "dbv-driver-mongodb",
+        &["dbv-core", "dbv-mql", "dbv-transport"],
+    ),
     ("dbv-driver-mock", &["dbv-core"]),
     ("dbv-storage", &["dbv-core"]),
-    ("dbv-app", &["dbv-core", "dbv-sql"]),
+    ("dbv-app", &["dbv-core", "dbv-mql", "dbv-sql"]),
     (
         "dbv-ui",
         &[
             "dbv-app",
             "dbv-core",
             "dbv-driver-mock",
+            "dbv-driver-mongodb",
             "dbv-driver-mysql",
             "dbv-driver-postgres",
             "dbv-sql",

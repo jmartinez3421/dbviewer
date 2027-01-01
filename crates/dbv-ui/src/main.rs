@@ -14,6 +14,7 @@ use dbv_core::{
     results::{Limits, ResultStore},
 };
 use dbv_driver_mock::{MockConnector, Profile};
+use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use dbv_sql as _;
@@ -65,7 +66,11 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     let workspace = Arc::new(workspace);
     let connections = Connections::new(
         runtime.clone(),
-        vec![Arc::new(PostgresConnector), Arc::new(MySqlConnector)],
+        vec![
+            Arc::new(PostgresConnector),
+            Arc::new(MySqlConnector),
+            Arc::new(MongoConnector),
+        ],
         workspace.clone(),
         Arc::new(SystemSecrets::new()),
         workspace,
@@ -90,7 +95,7 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
 fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connection, cx: &mut App) {
     let text = match connection.connector.id() {
         "mock" => "rows 1000000",
-        _ => "select 1",
+        _ => query::starter(&connection.connector.syntax()),
     };
     let Connection {
         connector,

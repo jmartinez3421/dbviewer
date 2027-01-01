@@ -5,9 +5,10 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
 use crate::{
+    mongo,
     parts::{Part, parts},
     split::statements,
 };
@@ -81,6 +82,9 @@ pub fn segments(text: &str, syntax: &Syntax) -> Vec<Range<usize>> {
 
 /// Analiza una sentencia, que puede tener delante el separador de la anterior.
 pub fn read(text: &str, range: Range<usize>, syntax: &Syntax) -> Statement {
+    if syntax.language == Language::MongoDb {
+        return mongo::read(text, range);
+    }
     let mut reader = Reader {
         text,
         syntax,

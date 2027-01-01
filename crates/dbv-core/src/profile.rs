@@ -34,11 +34,14 @@ fn enabled() -> bool {
 impl Profile {
     /// Secretos que hacen falta para conectar.
     pub fn needs(&self) -> &'static [SecretKind] {
-        match &self.target.tunnel {
-            Some(tunnel) if tunnel.auth != TunnelAuth::Agent => {
-                &[SecretKind::Database, SecretKind::Tunnel]
-            }
-            _ => &[SecretKind::Database],
+        let tunnel = self.target.tunnel.as_ref();
+        let tunnel = tunnel.is_some_and(|tunnel| tunnel.auth != TunnelAuth::Agent);
+        // Sin usuario no hay contraseña que pedir.
+        match (!self.target.user.is_empty(), tunnel) {
+            (true, true) => &[SecretKind::Database, SecretKind::Tunnel],
+            (true, false) => &[SecretKind::Database],
+            (false, true) => &[SecretKind::Tunnel],
+            (false, false) => &[],
         }
     }
 
@@ -132,6 +135,8 @@ mod tests {
                 production: false,
             };
             assert!(profile.saved().is_empty());
+            // Sin usuario no hay nada que comprobar en la base de datos.
+            assert!(!profile.needs().contains(&SecretKind::Database));
             profile.needs().contains(&SecretKind::Tunnel)
         };
         assert!(!needs(TunnelAuth::Agent));

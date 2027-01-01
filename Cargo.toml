@@ -12,8 +12,10 @@ publish = false
 dbv-app = { path = "crates/dbv-app" }
 dbv-core = { path = "crates/dbv-core" }
 dbv-driver-mock = { path = "crates/dbv-driver-mock" }
+dbv-driver-mongodb = { path = "crates/dbv-driver-mongodb" }
 dbv-driver-mysql = { path = "crates/dbv-driver-mysql" }
 dbv-driver-postgres = { path = "crates/dbv-driver-postgres" }
+dbv-mql = { path = "crates/dbv-mql" }
 dbv-sql = { path = "crates/dbv-sql" }
 dbv-storage = { path = "crates/dbv-storage" }
 dbv-transport = { path = "crates/dbv-transport" }
@@ -28,6 +30,7 @@ getrandom = "0.4"
 keyring-core = "1"
 # La misma que usa el editor de gpui-kit.
 lsp-types = "0.97"
+mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 mysql_async = { version = "0.37", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"] }
 percent-encoding = "2.3"
 postcard = { version = "1", features = ["use-std"] }

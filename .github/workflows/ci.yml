@@ -34,6 +34,19 @@ jobs:
           sudo systemctl start postgresql mysql
           sudo -u postgres psql -c "alter user postgres password 'postgres'"
       - run: cargo test -p dbv-driver-postgres -p dbv-driver-mysql --locked -- --ignored
+      # Uno con transacciones y sin usuarios, y otro suelto y con contraseña.
+      - name: Arrancar MongoDB
+        run: |
+          docker run -d --name conjunto -p 27017:27017 mongo:8 --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
+          docker run -d --name suelto -p 27018:27017 -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=root mongo:8 --setParameter enableTestCommands=1
+          for _ in $(seq 30); do
+            docker exec conjunto mongosh --quiet --eval 'try { rs.status() } catch { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27017" }] }) }; if (!db.hello().isWritablePrimary) quit(1)' \
+              && docker logs suelto 2>&1 | grep -q 'init process complete' \
+              && docker exec suelto mongosh --quiet -u root -p root --eval 'db.hello().ok' && exit 0
+            sleep 2
+          done
+          exit 1
+      - run: cargo test -p dbv-driver-mongodb --locked -- --ignored
 
   # La aplicación completa, en la plataforma de destino.
   macos:

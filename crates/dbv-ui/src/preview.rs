@@ -17,6 +17,8 @@ pub fn preview(value: ValueRef<'_>) -> Option<String> {
     // El único error posible es haber llegado al máximo.
     let _ = match value {
         ValueRef::Null => return None,
+        // En blanco, para distinguirlo de un nulo.
+        ValueRef::Missing => Ok(()),
         ValueRef::Bool(v) => write!(out, "{v}"),
         ValueRef::Int(v) => write!(out, "{v}"),
         ValueRef::UInt(v) => write!(out, "{v}"),
@@ -50,6 +52,7 @@ impl Write for Short {
 fn nested(value: &Value, out: &mut Short) -> fmt::Result {
     match value {
         Value::Null => out.write_str("NULL"),
+        Value::Missing => Ok(()),
         Value::Bool(v) => write!(out, "{v}"),
         Value::Int(v) => write!(out, "{v}"),
         Value::UInt(v) => write!(out, "{v}"),

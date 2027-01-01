@@ -129,7 +129,10 @@ fn profile(password: PasswordMode) -> Profile {
         id: Connections::new_id(),
         name: "ventas".into(),
         engine: "strict".into(),
-        target: Target::default(),
+        target: Target {
+            user: "ana".into(),
+            ..Target::default()
+        },
         password,
         history: true,
         production: false,

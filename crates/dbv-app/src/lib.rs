@@ -13,5 +13,6 @@ pub mod favorites;
 pub mod history;
 pub mod import;
 mod journal;
+mod mongo;
 pub mod panes;
 pub mod tab;

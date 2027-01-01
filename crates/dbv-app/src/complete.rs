@@ -3,7 +3,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use dbv_core::{
-    capabilities::Syntax,
+    capabilities::{Language, Syntax},
     connector::{BoxFuture, KeyKind, ObjectKind},
 };
 use dbv_sql::{
@@ -103,6 +103,9 @@ impl Completer {
     }
 
     async fn find_all(&self, text: &str, cursor: usize) -> Suggestions {
+        if self.syntax.language == Language::MongoDb {
+            return self.find_mongo(text, cursor).await;
+        }
         let Some(context) = context(text, cursor, &self.syntax) else {
             return Suggestions::default();
         };
@@ -450,7 +453,7 @@ fn alias(table: &str, taken: impl Fn(&str) -> bool) -> String {
 
 /// Ordena por lo bien que encaja lo escrito. Si la palabra ya está completa no se sugiere
 /// nada: Intro debe servir para cambiar de línea.
-fn best(found: Vec<Suggestion>, prefix: &str, written: &str) -> Vec<Suggestion> {
+pub(crate) fn best(found: Vec<Suggestion>, prefix: &str, written: &str) -> Vec<Suggestion> {
     let prefix = prefix.to_lowercase();
     let mut ranked: Vec<(u8, Suggestion)> = Vec::new();
     let mut seen = HashSet::new();
