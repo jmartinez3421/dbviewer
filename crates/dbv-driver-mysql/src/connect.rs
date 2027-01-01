@@ -34,6 +34,11 @@ impl Connector for MySqlConnector {
         format!("select * from {}", path.join("."))
     }
 
+    fn namespace(&self, target: &Target) -> Vec<String> {
+        let database = Some(&target.database).filter(|name| !name.is_empty());
+        database.cloned().into_iter().collect()
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,

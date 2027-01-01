@@ -116,6 +116,10 @@ impl Connector for MockConnector {
         "rows 1000".into()
     }
 
+    fn namespace(&self, _: &Target) -> Vec<String> {
+        vec!["principal".into()]
+    }
+
     fn test<'a>(&'a self, _: &'a Target, _: &'a Credentials) -> BoxFuture<'a, TestReport> {
         Box::pin(self.connect())
     }

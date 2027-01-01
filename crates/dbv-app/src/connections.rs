@@ -323,7 +323,7 @@ impl Connections {
 
 /// Una tarea solo se cancela al cerrar la aplicación. Entonces ya no hay nadie a quien
 /// contestar, así que no termina nunca.
-async fn finished<T>(task: JoinHandle<T>) -> T {
+pub(crate) async fn finished<T>(task: JoinHandle<T>) -> T {
     match task.await {
         Ok(value) => value,
         Err(error) if error.is_panic() => resume_unwind(error.into_panic()),

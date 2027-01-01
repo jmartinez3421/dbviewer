@@ -39,6 +39,11 @@ impl Connector for PostgresConnector {
         format!("select * from {}", path.join("."))
     }
 
+    fn namespace(&self, _: &Target) -> Vec<String> {
+        // El `search_path` habitual.
+        vec!["public".into()]
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,
