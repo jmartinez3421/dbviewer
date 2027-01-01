@@ -765,7 +765,7 @@ async fn routines_and_triggers_are_read_and_recreated() {
             ProgramKind::Trigger => table.as_slice(),
             _ => schema.as_slice(),
         };
-        let path = [parent, &[program.name.clone()]].concat();
+        let path = [parent, std::slice::from_ref(&program.name)].concat();
         let source = s.source(program.kind, &path).await.unwrap();
         let kind = format!("{:?}", program.kind).to_lowercase();
         let name = program.name.replace('`', "``");
@@ -773,6 +773,6 @@ async fn routines_and_triggers_are_read_and_recreated() {
         one(s, source.strip_suffix(";\n").unwrap()).await;
         assert_eq!(s.source(program.kind, &path).await.unwrap(), source);
     }
-    let missing = [schema[0].clone(), "nada".to_owned()];
+    let missing = ["dbv_programas".to_owned(), "nada".to_owned()];
     assert!(s.source(function, &missing).await.is_err());
 }
