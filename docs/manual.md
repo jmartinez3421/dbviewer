@@ -4,7 +4,7 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 
 ## Instalar y actualizar
 
-1. Descarga [Ferroquery.dmg](https://github.com/jmartinez3421/dbviewer/releases/latest/download/Ferroquery.dmg), ábrelo y arrastra Ferroquery a Aplicaciones. Después expulsa el disco «Ferroquery».
+1. Descarga [Ferroquery.dmg](https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg), ábrelo y arrastra Ferroquery a Aplicaciones. Después expulsa el disco «Ferroquery».
 2. Ábrela. macOS avisará de que no puede comprobar quién la ha hecho, porque no lleva la firma de una cuenta de desarrollador de Apple. Cierra el aviso.
 3. Abre Ajustes del Sistema > Privacidad y seguridad, baja hasta Seguridad y pulsa «Abrir igualmente».
 

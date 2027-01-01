@@ -44,6 +44,7 @@ Cada versión lleva, junto al instalador, `ferroquery.update`: el número de ver
 - La clave privada solo está en el secreto `FERROQUERY_UPDATE_KEY` del repositorio. La pública está en `crates/dbv-ui/macos/update.pub`.
 - Si se pierde o se filtra la privada, `cargo xtask update-key` crea otra. Las aplicaciones ya instaladas rechazarán las versiones firmadas con la nueva: habrá que instalar una a mano.
 - El repositorio tiene que ser público, porque la aplicación descarga sin identificarse.
+- Se llamaba `dbviewer`, y la 0.2.0 aún busca ahí. GitHub la redirige mientras no exista otro repositorio con ese nombre en la misma cuenta: no hay que crearlo.
 - Al ejecutarla con `cargo run` no busca versiones.
 
 ## Estructura

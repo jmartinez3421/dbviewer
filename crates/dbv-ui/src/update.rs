@@ -20,7 +20,7 @@ actions!(update, [CheckForUpdates]);
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const RELEASES: &str = "https://github.com/jmartinez3421/dbviewer/releases";
+const RELEASES: &str = "https://github.com/jmartinez3421/ferroquery/releases";
 /// La privada está en los secretos del repositorio: véase `docs/desarrollo.md`.
 const PUBLIC_KEY: &str = include_str!("../macos/update.pub");
 
