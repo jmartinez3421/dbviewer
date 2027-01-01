@@ -1,0 +1,540 @@
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use dbv_core::{
+    capabilities::{Cancellation, Capabilities, Level, Transactions},
+    connector::{
+        BoxFuture, CancelOutcome, Canceller, Connector, Cursor, DbResult, Demand, ExecutionId,
+        Field, Listing, Object, ObjectKind, Request, ResultStream, Secret, Session, SessionState,
+        Stage, StreamEvent, Target, TestReport, Transaction,
+    },
+    error::{DbError, ErrorKind},
+    page::PageBuilder,
+    value::{Column, LogicalType, Value},
+};
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+
+const TABLES: usize = 250;
+const LIST_PAGE: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Esquemas y tablas; un error invalida la transacción.
+    Relational,
+    /// Colecciones de documentos, sin transacciones, como un servidor suelto.
+    Document,
+}
+
+/// Motor simulado. Entiende estas órdenes como texto de la petición:
+///
+/// | Orden | Efecto |
+/// | --- | --- |
+/// | `rows N` | Devuelve N filas, o N documentos de forma variable |
+/// | `sleep MS` | Tarda MS milisegundos y termina sin filas |
+/// | `write` | Afecta a una fila |
+/// | `die` | Corta la conexión |
+///
+/// Cualquier otra cosa es un error de sintaxis.
+#[derive(Debug, Clone)]
+pub struct MockConnector {
+    profile: Profile,
+    latency: Duration,
+    fail_at: Option<Stage>,
+}
+
+impl MockConnector {
+    pub fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            latency: Duration::ZERO,
+            fail_at: None,
+        }
+    }
+
+    /// Espera antes de cada página y de cada orden.
+    pub fn with_latency(mut self, latency: Duration) -> Self {
+        self.latency = latency;
+        self
+    }
+
+    /// Hace fallar la conexión en una etapa.
+    pub fn failing_at(mut self, stage: Stage) -> Self {
+        self.fail_at = Some(stage);
+        self
+    }
+
+    async fn connect(&self) -> TestReport {
+        let mut stages = Vec::new();
+        for stage in [Stage::Network, Stage::Authentication, Stage::Database] {
+            sleep(self.latency).await;
+            if self.fail_at == Some(stage) {
+                let error = DbError::new(
+                    ErrorKind::Connect(stage),
+                    "Fallo simulado al conectar.",
+                    SessionState::Lost,
+                );
+                stages.push((stage, Err(error)));
+                break;
+            }
+            stages.push((stage, Ok(())));
+        }
+        TestReport { stages }
+    }
+}
+
+impl Connector for MockConnector {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn test<'a>(&'a self, _: &'a Target, _: &'a Secret) -> BoxFuture<'a, TestReport> {
+        Box::pin(self.connect())
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: &'a Target,
+        _: &'a Secret,
+    ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
+        Box::pin(async {
+            for (_, result) in self.connect().await.stages {
+                result?;
+            }
+            let session: Box<dyn Session> = Box::new(MockSession {
+                profile: self.profile,
+                latency: self.latency,
+                capabilities: capabilities(self.profile),
+                state: SessionState::Ready,
+                active: Arc::default(),
+            });
+            Ok(session)
+        })
+    }
+}
+
+fn capabilities(profile: Profile) -> Capabilities {
+    let relational = profile == Profile::Relational;
+    Capabilities {
+        transactions: relational.then_some(Transactions {
+            savepoints: true,
+            transactional_ddl: true,
+            error_aborts: true,
+        }),
+        cancellation: Cancellation::OnServer,
+        server_read_only: relational,
+        hierarchy: if relational {
+            vec![Level::Schema]
+        } else {
+            vec![Level::Catalog]
+        },
+        query_language: "mock",
+    }
+}
+
+/// Ejecución en curso, compartida con el cancelador.
+#[derive(Default)]
+struct Active(Mutex<Option<(ExecutionId, CancellationToken)>>);
+
+impl Active {
+    fn lock(&self) -> MutexGuard<'_, Option<(ExecutionId, CancellationToken)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Canceller for Active {
+    fn cancel(&self, execution: ExecutionId) -> BoxFuture<'_, DbResult<CancelOutcome>> {
+        let outcome = match &*self.lock() {
+            Some((id, token)) if *id == execution => {
+                token.cancel();
+                CancelOutcome::Accepted
+            }
+            _ => CancelOutcome::AlreadyFinished,
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+}
+
+struct MockSession {
+    profile: Profile,
+    latency: Duration,
+    capabilities: Capabilities,
+    state: SessionState,
+    active: Arc<Active>,
+}
+
+impl MockSession {
+    fn check_alive(&self) -> DbResult<()> {
+        match self.state {
+            SessionState::Lost => Err(DbError::connection_lost()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Error del motor: dentro de una transacción, la invalida.
+    fn fail(&mut self, kind: ErrorKind, message: &str) -> DbError {
+        if self.state == SessionState::InTransaction {
+            self.state = SessionState::FailedTransaction;
+        }
+        DbError::new(kind, message, self.state)
+    }
+
+    fn unsupported(&self, message: &str) -> DbError {
+        DbError::new(ErrorKind::Unsupported, message, self.state)
+    }
+
+    fn next_state(&self, command: &Transaction) -> DbResult<SessionState> {
+        use SessionState::{FailedTransaction, InTransaction, Ready};
+        if self.capabilities.transactions.is_none() {
+            return Err(self.unsupported("Este servidor no admite transacciones."));
+        }
+        match (command, self.state) {
+            (Transaction::Begin, Ready) => Ok(InTransaction),
+            // Confirmar una transacción fallida la revierte, como hacen motores reales.
+            (Transaction::Commit | Transaction::Rollback, InTransaction | FailedTransaction) => {
+                Ok(Ready)
+            }
+            (Transaction::Savepoint(_), InTransaction) => Ok(InTransaction),
+            (Transaction::RollbackTo(_), InTransaction | FailedTransaction) => Ok(InTransaction),
+            _ => Err(DbError::new(
+                ErrorKind::Server,
+                "Orden de transacción fuera de lugar.",
+                self.state,
+            )),
+        }
+    }
+}
+
+impl Session for MockSession {
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    fn state(&self) -> SessionState {
+        self.state
+    }
+
+    fn canceller(&self) -> Arc<dyn Canceller> {
+        self.active.clone()
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        request: Request,
+    ) -> BoxFuture<'a, DbResult<Box<dyn ResultStream + 'a>>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            if self.state == SessionState::FailedTransaction {
+                return Err(self.fail(ErrorKind::Server, "La transacción falló: reviértela."));
+            }
+            let Some(command) = Command::parse(&request.text) else {
+                let mut error = self.fail(ErrorKind::Syntax, "Orden desconocida.");
+                error.position = Some(0);
+                return Err(error);
+            };
+            let cancelled = CancellationToken::new();
+            *self.active.lock() = Some((request.execution, cancelled.clone()));
+            let stream: Box<dyn ResultStream + 'a> = Box::new(MockStream {
+                session: self,
+                cancelled,
+                step: match command {
+                    Command::Rows(total) => Step::Start { total },
+                    Command::Sleep(time) => Step::Sleep(tokio::time::Instant::now() + time),
+                    Command::Write => Step::Done { affected: Some(1) },
+                    Command::Die => Step::Die,
+                },
+            });
+            Ok(stream)
+        })
+    }
+
+    fn transaction(&mut self, command: Transaction) -> BoxFuture<'_, DbResult<SessionState>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            let next = self.next_state(&command)?;
+            // Si abandonan la espera no se sabrá si la orden llegó.
+            self.state = SessionState::Lost;
+            sleep(self.latency).await;
+            self.state = next;
+            Ok(next)
+        })
+    }
+
+    fn ping(&mut self) -> BoxFuture<'_, DbResult<()>> {
+        Box::pin(async {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            Ok(())
+        })
+    }
+
+    fn list<'a>(
+        &'a mut self,
+        parent: &'a [String],
+        cursor: Option<Cursor>,
+    ) -> BoxFuture<'a, DbResult<Listing>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            let (container, leaf, prefix) = match self.profile {
+                Profile::Relational => (ObjectKind::Schema, ObjectKind::Table, "tabla"),
+                Profile::Document => (ObjectKind::Catalog, ObjectKind::Collection, "coleccion"),
+            };
+            if parent.is_empty() {
+                let objects = vec![Object {
+                    name: "principal".into(),
+                    kind: container,
+                }];
+                return Ok(Listing {
+                    objects,
+                    next: None,
+                });
+            }
+            if parent != ["principal"] {
+                return Ok(Listing {
+                    objects: vec![],
+                    next: None,
+                });
+            }
+            let start = match cursor {
+                Some(Cursor(at)) => at.parse().map_err(|_| {
+                    DbError::new(ErrorKind::Internal, "Cursor no válido.", self.state)
+                })?,
+                None => 0,
+            };
+            let end = (start + LIST_PAGE).min(TABLES);
+            let objects = (start..end)
+                .map(|i| Object {
+                    name: format!("{prefix}_{i:03}"),
+                    kind: leaf,
+                })
+                .collect();
+            let next = (end < TABLES).then(|| Cursor(end.to_string()));
+            Ok(Listing { objects, next })
+        })
+    }
+
+    fn fields<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>> {
+        Box::pin(async {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            let inferred = self.profile == Profile::Document;
+            Ok(
+                [("id", LogicalType::Integer), ("nombre", LogicalType::Text)]
+                    .map(|(name, logical_type)| Field {
+                        name: name.into(),
+                        native_type: format!("{logical_type:?}").to_lowercase(),
+                        logical_type,
+                        inferred,
+                    })
+                    .into(),
+            )
+        })
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+enum Command {
+    Rows(u64),
+    Sleep(Duration),
+    Write,
+    Die,
+}
+
+impl Command {
+    fn parse(text: &str) -> Option<Self> {
+        let words: Vec<_> = text.split_whitespace().collect();
+        match words[..] {
+            ["rows", n] => n.parse().ok().map(Self::Rows),
+            ["sleep", ms] => ms.parse().ok().map(Duration::from_millis).map(Self::Sleep),
+            ["write"] => Some(Self::Write),
+            ["die"] => Some(Self::Die),
+            _ => None,
+        }
+    }
+}
+
+enum Step {
+    Start { total: u64 },
+    Rows { sent: u64, total: u64 },
+    Sleep(tokio::time::Instant),
+    Die,
+    Done { affected: Option<u64> },
+    Finished,
+}
+
+struct MockStream<'a> {
+    session: &'a mut MockSession,
+    cancelled: CancellationToken,
+    step: Step,
+}
+
+impl MockStream<'_> {
+    /// El estado solo avanza después de la última espera: abandonar este futuro
+    /// no pierde nada.
+    async fn advance(&mut self, demand: Demand) -> DbResult<StreamEvent> {
+        match self.step {
+            Step::Sleep(until) => {
+                tokio::time::sleep_until(until).await;
+                self.step = Step::Finished;
+                Ok(done(None, &mut self.step))
+            }
+            Step::Start { total } => {
+                self.step = Step::Rows { sent: 0, total };
+                Ok(StreamEvent::SetStart {
+                    columns: columns(self.session.profile).into(),
+                })
+            }
+            Step::Rows { sent, total } if sent == total => {
+                self.step = Step::Done { affected: None };
+                Ok(StreamEvent::SetEnd { rows: total })
+            }
+            Step::Rows { sent, total } => {
+                sleep(self.session.latency).await;
+                let page = build_page(self.session.profile, sent, total, demand);
+                self.step = Step::Rows {
+                    sent: sent + page.rows() as u64,
+                    total,
+                };
+                Ok(StreamEvent::Page(page))
+            }
+            Step::Done { affected } => Ok(done(affected, &mut self.step)),
+            Step::Die => {
+                self.step = Step::Finished;
+                self.session.state = SessionState::Lost;
+                Err(DbError::connection_lost())
+            }
+            Step::Finished => {
+                *self.session.active.lock() = None;
+                Ok(StreamEvent::Finished(self.session.state))
+            }
+        }
+    }
+}
+
+fn done(affected: Option<u64>, step: &mut Step) -> StreamEvent {
+    *step = Step::Finished;
+    StreamEvent::Done {
+        affected,
+        duration: Duration::ZERO,
+    }
+}
+
+impl ResultStream for MockStream<'_> {
+    fn next(&mut self, demand: Demand) -> BoxFuture<'_, DbResult<StreamEvent>> {
+        Box::pin(async move {
+            let cancelled = self.cancelled.clone();
+            if matches!(self.step, Step::Finished) {
+                return self.advance(demand).await;
+            }
+            tokio::select! {
+                biased;
+                () = cancelled.cancelled() => {
+                    self.step = Step::Finished;
+                    Err(self.session.fail(ErrorKind::Cancelled, "Consulta cancelada."))
+                }
+                event = self.advance(demand) => event,
+            }
+        })
+    }
+}
+
+impl Drop for MockStream<'_> {
+    fn drop(&mut self) {
+        *self.session.active.lock() = None;
+    }
+}
+
+fn columns(profile: Profile) -> Vec<Column> {
+    let column = |name: &str, native: &str, logical_type| Column {
+        name: name.into(),
+        native_type: native.into(),
+        logical_type,
+        nullable: None,
+        origin: None,
+    };
+    match profile {
+        Profile::Relational => vec![
+            column("id", "integer", LogicalType::Integer),
+            column("nombre", "text", LogicalType::Text),
+            column("importe", "numeric", LogicalType::Decimal),
+        ],
+        Profile::Document => vec![column("documento", "document", LogicalType::Document)],
+    }
+}
+
+fn row(profile: Profile, n: u64) -> Vec<Value> {
+    let id = Value::UInt(n);
+    let name = match n % 7 {
+        0 => Value::Null,
+        _ => Value::Text(format!("fila {n}")),
+    };
+    match profile {
+        Profile::Relational => vec![id, name, Value::Decimal(format!("{n}.10"))],
+        Profile::Document => {
+            let mut fields = vec![("_id".to_owned(), id), ("nombre".to_owned(), name)];
+            // No todos los documentos tienen los mismos campos ni los mismos tipos.
+            if n.is_multiple_of(2) {
+                let tags = vec![Value::Text("a".into()), Value::UInt(n)];
+                fields.push(("etiquetas".into(), Value::List(tags)));
+            }
+            vec![Value::Document(fields)]
+        }
+    }
+}
+
+fn build_page(profile: Profile, sent: u64, total: u64, demand: Demand) -> dbv_core::page::Page {
+    let mut page = PageBuilder::new(sent, columns(profile).len());
+    for n in sent..total {
+        let row = row(profile, n);
+        let size: usize = row.iter().map(Value::byte_size).sum();
+        let full = page.rows() >= demand.max_rows || page.byte_size() + size > demand.max_bytes;
+        if full && !page.is_empty() {
+            break;
+        }
+        page.push_row(row);
+    }
+    page.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stage_ends_the_report() {
+        let connector = MockConnector::new(Profile::Relational).failing_at(Stage::Authentication);
+        let report = connector.test(&Target::default(), &Secret::default()).await;
+        assert!(!report.is_ok());
+        let stages: Vec<_> = report.stages.iter().map(|(stage, _)| *stage).collect();
+        assert_eq!(stages, [Stage::Network, Stage::Authentication]);
+        let opened = connector.open(&Target::default(), &Secret::default()).await;
+        assert_eq!(
+            opened.err().map(|error| error.kind),
+            Some(ErrorKind::Connect(Stage::Authentication))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_commit_loses_the_session() {
+        let connector =
+            MockConnector::new(Profile::Relational).with_latency(Duration::from_secs(1));
+        let mut session = connector
+            .open(&Target::default(), &Secret::default())
+            .await
+            .unwrap();
+        session.transaction(Transaction::Begin).await.unwrap();
+        let commit = session.transaction(Transaction::Commit);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), commit)
+                .await
+                .is_err()
+        );
+        assert_eq!(session.state(), SessionState::Lost);
+    }
+}

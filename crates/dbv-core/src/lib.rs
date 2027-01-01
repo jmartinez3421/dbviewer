@@ -1,1 +1,10 @@
 //! Contratos y reglas de negocio: sesiones, ejecución, resultados y metadatos.
+//!
+//! Este módulo no conoce la interfaz, ningún motor ni el disco. Los conectores
+//! implementan los contratos de [`connector`] y entregan datos de [`value`] y [`page`].
+
+pub mod capabilities;
+pub mod connector;
+pub mod error;
+pub mod page;
+pub mod value;

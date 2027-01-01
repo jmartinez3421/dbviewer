@@ -1,0 +1,272 @@
+//! Contratos que implementa cada motor.
+//!
+//! # Cancelar y esperar
+//!
+//! - Los plazos los pone quien llama, con un temporizador alrededor del futuro.
+//! - Una ejecución se cancela con [`Canceller`], que funciona mientras la sesión
+//!   está ocupada. El flujo termina entonces con [`ErrorKind::Cancelled`] o, si
+//!   la cancelación llegó tarde, con su final normal.
+//! - Abandonar el futuro de [`ResultStream::next`] no pierde filas: la siguiente
+//!   llamada continúa donde se quedó.
+//! - Abandonar cualquier otro futuro de [`Session`] obliga al conector a dejar la
+//!   sesión utilizable o en [`SessionState::Lost`]; nunca en un estado falso.
+//!
+//! [`ErrorKind::Cancelled`]: crate::error::ErrorKind::Cancelled
+
+use std::{collections::BTreeMap, fmt, pin::Pin, sync::Arc, time::Duration};
+
+use crate::{
+    capabilities::Capabilities,
+    error::DbError,
+    page::Page,
+    value::{Column, LogicalType},
+};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type DbResult<T> = Result<T, DbError>;
+
+/// Punto de entrada de un motor.
+pub trait Connector: Send + Sync {
+    /// Identificador estable, como `postgres`.
+    fn id(&self) -> &'static str;
+
+    /// Prueba la conexión y detalla cada etapa intentada, en orden.
+    /// La primera que falla es la última del informe.
+    fn test<'a>(&'a self, target: &'a Target, secret: &'a Secret) -> BoxFuture<'a, TestReport>;
+
+    fn open<'a>(
+        &'a self,
+        target: &'a Target,
+        secret: &'a Secret,
+    ) -> BoxFuture<'a, DbResult<Box<dyn Session>>>;
+}
+
+/// Destino de una conexión. No contiene secretos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub database: String,
+    /// Opciones propias del motor.
+    pub options: BTreeMap<String, String>,
+}
+
+/// Secreto en memoria. No se puede mostrar ni registrar por accidente.
+#[derive(Clone, Default)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Da acceso al valor. Úsalo solo al autenticar.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+/// Etapas de una conexión, en orden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Tunnel,
+    Network,
+    Tls,
+    Authentication,
+    Database,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestReport {
+    pub stages: Vec<(Stage, Result<(), DbError>)>,
+}
+
+impl TestReport {
+    pub fn is_ok(&self) -> bool {
+        !self.stages.is_empty() && self.stages.iter().all(|(_, result)| result.is_ok())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Ready,
+    InTransaction,
+    /// La transacción falló y hay que revertirla.
+    FailedTransaction,
+    /// La conexión ya no sirve. Solo queda cerrarla.
+    Lost,
+}
+
+/// Una conexión física con un único propietario.
+///
+/// Las operaciones toman `&mut self` y el flujo mantiene ese préstamo, así que el
+/// compilador impide ejecutar dos cosas a la vez en la misma sesión.
+pub trait Session: Send {
+    /// Lo que admite este servidor concreto, conocido tras conectar.
+    fn capabilities(&self) -> &Capabilities;
+
+    fn state(&self) -> SessionState;
+
+    fn canceller(&self) -> Arc<dyn Canceller>;
+
+    /// Ejecuta una sola sentencia. Los errores del motor pueden aparecer aquí o
+    /// en el flujo.
+    fn execute<'a>(
+        &'a mut self,
+        request: Request,
+    ) -> BoxFuture<'a, DbResult<Box<dyn ResultStream + 'a>>>;
+
+    /// Devuelve el estado resultante.
+    fn transaction(&mut self, command: Transaction) -> BoxFuture<'_, DbResult<SessionState>>;
+
+    fn ping(&mut self) -> BoxFuture<'_, DbResult<()>>;
+
+    /// Objetos contenidos en `parent`, por páginas. Una ruta vacía es la raíz.
+    fn list<'a>(
+        &'a mut self,
+        parent: &'a [String],
+        cursor: Option<Cursor>,
+    ) -> BoxFuture<'a, DbResult<Listing>>;
+
+    /// Campos de un objeto. En motores sin esquema se infieren por muestreo.
+    fn fields<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>>;
+
+    /// Cierra de forma ordenada. Descartar la sesión también libera la conexión,
+    /// pero sin despedirse del servidor.
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
+}
+
+/// Detiene una ejecución por un canal independiente de la sesión.
+pub trait Canceller: Send + Sync {
+    /// Cancelar una ejecución que ya terminó nunca afecta a la siguiente.
+    fn cancel(&self, execution: ExecutionId) -> BoxFuture<'_, DbResult<CancelOutcome>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// El servidor recibió la petición. La ejecución acaba cuando lo diga el flujo.
+    Accepted,
+    AlreadyFinished,
+    /// El motor solo permite cancelar cerrando la conexión.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExecutionId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub execution: ExecutionId,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transaction {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+}
+
+/// Resultados leídos por demanda. Sin llamadas a `next` no se lee del servidor.
+///
+/// Orden de eventos: por cada conjunto, `SetStart`, cero o más `Page` y `SetEnd`;
+/// después `Done` y `Finished`. Puede haber `Notice` en cualquier punto.
+/// Tras un error o `Finished`, `next` devuelve siempre `Finished`.
+/// Descartar el flujo antes del final deja la sesión lista para otra operación.
+pub trait ResultStream: Send {
+    fn next(&mut self, demand: Demand) -> BoxFuture<'_, DbResult<StreamEvent>>;
+}
+
+/// Tamaño máximo de la siguiente página. Una fila que supere `max_bytes` por sí
+/// sola se entrega igualmente, en una página propia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Demand {
+    pub max_rows: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for Demand {
+    fn default() -> Self {
+        Self {
+            max_rows: 500,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// Las columnas no cambian dentro de un conjunto. Los motores de documentos
+    /// entregan una sola columna de tipo documento.
+    SetStart {
+        columns: Arc<[Column]>,
+    },
+    Page(Page),
+    SetEnd {
+        rows: u64,
+    },
+    Done {
+        affected: Option<u64>,
+        duration: Duration,
+    },
+    Notice(String),
+    Finished(SessionState),
+}
+
+/// Posición opaca para pedir la siguiente página de un listado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub objects: Vec<Object>,
+    pub next: Option<Cursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub name: String,
+    pub kind: ObjectKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Catalog,
+    Schema,
+    Table,
+    View,
+    Collection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub native_type: String,
+    pub logical_type: LogicalType,
+    /// El campo se dedujo de una muestra: puede haber otros.
+    pub inferred: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_not_printed() {
+        assert!(!format!("{:?}", Secret::new("hunter2")).contains("hunter2"));
+    }
+
+    #[test]
+    fn an_empty_report_is_not_a_success() {
+        assert!(!TestReport { stages: vec![] }.is_ok());
+    }
+}
