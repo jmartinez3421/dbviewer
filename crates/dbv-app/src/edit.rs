@@ -1,11 +1,11 @@
 //! Cambios pendientes sobre las filas de un resultado. Nada llega a la base de datos hasta
 //! aplicar el plan, que es la lista de sentencias que se enseñó.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use dbv_core::{
-    capabilities::Syntax,
-    edit::{self, Change, ChangeSql, NewValue, Table, TableColumn},
+    capabilities::{Language, Syntax},
+    edit::{Change, Changer, NewValue, Table, TableColumn},
     value::{Column, Value},
 };
 use dbv_sql::source::single_table;
@@ -15,7 +15,7 @@ use crate::export::full_text;
 /// Un resultado cuyas filas se pueden cambiar.
 #[derive(Clone)]
 pub struct Editable {
-    sql: &'static dyn ChangeSql,
+    changer: &'static dyn Changer,
     table: Arc<Table>,
     /// Columna de la tabla de cada columna del resultado.
     places: Arc<[Option<usize>]>,
@@ -27,11 +27,18 @@ pub struct Editable {
 /// cambiar. `statement` es la consulta que las devolvió.
 pub fn origin(columns: &[Column], statement: &str, syntax: &Syntax) -> Result<Vec<String>, String> {
     let mut origins = columns.iter().filter_map(|column| column.origin.as_ref());
-    let single = single_table(statement, syntax).is_some();
-    let origin = origins.next().filter(|_| single);
+    let single = |_: &&_| single_table(statement, syntax).is_some();
+    let origin = origins.next().filter(single);
     match origin.filter(|origin| origins.all(|other| other.table == origin.table)) {
         Some(origin) => Ok(origin.table.clone()),
-        None => Err("Solo se pueden editar las filas de un SELECT sobre una única tabla.".into()),
+        None => Err(match syntax.language {
+            Language::MongoDb => {
+                "Solo se pueden editar los documentos de un find() que pida sus \
+                                  campos tal como están."
+            }
+            Language::Sql => "Solo se pueden editar las filas de un SELECT sobre una única tabla.",
+        }
+        .into()),
     }
 }
 
@@ -41,9 +48,12 @@ impl Editable {
         columns: &[Column],
         statement: &str,
         syntax: &Syntax,
-        table: Table,
-        sql: &'static dyn ChangeSql,
+        mut table: Table,
+        changer: &'static dyn Changer,
     ) -> Result<Self, String> {
+        if changer.documents().is_some() {
+            add_fields(&mut table, columns);
+        }
         // Una vista puede esconder varias tablas aunque el motor diga de cuál sale cada
         // columna.
         let written = single_table(statement, syntax).unwrap_or_default();
@@ -76,7 +86,7 @@ impl Editable {
             ));
         };
         Ok(Self {
-            sql,
+            changer,
             table: Arc::new(table),
             places,
             key,
@@ -93,8 +103,26 @@ impl Editable {
         Some((place, &self.table.columns[place]))
     }
 
-    /// Comprueba que la columna admite el valor, sin preguntar al servidor.
-    pub fn check(&self, column: usize, value: &NewValue) -> Result<(), String> {
+    /// Texto con el que se empieza a editar un valor leído. `None` si no lo hay.
+    pub fn text(&self, value: &Value) -> Option<String> {
+        text(self.changer, value)
+    }
+
+    /// Ese campo ya no puede cambiar en un documento guardado.
+    pub fn is_fixed(&self, column: &TableColumn) -> bool {
+        let documents = self.changer.documents();
+        documents.is_some_and(|documents| documents.is_fixed(column))
+    }
+
+    /// Comprueba que la columna admite el valor, sin preguntar al servidor. `original` son
+    /// los valores de la fila, si ya existe.
+    pub fn check(
+        &self,
+        column: usize,
+        value: &NewValue,
+        original: Option<&Original>,
+    ) -> Result<(), String> {
+        let before = original.and_then(|original| original.values.get(&column));
         let column = &self.table.columns[column];
         if !column.writable {
             return Err(format!(
@@ -102,7 +130,7 @@ impl Editable {
                 column.name
             ));
         }
-        edit::literal(self.sql, column, value).map(|_| ())
+        self.changer.literal(column, before, value).map(|_| ())
     }
 
     /// Reúne los valores leídos de una fila. `read` recibe una columna del resultado y
@@ -114,7 +142,10 @@ impl Editable {
                 values.insert(*place, read(shown)?);
             }
         }
-        Some(Arc::new(Original(values)))
+        Some(Arc::new(Original {
+            changer: self.changer,
+            values,
+        }))
     }
 
     /// Las sentencias que hacen los cambios, en el orden en que se pidieron, con su fila.
@@ -123,7 +154,7 @@ impl Editable {
         entries.sort_by_key(|(_, entry)| entry.turn);
         let plan = entries.into_iter().map(|(row, entry)| {
             let change = self.change(entry);
-            let text = edit::statement(self.sql, &self.table, &change)?;
+            let text = self.changer.statement(&self.table, &change)?;
             Ok((*row, text))
         });
         plan.collect()
@@ -141,12 +172,12 @@ impl Editable {
                 values: pairs(&entry.values),
             };
         };
-        let read = |column: &usize| Some((*column, original.0.get(column)?.clone()));
+        let read = |column: &usize| Some((*column, original.values.get(column)?.clone()));
         let key = self.key.iter().filter_map(read).collect();
         match entry.deleted {
             true => Change::Delete {
                 key,
-                before: original.0.keys().filter_map(read).collect(),
+                before: original.values.keys().filter_map(read).collect(),
             },
             false => Change::Update {
                 key,
@@ -157,17 +188,63 @@ impl Editable {
     }
 }
 
+/// Añade los campos que se ven en el resultado. El resultado sabe mejor de qué tipo son.
+fn add_fields(table: &mut Table, columns: &[Column]) {
+    for column in columns {
+        let Some(origin) = &column.origin else {
+            continue;
+        };
+        let known = table.columns.iter_mut().find(|c| c.id == origin.column);
+        match known {
+            Some(known) => {
+                known.native_type.clone_from(&column.native_type);
+                known.logical_type = column.logical_type;
+            }
+            None => table.columns.push(TableColumn {
+                id: origin.column.clone(),
+                name: column.name.clone(),
+                native_type: column.native_type.clone(),
+                logical_type: column.logical_type,
+                nullable: true,
+                writable: true,
+                numbered: false,
+            }),
+        }
+    }
+}
+
+fn text(changer: &dyn Changer, value: &Value) -> Option<String> {
+    let nested = changer.documents().and_then(|all| all.text(value));
+    nested.or_else(|| full_text(value.into()))
+}
+
 /// Valores leídos de una fila, por columna de la tabla.
-#[derive(Debug, PartialEq)]
-pub struct Original(BTreeMap<usize, Value>);
+pub struct Original {
+    changer: &'static dyn Changer,
+    values: BTreeMap<usize, Value>,
+}
+
+impl PartialEq for Original {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl fmt::Debug for Original {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.values.fmt(f)
+    }
+}
 
 impl Original {
+    /// Es el valor que se leyó.
     fn is(&self, column: usize, value: &NewValue) -> bool {
-        let original = self.0.get(&column).map(|value| full_text(value.into()));
-        match (original, value) {
-            (Some(None), NewValue::Null) => true,
-            (Some(Some(original)), NewValue::Text(text)) => original == *text,
-            _ => false,
+        match (self.values.get(&column), value) {
+            (None, _) => false,
+            (Some(Value::Missing), value) => *value == NewValue::Default,
+            (Some(read), NewValue::Null) => *read == Value::Null,
+            (Some(read), NewValue::Text(new)) => text(self.changer, read).as_ref() == Some(new),
+            (Some(_), NewValue::Default) => false,
         }
     }
 }
@@ -208,6 +285,14 @@ struct Entry {
 impl Changes {
     pub fn is_empty(&self) -> bool {
         self.state.rows.is_empty()
+    }
+
+    /// Olvida los cambios de unas filas, que ya están guardados.
+    pub fn forget(&mut self, rows: &[RowId]) {
+        let state = Arc::make_mut(&mut self.state);
+        rows.iter().for_each(|row| drop(state.rows.remove(row)));
+        // Deshacer los recuperaría.
+        (self.undo, self.redo) = (Vec::new(), Vec::new());
     }
 
     /// Filas cambiadas, añadidas o borradas.
@@ -347,6 +432,7 @@ mod tests {
     use dbv_core::value::{ColumnOrigin, LogicalType};
 
     use super::*;
+    use dbv_core::edit::ChangeSql;
 
     struct Sql;
 
@@ -527,11 +613,11 @@ mod tests {
     #[test]
     fn impossible_values_are_refused_before_applying() {
         let editable = all();
-        assert!(editable.check(0, &NewValue::Null).is_err());
-        assert!(editable.check(0, &text("1.5")).is_err());
-        assert!(editable.check(0, &text(" 12 ")).is_ok());
-        assert!(editable.check(1, &NewValue::Null).is_ok());
-        let fixed = editable.check(2, &text("1")).unwrap_err();
+        assert!(editable.check(0, &NewValue::Null, None).is_err());
+        assert!(editable.check(0, &text("1.5"), None).is_err());
+        assert!(editable.check(0, &text(" 12 "), None).is_ok());
+        assert!(editable.check(1, &NewValue::Null, None).is_ok());
+        let fixed = editable.check(2, &text("1"), None).unwrap_err();
         assert!(fixed.contains("lo pone el servidor"));
     }
 }

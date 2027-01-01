@@ -803,6 +803,35 @@ async fn a_conflict_undoes_every_change() {
 }
 
 #[tokio::test]
+async fn without_transactions_the_first_changes_are_kept() {
+    let documents = MockConnector::new(Profile::Document);
+    let f = open_with(documents, Limits::default(), FakeDisk { full: false });
+    f.tab.apply(changes(&[
+        "update principal.tabla a",
+        "update principal.tabla conflicto",
+        "update principal.tabla b",
+    ]));
+    let (done, _) = f.finished().await;
+    assert_eq!(
+        done.phase,
+        Phase::Finished(Outcome::Conflict { statement: 1 })
+    );
+    assert_eq!((done.kept, done.is_atomic()), (1, false));
+    f.tab.apply(changes(&["update principal.tabla b"]));
+    let (done, _) = f.finished().await;
+    assert!(matches!(
+        done.phase,
+        Phase::Finished(Outcome::Applied { changes: 1, .. })
+    ));
+    assert_eq!(done.kept, 0);
+    // En modo manual se espera poder revertirlos.
+    f.tab.set_manual(true);
+    f.tab.apply(changes(&["update principal.tabla b"]));
+    let (done, _) = f.finished().await;
+    assert!(matches!(done.phase, Phase::Finished(Outcome::Failed(_))));
+}
+
+#[tokio::test]
 async fn in_manual_mode_changes_wait_for_the_user() {
     let f = open();
     f.tab.set_manual(true);

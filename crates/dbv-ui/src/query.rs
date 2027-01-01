@@ -892,6 +892,15 @@ impl QueryView {
         self.sync(cx);
     }
 
+    /// Los cambios que se quedaron hechos aunque otro fallara.
+    fn kept(&self) -> Option<String> {
+        let kept = self.snapshot.kept as u64;
+        (kept > 0).then(|| {
+            let many = count(kept, "cambio", "cambios");
+            format!("Lo anterior se ha quedado hecho ({many}) y el resto no.")
+        })
+    }
+
     fn status(&self) -> String {
         let status = self.phase_status();
         match self.saved {
@@ -941,19 +950,33 @@ impl QueryView {
                     0 | 1 => "La sentencia".to_owned(),
                     _ => format!("La sentencia {}", statement + 1),
                 };
+                let what = match self.tab.has_documents() {
+                    true => "su documento como se leyó: alguien lo cambió",
+                    false => "su fila como se leyó: alguien la cambió",
+                };
+                let done = match self.kept() {
+                    Some(kept) => kept,
+                    None => "No se ha aplicado ningún cambio.".into(),
+                };
                 format!(
-                    "No se ha aplicado ningún cambio. {which} no encontró su fila como se leyó: \
-                     alguien la cambió, o no tienes permiso. Puedes descartar y releer."
+                    "{done} {which} no encontró {what}, o no tienes permiso. Puedes descartar y \
+                     releer."
                 )
             }
-            Phase::Finished(Outcome::Cancelled) => join("Consulta cancelada.", &received),
+            Phase::Finished(Outcome::Cancelled) => match self.kept() {
+                Some(kept) => format!("Cancelado. {kept}"),
+                None => join("Consulta cancelada.", &received),
+            },
             Phase::Finished(Outcome::Stopped(reason)) => join(reason, &received),
             Phase::Finished(Outcome::Failed(error)) => {
                 let message = match self.script.line(current, error.position) {
                     Some(line) => format!("Línea {line}: {error}"),
                     None => error.to_string(),
                 };
-                join(&message, &received)
+                match self.kept() {
+                    Some(kept) => format!("{kept} {message}"),
+                    None => join(&message, &received),
+                }
             }
         }
     }
@@ -1357,7 +1380,7 @@ impl Render for QueryView {
         let status = SharedString::from(self.status());
         let panes = self.panes.as_ref();
         let exportable = self.snapshot.results.get(self.shown).is_some();
-        let inserts = self.tab.change_sql().is_some();
+        let inserts = self.tab.has_inserts();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
         let status_bar = theme.status_bar;

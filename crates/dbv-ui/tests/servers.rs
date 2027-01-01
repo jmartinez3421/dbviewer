@@ -1,7 +1,7 @@
 //! Exportar, importar y filtrar el árbol contra servidores reales.
 //!
 //! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
-//! MySQL en `127.0.0.1:3306`. El filtro usa además el MongoDB de `127.0.0.1:27017`.
+//! MySQL en `127.0.0.1:3306`, y los dos MongoDB de `127.0.0.1`, en los puertos 27017 y 27018.
 //! Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
 
 use std::{
@@ -14,14 +14,16 @@ use std::{
 };
 
 use dbv_app::{
+    edit::{Changes, Editable, RowId, origin},
     explorer::{Content, Explorer},
     export::{self, Format},
     import::{End, Importer, Open, Rows},
-    tab::{Outcome, Phase, Tab},
+    tab::{Outcome, Phase, Snapshot, Tab},
 };
 use dbv_core::{
     connector::{Connector, Credentials, Secret, Target},
-    results::{Limits, ResultStore},
+    edit::NewValue,
+    results::{Cell, Limits, ResultStore},
 };
 use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
@@ -126,13 +128,12 @@ impl Server {
 
     async fn import(&self, path: &Path, table: &[&str]) -> End {
         let table = table.iter().map(|name| (*name).to_owned()).collect();
-        let table = self.importer.table(table).await.unwrap();
         let sheet = self.importer.sheet(open(path), None).await.unwrap();
+        let to = self.importer.destination(table, &sheet).await.unwrap();
         let import = self.importer.load(Rows {
             open: open(path),
-            places: sheet.matches(&table.columns),
             sheet: Arc::new(sheet),
-            table: Arc::new(table),
+            to,
         });
         let mut progress = import.progress();
         let ended = progress.wait_for(|progress| progress.end.is_some()).await;
@@ -153,6 +154,10 @@ impl Server {
     }
 
     /// Lleva la tabla a los tres formatos y de vuelta: debe quedar igual.
+    async fn json(&self, query: &str) -> String {
+        fs::read_to_string(self.export(query, Format::Json).await).unwrap()
+    }
+
     async fn round_trip(&self, path: &[&str], written: &str) {
         let query = format!("select * from {written} order by id");
         let before = self.content(&query).await;
@@ -174,6 +179,174 @@ impl Server {
             assert_eq!(end, End::Done, "{format:?}");
             assert_eq!(self.content(&query).await, before, "{format:?}");
         }
+    }
+}
+
+/// Los dos servidores: uno con transacciones y otro sin ellas.
+fn mongo(database: &str) -> [Server; 2] {
+    let server = |port, user, password| {
+        let target = target("127.0.0.1", port, user, database, "disable");
+        server(Arc::new(MongoConnector), target, password)
+    };
+    [server(27017, "", ""), server(27018, "root", "root")]
+}
+
+const DOCUMENTS: &str = "db.datos.insertMany([
+    { _id: ObjectId('65a000000000000000000001'), nombre: 'Ana', n: 1, peso: 2.0,
+      alta: ISODate('2026-01-02T03:04:05Z'), dir: { calle: 'Mar', piso: 3 }, tags: [1, 'a'] },
+    { _id: 2, nombre: 'Luis \\n ñ', precio: NumberDecimal('1.10'), nada: null,
+      clave: UUID('00112233-4455-6677-8899-aabbccddeeff') }
+])";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita MongoDB"]
+async fn mongodb_documents_survive_json() {
+    for s in mongo("dbv_ida_y_vuelta") {
+        s.run("db.dropDatabase()").await;
+        s.run(DOCUMENTS).await;
+        let query = "db.datos.find().sort({ nombre: 1 })";
+        let before = s.json(query).await;
+        assert!(before.contains("$oid"), "{before}");
+        let file = s.export(query, Format::Json).await;
+        // Sin borrarlos, el primero ya existe y no se queda ninguno.
+        let extra = s.directory.path().join("extra.json");
+        let text = "{\"n\": 1}\n{\"n\": 2}\n{\"_id\": 2}\n{\"n\": 3}\n";
+        fs::write(&extra, text).unwrap();
+        let End::Failed(problem) = s.import(&extra, &["dbv_ida_y_vuelta", "datos"]).await else {
+            panic!("el identificador se repite");
+        };
+        assert!(problem.starts_with("Fila 3: E11000"), "{problem}");
+        assert!(problem.ends_with("Se ha quitado lo que ya se había añadido."));
+        assert_eq!(s.json(query).await, before);
+        s.run("db.datos.deleteMany({})").await;
+        let end = s.import(&file, &["dbv_ida_y_vuelta", "datos"]).await;
+        assert_eq!(end, End::Done);
+        assert_eq!(s.json(query).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita MongoDB"]
+async fn mongodb_reads_a_csv_with_its_types() {
+    for s in mongo("dbv_csv") {
+        s.run("db.dropDatabase()").await;
+        let file = s.directory.path().join("gente.csv");
+        let text = "_id,nombre,edad,cp,dir.calle,dir.piso,alta\n\
+                    1,Ana,30,08001,Mar,3,2026-01-31\n2,Luis,,28001,Sol,,\n";
+        fs::write(&file, text).unwrap();
+        assert_eq!(s.import(&file, &["dbv_csv", "gente"]).await, End::Done);
+        let found = s.json("db.gente.find().sort({ _id: 1 })").await;
+        for expected in [
+            r#"{"_id":1,"nombre":"Ana","edad":30,"cp":"08001","dir":{"calle":"Mar","piso":3},"alta":{"$date":"2026-01-31T00:00:00.000Z"}}"#,
+            r#"{"_id":2,"nombre":"Luis","cp":"28001","dir":{"calle":"Sol"}}"#,
+        ] {
+            assert!(found.contains(expected), "{found}");
+        }
+    }
+}
+
+/// Cambia las filas de `query` como lo hace la tabla.
+async fn edit(
+    s: &Server,
+    query: &str,
+    // Lo que hace otro antes de aplicarlos.
+    meanwhile: Option<(&Server, &str)>,
+    change: impl FnOnce(&Editable, &mut Changes),
+) -> Snapshot {
+    s.run(query).await;
+    let set = s.tab.snapshot().results[0].clone();
+    let syntax = *s.tab.syntax();
+    let path = origin(set.columns(), query, &syntax).unwrap();
+    let table = s.tab.table(path).await.unwrap();
+    let changer = s.tab.changer().unwrap();
+    let editable = Editable::new(set.columns(), query, &syntax, table, changer).unwrap();
+    let mut changes = Changes::default();
+    change(&editable, &mut changes);
+    let plan = editable.plan(&changes).unwrap();
+    if let Some((other, order)) = meanwhile {
+        other.run(order).await;
+    }
+    assert!(
+        s.tab
+            .apply(plan.into_iter().map(|(_, text)| text).collect())
+    );
+    let mut all = s.tab.changes();
+    let ended = all.wait_for(|s| matches!(s.phase, Phase::Finished(_)));
+    let ended = timeout(Duration::from_secs(30), ended).await.unwrap();
+    ended.unwrap().clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita MongoDB"]
+async fn mongodb_documents_are_edited() {
+    let text = |text: &str| NewValue::Text(text.into());
+    for (index, s) in mongo("dbv_cambios").into_iter().enumerate() {
+        s.run("db.dropDatabase()").await;
+        s.run(DOCUMENTS).await;
+        let query = "db.datos.find().sort({ nombre: 1 })";
+        let set = |editable: &Editable, changes: &mut Changes, row, name: &str, value| {
+            let set = s.tab.snapshot().results[0].clone();
+            let window = set.view(row..row + 1);
+            let original = editable.original(|column| match window.get(row, column)? {
+                Cell::Loaded(value) => Some(value.into()),
+                Cell::Pending => None,
+            });
+            let columns = &editable.table().columns;
+            let place = columns.iter().position(|column| column.name == name);
+            let place = place.unwrap_or_else(|| panic!("falta {name}"));
+            editable.check(place, &value, original.as_deref()).unwrap();
+            changes.set(RowId::Read(row), place, value, original);
+        };
+        let done = edit(&s, query, None, |editable, changes| {
+            set(editable, changes, 0, "nombre", text("Eva"));
+            set(editable, changes, 0, "peso", text("3"));
+            set(editable, changes, 0, "tags", NewValue::Default);
+            set(editable, changes, 0, "nada", NewValue::Null);
+            set(
+                editable,
+                changes,
+                0,
+                "dir",
+                text("{ calle: 'Mar', piso: 4, cp: '08' }"),
+            );
+            set(
+                editable,
+                changes,
+                1,
+                "(otros campos)",
+                text("{ nuevo: [1] }"),
+            );
+            changes.insert();
+        })
+        .await;
+        let applied = matches!(
+            done.phase,
+            Phase::Finished(Outcome::Applied { changes: 3, .. })
+        );
+        assert!(applied, "{:?}", done.phase);
+        let found = s.json(query).await;
+        for expected in [
+            r#""nombre":"Eva","n":1,"peso":3.0,"#,
+            r#""dir":{"calle":"Mar","piso":4,"cp":"08"},"nada":null}"#,
+            r#""nuevo":[1]}"#,
+        ] {
+            assert!(found.contains(expected), "{expected}\n{found}");
+        }
+        assert!(!found.contains("tags"), "{found}");
+        // Alguien cambia el segundo documento entretanto.
+        let other = mongo("dbv_cambios").into_iter().nth(index).unwrap();
+        let meanwhile = "db.datos.updateOne({ _id: 2 }, { $set: { nombre: 'Luisa' } })";
+        let done = edit(&s, query, Some((&other, meanwhile)), |editable, changes| {
+            set(editable, changes, 1, "n", text("50"));
+            set(editable, changes, 2, "nombre", text("Otro"));
+        })
+        .await;
+        let conflict = Outcome::Conflict { statement: 1 };
+        assert_eq!(done.phase, Phase::Finished(conflict));
+        // Solo con transacciones se puede deshacer el primero.
+        assert_eq!(done.kept, index);
+        let count = s.json("db.datos.find({ n: 50 })").await;
+        assert_eq!(count.contains("50"), index == 1, "{count}");
     }
 }
 

@@ -10,7 +10,7 @@ Explora, consulta y edita PostgreSQL, MySQL y MongoDB desde la misma ventana.
 
 <a href="https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
-Versión 0.2.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
+Versión 0.3.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
 
 <img src="docs/imagenes/principal.png" alt="Una consulta de Ferroquery en modo oscuro, con el árbol de tablas a la izquierda, el SQL arriba y las filas debajo">
 
@@ -49,6 +49,8 @@ Versión 0.2.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 
 - **Escribe `find`, `aggregate`** y las demás órdenes de la consola de MongoDB.
 - **Descubre los campos** de cada colección, con el porcentaje de documentos que los tienen.
+- **Cambia los documentos en la tabla**, también los campos anidados, y revisa las órdenes antes de aplicarlas.
+- **Importa JSON y CSV** a una colección. Entiende los archivos de `mongoexport` y conserva los tipos.
 - **Pega tu cadena** `mongodb://` o `mongodb+srv://` y el formulario se rellena solo.
 
 ### Tener todas tus conexiones a mano
@@ -71,7 +73,7 @@ Siete temas, claros y oscuros, que distinguen tablas, columnas, alias y funcione
 | --- | --- |
 | **Explorador completo** | Tablas, vistas, columnas, claves, índices, funciones, procedimientos y disparadores, con su DDL |
 | **Filtro global** | Encuentra cualquier tabla de la conexión, aunque no hayas abierto su esquema |
-| **Importar y exportar** | CSV, JSON y SQL, también los archivos de `mysqldump` y `pg_dump --inserts` |
+| **Importar y exportar** | CSV, JSON y SQL, también los archivos de `mysqldump`, `pg_dump --inserts` y `mongoexport` |
 | **Favoritos e historial** | Guarda las consultas que repites y recupera las que ejecutaste |
 | **Nada se pierde** | Las pestañas se guardan mientras escribes; una cerrada se recupera durante 7 días |
 | **Transacciones** | Modo manual por pestaña, con confirmar y deshacer |
@@ -88,6 +90,11 @@ El detalle de cada función está en el [manual](docs/manual.md).
 Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si quieres. Desde la 0.1.0, que aún no lo hacía, descarga la nueva y reemplaza la anterior. Tus conexiones, contraseñas y favoritos se conservan.
 
 ## Novedades
+
+### 0.3.0
+
+- MongoDB: cambiar, añadir y borrar documentos en la tabla, revisando antes los cambios.
+- MongoDB: importar documentos de un JSON o un CSV, y exportarlos sin perder sus tipos.
 
 ### 0.2.0
 
@@ -109,7 +116,6 @@ Todas las versiones están en [Releases](https://github.com/jmartinez3421/ferroq
 
 ## Lo que todavía no hace
 
-- Editar documentos de MongoDB en la tabla, ni importarlos de un archivo.
 - Supabase funciona a través de PostgreSQL, pero falta probarlo con un proyecto real. Tampoco se ha probado con Atlas ni en un Mac con Intel.
 
 ## Para desarrolladores

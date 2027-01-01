@@ -407,15 +407,35 @@ async fn columns_join_the_fields_of_every_document() {
     )
     .await;
     let output = one(s, "db.t.find({}).sort({ _id: 1 })").await;
-    assert_eq!(output.names(), ["_id", "a", "b"]);
+    // La última, para los campos que se quieran añadir.
+    assert_eq!(output.names(), ["_id", "a", "b", "(otros campos)"]);
     assert_eq!(output.columns[1].native_type, "int | string");
     assert_eq!(
         output.rows,
         [
-            [Value::Int(1), Value::Int(1), Value::Missing],
-            [Value::Int(2), text("x"), Value::Null],
+            [Value::Int(1), Value::Int(1), Value::Missing, Value::Missing],
+            [Value::Int(2), text("x"), Value::Null, Value::Missing],
         ]
     );
+    // Solo lo que se ve como está guardado se puede cambiar.
+    let places = |output: &Output| {
+        let origins = output.columns.iter().map(|column| column.origin.clone());
+        let names = origins.map(|origin| origin.map(|origin| origin.column));
+        names.collect::<Vec<_>>()
+    };
+    let whole = places(&output);
+    assert_eq!(whole[3].as_deref(), Some("(otros campos)"));
+    let origin = output.columns[1].origin.as_ref().unwrap();
+    assert_eq!(origin.table, ["dbv_columnas", "t"]);
+    let chosen = one(s, "db.t.find({}, { a: 1 })").await;
+    assert_eq!(places(&chosen), [Some("_id".into()), Some("a".into())]);
+    for computed in [
+        "db.t.find({}, { a: { $add: ['$a', 1] } }).limit(1)",
+        "db.t.aggregate([{ $match: {} }])",
+    ] {
+        let output = one(s, computed).await;
+        assert!(places(&output).iter().all(Option::is_none), "{computed}");
+    }
     // Lo que aparece en otra tanda no se pierde.
     let output = one(s, "db.t.find({}).sort({ _id: 1 }).batchSize(1)").await;
     assert_eq!(output.names(), ["_id", "a", "(otros campos)"]);
@@ -424,7 +444,10 @@ async fn columns_join_the_fields_of_every_document() {
         output.rows[1][2],
         Value::Document(vec![("b".into(), Value::Null)])
     );
-    assert_eq!(one(s, "db.nada.find({})").await.names(), ["_id"]);
+    assert_eq!(
+        one(s, "db.nada.find({})").await.names(),
+        ["_id", "(otros campos)"]
+    );
 }
 
 #[tokio::test]
@@ -658,7 +681,7 @@ async fn a_cancellation_that_arrives_late_hits_nothing_else() {
         };
         tokio::join!(cancel, running);
         let next = run(&mut *session, "db.uno.find({})").await;
-        assert_eq!(next.unwrap().rows, [[Value::Int(7)]], "ronda {round}");
+        assert_eq!(next.unwrap().rows[0][0], Value::Int(7), "ronda {round}");
     }
 }
 
@@ -724,7 +747,7 @@ async fn the_explorer_shows_what_there_is() {
     assert!(s.keys(&object("nada")).await.unwrap().is_empty());
 
     let preview = MongoConnector.preview(&object("stats"));
-    assert_eq!(one(s, &preview).await.rows, [[Value::Int(1)]]);
+    assert_eq!(one(s, &preview).await.rows[0][0], Value::Int(1));
 
     // Lo que crea una colección sirve para crearla de nuevo.
     let definition = s.definition(&object("ventas")).await.unwrap();

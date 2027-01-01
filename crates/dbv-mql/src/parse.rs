@@ -50,26 +50,19 @@ const NO_JAVASCRIPT: &str = "Aquí no se ejecuta JavaScript: solo órdenes suelt
 
 /// Lee una sola orden.
 pub fn parse(text: &str) -> Result<Statement> {
-    let all = tokens(text);
-    if let Some(open) = all.iter().find(|token| token.open) {
-        let what = match open.kind {
-            Kind::Comment => "Falta cerrar este comentario.",
-            _ => "Falta cerrar estas comillas.",
-        };
-        return Err(Problem::new(open.range.clone(), what));
-    }
-    let mut parser = Parser {
-        tokens: all.into_iter().filter(Token::is_code).collect(),
-        at: 0,
-        end: text.trim_end().len(),
-        depth: 0,
-    };
+    let mut parser = Parser::new(text)?;
     let statement = parser.statement()?;
     parser.eat(";");
-    match parser.peek() {
-        None => Ok(statement),
-        Some(token) => Err(Problem::new(token.range.clone(), "Aquí sobra algo.")),
-    }
+    parser.finish()?;
+    Ok(statement)
+}
+
+/// Lee un valor suelto, como los que se pasan a una orden.
+pub fn value(text: &str) -> Result<Value> {
+    let mut parser = Parser::new(text)?;
+    let node = parser.value()?;
+    parser.finish()?;
+    Ok(node.value)
 }
 
 struct Parser<'a> {
@@ -80,6 +73,31 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn new(text: &'a str) -> Result<Self> {
+        let all = tokens(text);
+        if let Some(open) = all.iter().find(|token| token.open) {
+            let what = match open.kind {
+                Kind::Comment => "Falta cerrar este comentario.",
+                _ => "Falta cerrar estas comillas.",
+            };
+            return Err(Problem::new(open.range.clone(), what));
+        }
+        Ok(Self {
+            tokens: all.into_iter().filter(Token::is_code).collect(),
+            at: 0,
+            end: text.trim_end().len(),
+            depth: 0,
+        })
+    }
+
+    /// No queda nada por leer.
+    fn finish(&self) -> Result<()> {
+        match self.peek() {
+            None => Ok(()),
+            Some(token) => Err(Problem::new(token.range.clone(), "Aquí sobra algo.")),
+        }
+    }
+
     fn peek(&self) -> Option<&Token<'a>> {
         self.tokens.get(self.at)
     }
@@ -433,6 +451,19 @@ pub const CONSTRUCTORS: &[(&str, &str)] = &[
     ("Timestamp", "segundos, orden"),
     ("UUID", "\"uuid\""),
 ];
+
+/// Crea un valor como si se llamara a esa función.
+pub(crate) fn build(name: &str, arguments: Vec<Value>) -> Option<Value> {
+    let call = Call {
+        name: Key {
+            range: 0..0,
+            text: name.to_owned(),
+        },
+        arguments: arguments.into_iter().map(Node::from).collect(),
+        range: 0..0,
+    };
+    construct(&call).ok()
+}
 
 fn construct(call: &Call) -> Result<Value> {
     let fail = |message: &str| Err(Problem::new(call.range.clone(), message));

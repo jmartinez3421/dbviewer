@@ -88,7 +88,9 @@ pub(crate) fn read(value: RawBsonRef<'_>) -> Value {
         },
         RawBsonRef::Binary(x) => match (x.subtype, uuid(x.bytes)) {
             (BinarySubtype::Uuid, Some(text)) => native("uuid", text),
-            _ => Value::Bytes(x.bytes.to_vec()),
+            (BinarySubtype::Generic, _) => Value::Bytes(x.bytes.to_vec()),
+            // Así se conserva su clase.
+            _ => native("binData", bin_data(x.subtype, x.bytes)),
         },
         RawBsonRef::Array(items) => Value::List(list(items)),
         RawBsonRef::Document(fields) => Value::Document(document(fields)),
@@ -112,6 +114,11 @@ pub(crate) fn document(fields: &RawDocument) -> Vec<(String, Value)> {
         .collect()
 }
 
+fn bin_data(subtype: BinarySubtype, bytes: &[u8]) -> String {
+    let (subtype, content) = (u8::from(subtype), write::base64(bytes));
+    format!("BinData({subtype}, \"{content}\")")
+}
+
 fn uuid(bytes: &[u8]) -> Option<String> {
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let parts = [0..8, 8..12, 12..16, 16..20, 20..32];
@@ -126,7 +133,7 @@ pub(crate) fn send(fields: mql::Document) -> Document {
         .collect()
 }
 
-fn send_value(value: mql::Value) -> Bson {
+pub(crate) fn send_value(value: mql::Value) -> Bson {
     match value {
         mql::Value::Null => Bson::Null,
         mql::Value::Bool(x) => Bson::Boolean(x),
@@ -181,6 +188,8 @@ pub(crate) fn shell(value: &Bson) -> String {
         Bson::Double(x) if x.is_nan() => "NaN".into(),
         Bson::Double(x) if x.is_infinite() && *x > 0.0 => "Infinity".into(),
         Bson::Double(x) if x.is_infinite() => "-Infinity".into(),
+        // Sin los decimales se leería como un entero.
+        Bson::Double(x) if x.fract() == 0.0 => format!("{x:.1}"),
         Bson::Double(x) => x.to_string(),
         Bson::Decimal128(x) => format!("Decimal128(\"{x}\")"),
         Bson::String(x) | Bson::Symbol(x) => write::text(x),
@@ -196,20 +205,21 @@ pub(crate) fn shell(value: &Bson) -> String {
         Bson::Timestamp(x) => format!("Timestamp({}, {})", x.time, x.increment),
         Bson::MinKey => "MinKey()".into(),
         Bson::MaxKey => "MaxKey()".into(),
-        Bson::JavaScriptCode(code)
-        | Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code, .. }) => {
-            format!("Code({})", write::text(code))
+        Bson::JavaScriptCode(code) => format!("Code({})", write::text(code)),
+        // Estos dos no se pueden volver a leer.
+        Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code, scope }) => {
+            format!("Code({}, {})", write::text(code), shell_document(scope))
         }
+        Bson::DbPointer(_) => "DBPointer()".into(),
         Bson::Binary(x) => match (x.subtype, uuid(&x.bytes)) {
             (BinarySubtype::Uuid, Some(text)) => format!("UUID(\"{text}\")"),
-            _ => x.to_string(),
+            _ => bin_data(x.subtype, &x.bytes),
         },
         Bson::Array(items) => {
             let items: Vec<_> = items.iter().map(shell).collect();
             format!("[{}]", items.join(", "))
         }
         Bson::Document(fields) => shell_document(fields),
-        Bson::DbPointer(_) => "null".into(),
     }
 }
 

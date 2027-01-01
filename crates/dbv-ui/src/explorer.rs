@@ -57,6 +57,8 @@ pub struct ExplorerView {
     defining: Option<Task<()>>,
     /// El motor admite importar archivos.
     importable: bool,
+    /// Además, puede ejecutar scripts.
+    scripts: bool,
     _filtering: Subscription,
     _changes: Task<()>,
 }
@@ -92,14 +94,15 @@ impl ExplorerView {
             filter,
             defining: None,
             importable: false,
+            scripts: false,
             _filtering: filtering,
             _changes: listen,
         }
     }
 
     /// Ofrece importar archivos.
-    pub fn set_importable(&mut self, importable: bool) {
-        self.importable = importable;
+    pub fn set_importable(&mut self, importable: bool, scripts: bool) {
+        (self.importable, self.scripts) = (importable, scripts);
     }
 
     /// Vuelve a leer los objetos, sin cerrar los que están abiertos.
@@ -163,6 +166,8 @@ impl ExplorerView {
                 let (path, kind, open) = (row.path.clone(), *kind, *open);
                 let (data, definition) = (path.clone(), path.clone());
                 let target = path.clone();
+                let receives =
+                    self.importable && matches!(kind, ObjectKind::Table | ObjectKind::Collection);
                 let arrow = if open {
                     IconName::ChevronDown
                 } else {
@@ -191,13 +196,16 @@ impl ExplorerView {
                                 })),
                         )
                     })
-                    .when(self.importable && kind == ObjectKind::Table, |line| {
+                    .when(receives, |line| {
                         line.child(
                             hidden(Button::new(("import", index)))
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Upload)
-                                .tooltip("Importar filas de un archivo")
+                                .tooltip(match kind {
+                                    ObjectKind::Collection => "Importar documentos de un archivo",
+                                    _ => "Importar filas de un archivo",
+                                })
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(ExplorerEvent::Import(target.clone()));
@@ -474,7 +482,7 @@ impl Render for ExplorerView {
                             .tooltip("Actualizar")
                             .on_click(cx.listener(|view, _, _, _| view.explorer.refresh())),
                     )
-                    .children(self.importable.then(|| {
+                    .children(self.scripts.then(|| {
                         Button::new("run-file")
                             .ghost()
                             .small()

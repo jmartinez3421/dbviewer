@@ -166,6 +166,11 @@ impl Grid {
         self.change(if undo { Changes::undo } else { Changes::redo });
     }
 
+    /// Quita los cambios que ya están guardados.
+    pub fn forget(&mut self, rows: &[RowId]) {
+        self.change(|changes| changes.forget(rows));
+    }
+
     pub fn discard(&mut self) {
         self.cell = None;
         self.change(|changes| *changes = Changes::default());
@@ -205,11 +210,11 @@ impl Grid {
     pub fn write(&mut self, row: RowId, column: usize, value: NewValue) -> Result<(), String> {
         let edits = self.edits.as_ref().ok_or("No se puede editar.")?;
         let (place, _) = edits.editable.column(column).ok_or(CALCULATED)?;
-        edits.editable.check(place, &value)?;
         if edits.changes.is_deleted(row) {
             return Err(DELETED.into());
         }
         let original = self.original(row)?;
+        edits.editable.check(place, &value, original.as_deref())?;
         self.change(|changes| changes.set(row, place, value, original));
         Ok(())
     }
@@ -231,19 +236,29 @@ impl Grid {
         if edits.changes.is_deleted(row) {
             return Err(DELETED.into());
         }
+        if matches!(row, RowId::Read(_)) && edits.editable.is_fixed(found) {
+            return Err(format!(
+                "El {} de un documento no se puede cambiar.",
+                found.name
+            ));
+        }
         let text = match (self.written(row, column), row) {
             (Some(NewValue::Text(text)), _) => text.clone(),
             (Some(_), _) | (None, RowId::New(_)) => String::new(),
             (None, RowId::Read(row)) => {
                 let window = self.result.as_ref().map(|set| set.view(row..row + 1));
                 match window.as_ref().and_then(|window| window.get(row, column)) {
-                    Some(Cell::Loaded(value)) => full_text(value).unwrap_or_default(),
+                    Some(Cell::Loaded(value)) => {
+                        edits.editable.text(&value.into()).unwrap_or_default()
+                    }
                     _ => return Err("El valor aún se está leyendo del disco.".into()),
                 }
             }
         };
         match text.len() > MAX_EDIT {
-            true => Err("Es demasiado largo para editarlo aquí. Usa un UPDATE.".into()),
+            true => {
+                Err("Es demasiado largo para editarlo aquí: escribe la orden en el editor.".into())
+            }
             false => Ok(text),
         }
     }
@@ -326,7 +341,10 @@ impl Grid {
                 None => ("NULL".into(), false),
             },
             Some(Cell::Pending) => ("…".into(), false),
-            None if row < self.new.len() => ("por defecto".into(), false),
+            // En un documento, el campo no está.
+            None if row < self.new.len() && !self.tab.has_documents() => {
+                ("por defecto".into(), false)
+            }
             None => (SharedString::default(), false),
         })
     }

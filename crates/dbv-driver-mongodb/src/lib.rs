@@ -10,7 +10,8 @@
 //! # Columnas
 //!
 //! Los documentos de una colección pueden tener campos distintos. Las columnas son los campos
-//! de la primera tanda; lo que aparezca después va en una última columna.
+//! de la primera tanda; lo que aparezca después va en una última columna. Un `find()` siempre
+//! la tiene, aunque esté vacía, porque en ella se escriben los campos que se quieran añadir.
 //!
 //! # Opciones de conexión
 //!
@@ -24,6 +25,7 @@
 
 mod cancel;
 mod connect;
+mod edit;
 mod error;
 mod relay;
 mod schema;

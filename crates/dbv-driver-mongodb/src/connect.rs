@@ -6,9 +6,9 @@ use dbv_core::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
     },
+    edit::Changer,
     error::{DbError, ErrorKind},
 };
-use dbv_mql::write;
 use dbv_transport::{
     route::Route,
     tls::{Tls, Verification},
@@ -21,6 +21,7 @@ use mongodb::{
 };
 
 use crate::{
+    edit::{MongoChanges, path},
     error::code,
     relay::{Path, Relay},
     session::MongoSession,
@@ -45,13 +46,13 @@ impl Connector for MongoConnector {
         Syntax::MONGODB
     }
 
+    fn changer(&self) -> Option<&'static dyn Changer> {
+        Some(&MongoChanges)
+    }
+
     fn preview(&self, object: &[String]) -> String {
         match object {
-            [database, name] => format!(
-                "db.getSiblingDB({}){}.find({{}})",
-                write::text(database),
-                write::collection(name)
-            ),
+            [database, name] => format!("{}.find({{}})", path(database, name)),
             _ => "show dbs".into(),
         }
     }

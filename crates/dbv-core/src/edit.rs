@@ -47,7 +47,7 @@ impl TableColumn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewValue {
     Null,
-    /// El que ponga el servidor.
+    /// El que ponga el servidor. Un documento se queda sin ese campo.
     Default,
     /// Texto que el servidor convierte al tipo de la columna.
     Text(String),
@@ -71,8 +71,93 @@ pub enum Change {
     },
 }
 
-/// Cómo escribe un motor las sentencias que cambian filas.
-pub trait ChangeSql: Send + Sync {
+/// Cómo escribe un motor lo que cambia sus filas o sus documentos.
+pub trait Changer: Send + Sync {
+    /// Escribe lo que tecleó el usuario. `before` es el valor leído, si la fila ya existe.
+    fn literal(
+        &self,
+        column: &TableColumn,
+        before: Option<&Value>,
+        value: &NewValue,
+    ) -> Result<String, String>;
+
+    /// Sentencia que aplica un cambio, sin separador al final.
+    fn statement(&self, table: &Table, change: &Change) -> Result<String, String>;
+
+    /// `None` si guarda filas con columnas fijas.
+    fn documents(&self) -> Option<&dyn Documents> {
+        None
+    }
+}
+
+/// Lo propio de un motor que guarda documentos. Cada uno puede tener sus campos, así que
+/// admiten también los que [`Table`] no describe.
+pub trait Documents: Send + Sync {
+    /// Nombre de la columna con los campos que no tienen la suya. Su valor es un documento.
+    fn others(&self) -> &'static str;
+
+    /// Una lista o un documento, como se escriben en una orden. `None` si es un valor
+    /// suelto o si tiene algo que no se sabe escribir.
+    fn text(&self, value: &Value) -> Option<String>;
+
+    /// Un documento ya guardado no puede cambiar este campo.
+    fn is_fixed(&self, column: &TableColumn) -> bool;
+
+    /// Un valor leído, como JSON que conserva su tipo.
+    fn write_json(&self, value: &Value) -> Option<String>;
+
+    /// Un valor suelto de un archivo, como se escribe en una orden.
+    fn read(&self, kind: FieldKind, text: &str) -> Result<String, String>;
+
+    /// Junta unos campos ya escritos. `nested` indica que los puntos de un nombre separan
+    /// un documento de lo que lleva dentro.
+    fn document(&self, fields: &[(&str, String)], nested: bool) -> Result<NewDocument, String>;
+
+    /// Orden que añade documentos hasta que uno falla, y dónde empieza cada uno en ella. El
+    /// error lleva la posición del que falló.
+    fn insert(&self, path: &[String], documents: &[NewDocument]) -> (String, Vec<usize>);
+
+    /// Orden que borra los documentos con esos identificadores.
+    fn remove(&self, path: &[String], ids: &[String]) -> String;
+}
+
+/// Cómo se entiende una columna de un archivo que va a unos documentos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Text,
+    Number,
+    Bool,
+    Date,
+    /// El identificador que genera el motor.
+    Id,
+    /// Cualquier valor, con su tipo.
+    Json,
+}
+
+/// Un documento escrito como va en una orden, con su identificador.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDocument {
+    pub id: String,
+    pub text: String,
+}
+
+impl<T: ChangeSql> Changer for T {
+    fn literal(
+        &self,
+        column: &TableColumn,
+        _: Option<&Value>,
+        value: &NewValue,
+    ) -> Result<String, String> {
+        literal(self, column, value)
+    }
+
+    fn statement(&self, table: &Table, change: &Change) -> Result<String, String> {
+        statement(self, table, change)
+    }
+}
+
+/// Cómo escribe un motor de SQL las sentencias que cambian filas.
+pub trait ChangeSql: Changer {
     fn name(&self, name: &str) -> String;
 
     fn text(&self, text: &str) -> String;

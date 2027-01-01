@@ -25,6 +25,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
     cancel::{Control, MongoCanceller},
+    edit,
     error::{code, translate},
     relay::Relay,
     schema::{self, Sample},
@@ -425,11 +426,22 @@ impl Session for MongoSession {
         })
     }
 
-    fn table<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, DbResult<Table>> {
-        let state = self.state();
+    fn table<'a>(&'a mut self, path: &'a [String]) -> BoxFuture<'a, DbResult<Table>> {
         Box::pin(async move {
-            let message = "Los documentos se cambian con updateOne() y replaceOne().";
-            Err(unsupported(message, state))
+            self.alive()?;
+            let (mut kind, mut fields) = (None, Vec::new());
+            if let [database, collection] = path {
+                let command = doc! { "listCollections": 1, "filter": { "name": collection } };
+                let found = self.outside(self.documents(database, command).await)?;
+                kind = found
+                    .first()
+                    .and_then(|info| info.get_str("type").ok())
+                    .map(str::to_owned);
+                if kind.as_deref() == Some("collection") {
+                    fields = self.sample(database, collection).await?.columns();
+                }
+            }
+            edit::table(path, kind.as_deref(), fields, self.state())
         })
     }
 

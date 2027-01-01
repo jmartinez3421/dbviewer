@@ -7,9 +7,10 @@ use std::{
 };
 
 use dbv_core::{
-    edit::{NewValue, TableColumn},
+    edit::{Documents, FieldKind, NewValue, TableColumn},
     value::LogicalType,
 };
+use dbv_mql::dates;
 use serde::{
     Deserialize, Deserializer,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -49,6 +50,8 @@ pub struct Sheet {
     pub rows: u64,
     /// Las primeras filas, como texto. `None` es un nulo o un campo que falta.
     pub sample: Vec<Vec<Option<String>>>,
+    /// Lo que parece haber en cada columna.
+    pub kinds: Vec<FieldKind>,
 }
 
 #[derive(Debug)]
@@ -93,7 +96,9 @@ impl Sheet {
             columns: Vec::new(),
             rows: 0,
             sample: Vec::new(),
+            kinds: Vec::new(),
         };
+        let mut guesses: Vec<Guess> = Vec::new();
         let mut read = || -> Result<(), Problem> {
             sheet.layout = match layout {
                 Some(layout) => layout,
@@ -105,6 +110,11 @@ impl Sheet {
                     return Err(Problem(ABANDONED.into()));
                 }
                 *rows += 1;
+                if guesses.len() < fields.len() {
+                    guesses.resize_with(fields.len(), Guess::default);
+                }
+                let seen = guesses.iter_mut().zip(fields);
+                seen.for_each(|(guess, field)| guess.look(field));
                 if sample.len() < SAMPLE {
                     sample.push(fields.iter().map(Field::shown).collect());
                 }
@@ -116,6 +126,8 @@ impl Sheet {
         if sheet.columns.is_empty() {
             return Err("El archivo no tiene filas.".into());
         }
+        guesses.resize_with(sheet.columns.len(), Guess::default);
+        sheet.kinds = guesses.iter().map(Guess::kind).collect();
         for row in &mut sheet.sample {
             row.resize(sheet.columns.len(), None);
         }
@@ -151,6 +163,68 @@ impl Sheet {
             }
         }
         places
+    }
+}
+
+/// Lo que pueden ser todos los valores vistos de una columna.
+struct Guess {
+    /// Ninguno, si solo puede ser texto.
+    kinds: Vec<FieldKind>,
+    empty: bool,
+}
+
+impl Default for Guess {
+    fn default() -> Self {
+        use FieldKind::{Bool, Date, Id, Json, Number};
+        Self {
+            kinds: vec![Number, Bool, Date, Id, Json],
+            empty: true,
+        }
+    }
+}
+
+impl Guess {
+    fn look(&mut self, field: &Field) {
+        match field {
+            // Ya dice de qué tipo es.
+            Field::Json(_) => {
+                (self.kinds, self.empty) = (vec![FieldKind::Json], false);
+            }
+            Field::Text { text, .. } if !field.is_null(false) => {
+                self.empty = false;
+                self.kinds.retain(|kind| fits(*kind, text));
+            }
+            _ => {}
+        }
+    }
+
+    fn kind(&self) -> FieldKind {
+        let first = self.kinds.first().filter(|_| !self.empty);
+        first.copied().unwrap_or(FieldKind::Text)
+    }
+}
+
+fn fits(kind: FieldKind, text: &str) -> bool {
+    match kind {
+        FieldKind::Text => true,
+        // Un código como `007`, o con más cifras de las que caben, es un texto.
+        FieldKind::Number => {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+            let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            let size = digits.len() <= if digits.contains('.') { 16 } else { 18 };
+            let code = whole.len() > 1 && whole.starts_with('0');
+            size && !code && number(whole) && number(fraction)
+        }
+        FieldKind::Bool => ["true", "false"]
+            .iter()
+            .any(|b| text.eq_ignore_ascii_case(b)),
+        FieldKind::Date => dates::parse(text).is_some(),
+        FieldKind::Id => text.len() == 24 && text.bytes().all(|b| b.is_ascii_hexdigit()),
+        FieldKind::Json => {
+            text.starts_with(['{', '['])
+                && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+        }
     }
 }
 
@@ -276,6 +350,41 @@ impl Field {
                 "null" => None,
                 raw => Some(string(raw).unwrap_or_else(|| raw.to_owned())),
             },
+        }
+    }
+
+    /// No hay valor. En un texto, `null` puede ser una palabra.
+    fn is_null(&self, text: bool) -> bool {
+        match self {
+            Self::Missing => true,
+            Self::Json(raw) => raw.get() == "null",
+            Self::Text {
+                text: value,
+                quoted,
+            } => {
+                let word = value.eq_ignore_ascii_case("null");
+                let nothing = value.is_empty() || value == r"\N";
+                nothing && (!quoted || !text) || word && !text
+            }
+        }
+    }
+
+    /// El valor que tendría en un documento, como se escribe en una orden. `None` si se
+    /// queda sin ese campo.
+    pub(crate) fn document_value(
+        &self,
+        documents: &dyn Documents,
+        kind: FieldKind,
+    ) -> Result<Option<String>, String> {
+        let text = match self {
+            Self::Missing => return Ok(None),
+            Self::Json(raw) => return documents.read(FieldKind::Json, raw.get()).map(Some),
+            Self::Text { text, .. } => text,
+        };
+        match self.is_null(kind == FieldKind::Text) {
+            true if text.is_empty() => Ok(None),
+            true => Ok(Some("null".into())),
+            false => documents.read(kind, text).map(Some),
         }
     }
 
@@ -570,6 +679,22 @@ mod tests {
             writable: name != "total",
             numbered: false,
         }
+    }
+
+    #[test]
+    fn the_kind_of_each_column_is_guessed() {
+        use FieldKind::{Bool, Date, Id, Json, Number, Text};
+        let kinds = |text| read(text, None).unwrap().kinds;
+        let found = kinds(
+            "n,código,ok,día,id,lista,nada,mezcla,largo\n\
+             1,007,true,2026-01-31,65a000000000000000000001,\"[1, 2]\",,1,1234567890123456789\n\
+             -2.5,12,FALSE,2026-01-31T10:00:00Z,,{},,a,1\n",
+        );
+        assert_eq!(
+            found,
+            [Number, Text, Bool, Date, Id, Json, Text, Text, Text]
+        );
+        assert_eq!(kinds(r#"[{"a": "1"}, {"a": null, "b": 2}]"#), [Json, Json]);
     }
 
     #[test]

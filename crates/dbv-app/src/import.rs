@@ -1,5 +1,5 @@
-//! Lleva un archivo a la base de datos: filas de un CSV o un JSON a una tabla, o las
-//! sentencias de un script.
+//! Lleva un archivo a la base de datos: filas de un CSV o un JSON a una tabla o a una
+//! colección, o las sentencias de un script.
 //!
 //! Usa su propia conexión, así que no toca la transacción ni las variables de ninguna
 //! pestaña. Primero se lee el archivo entero sin escribir nada.
@@ -13,7 +13,7 @@ use std::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{BoxFuture, Connector, Credentials, DbResult, Target},
-    edit::{ChangeSql, Table},
+    edit::{ChangeSql, Changer, Documents, FieldKind, Table},
 };
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -93,16 +93,41 @@ pub struct Importer {
     connector: Arc<dyn Connector>,
     target: Target,
     credentials: Credentials,
-    sql: &'static dyn ChangeSql,
+    changer: &'static dyn Changer,
+    /// `None` si no habla SQL.
+    sql: Option<&'static dyn ChangeSql>,
 }
 
-/// Filas de un archivo y el sitio de cada una de sus columnas.
+/// Filas de un archivo y a dónde van.
 pub struct Rows {
     pub open: Open,
     pub sheet: Arc<Sheet>,
-    pub table: Arc<Table>,
-    /// Columna de la tabla a la que va cada columna del archivo.
-    pub places: Vec<Option<usize>>,
+    pub to: Destination,
+}
+
+#[derive(Clone)]
+pub enum Destination {
+    Table {
+        table: Arc<Table>,
+        /// Columna de la tabla a la que va cada columna del archivo.
+        places: Vec<Option<usize>>,
+    },
+    /// Cada columna del archivo es un campo.
+    Documents {
+        path: Vec<String>,
+        /// Cómo se entiende cada una, si se importa.
+        kinds: Vec<Option<FieldKind>>,
+    },
+}
+
+impl Destination {
+    /// Se importa alguna columna.
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Table { places, .. } => places.iter().any(Option::is_some),
+            Self::Documents { kinds, .. } => kinds.iter().any(Option::is_some),
+        }
+    }
 }
 
 impl Importer {
@@ -115,7 +140,8 @@ impl Importer {
     ) -> Option<Self> {
         Some(Self {
             runtime: runtime.clone(),
-            sql: connector.change_sql()?,
+            changer: connector.changer()?,
+            sql: connector.change_sql(),
             connector,
             target,
             credentials,
@@ -124,6 +150,38 @@ impl Importer {
 
     pub fn syntax(&self) -> Syntax {
         self.connector.syntax()
+    }
+
+    /// Puede ejecutar scripts de SQL.
+    pub fn has_scripts(&self) -> bool {
+        self.sql.is_some()
+    }
+
+    fn documents(&self) -> Option<&'static dyn Documents> {
+        self.changer.documents()
+    }
+
+    /// A dónde irían las filas de `sheet` en `path`, según sus nombres y lo que traen.
+    pub async fn destination(
+        &self,
+        path: Vec<String>,
+        sheet: &Sheet,
+    ) -> Result<Destination, String> {
+        if let Some(documents) = self.documents() {
+            // No es un campo, sino varios: aparece al exportar a CSV.
+            let chosen =
+                |(name, kind): (&String, &FieldKind)| (name != documents.others()).then_some(*kind);
+            let kinds = sheet.columns.iter().zip(&sheet.kinds).map(chosen);
+            return Ok(Destination::Documents {
+                path,
+                kinds: kinds.collect(),
+            });
+        }
+        let table = self.table(path).await.map_err(|error| error.to_string())?;
+        Ok(Destination::Table {
+            places: sheet.matches(&table.columns),
+            table: Arc::new(table),
+        })
     }
 
     /// Describe la tabla que recibirá las filas.
@@ -168,7 +226,8 @@ impl Importer {
         })
     }
 
-    /// Añade las filas: todas o ninguna.
+    /// Añade las filas: todas o ninguna. Con documentos no hay una transacción: si algo
+    /// falla, se quitan los que ya se hubieran añadido.
     pub fn load(&self, rows: Rows) -> Import {
         self.start(load::Work::Rows(rows))
     }

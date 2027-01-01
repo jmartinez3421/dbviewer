@@ -2,8 +2,10 @@
 
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 
-use dbv_app::import::{End, Import, Importer, Layout, Open, Progress, Rows, Script, Sheet};
-use dbv_core::edit::Table;
+use dbv_app::import::{
+    Destination, End, Import, Importer, Layout, Open, Progress, Rows, Script, Sheet,
+};
+use dbv_core::edit::FieldKind;
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
@@ -32,6 +34,27 @@ const SEPARATORS: [(u8, &str); 4] = [
     (b'|', "Barra vertical"),
 ];
 
+const NOTHING: &str = "No importar";
+
+/// Cómo se puede entender una columna de un CSV.
+const KINDS: [(FieldKind, &str); 6] = [
+    (FieldKind::Text, "Texto"),
+    (FieldKind::Number, "Número"),
+    (FieldKind::Bool, "true o false"),
+    (FieldKind::Date, "Fecha"),
+    (FieldKind::Id, "ObjectId"),
+    (FieldKind::Json, "JSON"),
+];
+
+/// Qué se hace con una columna del archivo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Nothing,
+    /// Va a esa columna de la tabla.
+    Column(usize),
+    Kind(FieldKind),
+}
+
 pub enum ImportEvent {
     /// Ya no hace falta la pantalla.
     Close,
@@ -45,19 +68,14 @@ impl EventEmitter<ImportEvent> for ImportView {}
 enum Content {
     Reading,
     Failed(SharedString),
-    Rows {
-        sheet: Arc<Sheet>,
-        table: Arc<Table>,
-        /// Columna de la tabla a la que va cada columna del archivo.
-        places: Vec<Option<usize>>,
-    },
+    Rows { sheet: Arc<Sheet>, to: Destination },
     Script(Arc<Script>),
 }
 
 pub struct ImportView {
     importer: Importer,
     path: PathBuf,
-    /// Tabla que recibe las filas. Un script no la necesita.
+    /// Tabla o colección que recibe las filas. Un script no la necesita.
     target: Option<Vec<String>>,
     production: bool,
     content: Content,
@@ -103,11 +121,7 @@ impl ImportView {
     fn read(&mut self, layout: Option<Layout>, cx: &mut Context<Self>) {
         // La tabla ya se conoce, y también a dónde va cada columna si son las mismas.
         let known = match &self.content {
-            Content::Rows {
-                sheet,
-                table,
-                places,
-            } => Some((sheet.clone(), table.clone(), places.clone())),
+            Content::Rows { sheet, to } => Some((sheet.clone(), to.clone())),
             _ => None,
         };
         self.content = Content::Reading;
@@ -128,16 +142,31 @@ impl ImportView {
         cx.notify();
     }
 
-    /// Manda una columna del archivo a otra de la tabla, o a ninguna.
-    fn assign(&mut self, index: usize, target: Option<usize>, cx: &mut Context<Self>) {
-        if let Content::Rows { places, .. } = &mut self.content {
-            // Dos columnas no pueden ir a la misma.
-            for place in places.iter_mut() {
-                place.take_if(|place| Some(*place) == target);
+    /// Elige a dónde va una columna del archivo, o cómo se entiende.
+    fn assign(&mut self, index: usize, choice: Choice, cx: &mut Context<Self>) {
+        let Content::Rows { to, .. } = &mut self.content else {
+            return;
+        };
+        match to {
+            Destination::Table { places, .. } => {
+                let target = match choice {
+                    Choice::Column(target) => Some(target),
+                    _ => None,
+                };
+                // Dos columnas no pueden ir a la misma.
+                for place in places.iter_mut() {
+                    place.take_if(|place| Some(*place) == target);
+                }
+                places[index] = target;
             }
-            places[index] = target;
-            cx.notify();
+            Destination::Documents { kinds, .. } => {
+                kinds[index] = match choice {
+                    Choice::Kind(kind) => Some(kind),
+                    _ => None,
+                };
+            }
         }
+        cx.notify();
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -145,15 +174,10 @@ impl ImportView {
             return;
         }
         let import = match &self.content {
-            Content::Rows {
-                sheet,
-                table,
-                places,
-            } if places.iter().any(Option::is_some) => self.importer.load(Rows {
+            Content::Rows { sheet, to } if to.is_ready() => self.importer.load(Rows {
                 open: self.open(),
                 sheet: sheet.clone(),
-                table: table.clone(),
-                places: places.clone(),
+                to: to.clone(),
             }),
             Content::Script(script) => self.importer.run(script.clone()),
             _ => return,
@@ -205,7 +229,10 @@ impl ImportView {
         let (total, one, many) = match &self.content {
             Content::Reading => return ("Leyendo el archivo…".into(), Tone::Quiet),
             Content::Failed(problem) => return (problem.to_string(), Tone::Danger),
-            Content::Rows { sheet, .. } => (sheet.rows, "fila", "filas"),
+            Content::Rows { sheet, to } => match to {
+                Destination::Table { .. } => (sheet.rows, "fila", "filas"),
+                Destination::Documents { .. } => (sheet.rows, "documento", "documentos"),
+            },
             Content::Script(script) => (script.len() as u64, "sentencia", "sentencias"),
         };
         let all = count(total, one, many);
@@ -214,8 +241,12 @@ impl ImportView {
             Some(End::Failed(problem)) => return (problem.clone(), Tone::Danger),
             Some(End::Cancelled { partial }) => {
                 let (kept, tone) = match partial {
-                    true => (
+                    true if matches!(self.content, Content::Script(_)) => (
                         "Parte de lo que ya se había ejecutado no se ha revertido.",
+                        Tone::Warning,
+                    ),
+                    true => (
+                        "No se ha podido quitar todo lo que ya se había añadido.",
                         Tone::Warning,
                     ),
                     false => ("No se ha guardado nada.", Tone::Quiet),
@@ -268,8 +299,13 @@ impl ImportView {
                     count(script.destructive() as u64, "sentencia", "sentencias")
                 ));
             }
-        } else if let Content::Rows { .. } = &self.content {
-            warnings.push("Se añaden todas las filas o ninguna.".to_owned());
+        } else if let Content::Rows { to, .. } = &self.content {
+            warnings.push(match to {
+                Destination::Table { .. } => "Se añaden todas las filas o ninguna.".to_owned(),
+                Destination::Documents { .. } => {
+                    "Si algo falla, se quitan los documentos que ya se hubieran añadido.".to_owned()
+                }
+            });
         }
         if self.production {
             tone = Tone::Danger;
@@ -327,14 +363,31 @@ impl ImportView {
     }
 
     fn render_columns(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Content::Rows {
-            sheet,
-            table,
-            places,
-        } = &self.content
-        else {
+        let Content::Rows { sheet, to } = &self.content else {
             return None;
         };
+        // Cada columna elige entre unas opciones: otra columna o cómo se entiende.
+        let (title, options) = match to {
+            Destination::Table { table, .. } => {
+                let columns = table.columns.iter().enumerate();
+                let columns = columns.filter(|(_, column)| column.loadable());
+                let options = columns.map(|(target, column)| {
+                    let name = format!("{} · {}", column.name, column.native_type);
+                    (name, Choice::Column(target))
+                });
+                ("Columna de la tabla", options.collect::<Vec<_>>())
+            }
+            Destination::Documents { .. } => {
+                let kinds: &[_] = match sheet.layout {
+                    Layout::Json => &[(FieldKind::Json, "Importar")],
+                    Layout::Csv { .. } => &KINDS,
+                };
+                let options = kinds.iter();
+                let options = options.map(|(kind, name)| ((*name).to_owned(), Choice::Kind(*kind)));
+                ("Se importa como", options.collect())
+            }
+        };
+        let options: Arc<[_]> = options.into();
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let line = || {
             div()
@@ -354,41 +407,53 @@ impl ImportView {
             .text_color(muted)
             .child(cell().child("Columna del archivo"))
             .child(cell().child("Primeros valores"))
-            .child(cell().child("Columna de la tabla"));
+            .child(cell().child(title));
         let locked = self.is_running() || self.progress.end.is_some();
         let lines = sheet.columns.iter().enumerate().map(|(index, name)| {
             let sample = sheet.sample.iter().filter_map(|row| row[index].as_deref());
             let sample: Vec<_> = sample.take(3).map(short).collect();
-            let place = places[index];
-            let chosen = place.map_or("No importar", |place| &table.columns[place].name);
-            let (view, options) = (cx.entity().downgrade(), table.clone());
+            let (choice, chosen) = match to {
+                Destination::Table { table, places } => match places[index] {
+                    Some(place) => (Choice::Column(place), table.columns[place].name.clone()),
+                    None => (Choice::Nothing, NOTHING.into()),
+                },
+                Destination::Documents { kinds, .. } => {
+                    let choice = kinds[index].map_or(Choice::Nothing, Choice::Kind);
+                    let mut all = options.iter();
+                    let found = all.find(|(_, other)| *other == choice);
+                    (
+                        choice,
+                        found.map_or(NOTHING.into(), |(name, _)| name.clone()),
+                    )
+                }
+            };
+            let current = choice;
+            let (view, options) = (cx.entity().downgrade(), options.clone());
             let choice = Button::new(("place", index))
                 .ghost()
                 .small()
                 .dropdown_caret(true)
-                .when(place.is_none(), |choice| choice.text_color(muted))
-                .label(SharedString::from(chosen.to_owned()))
+                .when(current == Choice::Nothing, |choice| {
+                    choice.text_color(muted)
+                })
+                .label(SharedString::from(chosen))
                 .disabled(locked)
                 .dropdown_menu(move |menu, _, _| {
-                    let option = |name: String, target: Option<usize>| {
+                    let option = |name: String, choice: Choice| {
                         let view = view.clone();
-                        PopupMenuItem::new(name).checked(target == place).on_click(
-                            move |_, _, cx| {
-                                let _ = view.update(cx, |view, cx| view.assign(index, target, cx));
-                            },
-                        )
+                        PopupMenuItem::new(name)
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.assign(index, choice, cx));
+                            })
                     };
                     let menu = menu
                         .scrollable(true)
-                        .item(option("No importar".into(), None));
-                    let columns = options.columns.iter().enumerate();
-                    columns.filter(|(_, column)| column.loadable()).fold(
-                        menu,
-                        |menu, (target, column)| {
-                            let name = format!("{} · {}", column.name, column.native_type);
-                            menu.item(option(name, Some(target)))
-                        },
-                    )
+                        .item(option(NOTHING.into(), Choice::Nothing));
+                    let options = options.iter();
+                    options.fold(menu, |menu, (name, choice)| {
+                        menu.item(option(name.clone(), *choice))
+                    })
                 });
             line()
                 .child(cell().child(name.clone()))
@@ -410,9 +475,8 @@ impl ImportView {
 
     fn render_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ready = match &self.content {
-            Content::Rows { sheet, places, .. } => {
-                let any = places.iter().any(Option::is_some);
-                (sheet.rows > 0 && any).then_some(("Importar", IconName::Upload))
+            Content::Rows { sheet, to } => {
+                (sheet.rows > 0 && to.is_ready()).then_some(("Importar", IconName::Upload))
             }
             Content::Script(_) => Some(("Ejecutar", IconName::Play)),
             _ => None,
@@ -467,7 +531,7 @@ impl ImportView {
 }
 
 /// Lo que se sabía del archivo antes de volver a leerlo, con el sitio de cada columna.
-type Known = (Arc<Sheet>, Arc<Table>, Vec<Option<usize>>);
+type Known = (Arc<Sheet>, Destination);
 
 async fn read_rows(
     importer: &Importer,
@@ -477,23 +541,17 @@ async fn read_rows(
     target: Vec<String>,
 ) -> Result<Content, String> {
     let sheet = importer.sheet(open, layout).await?;
-    let (table, places) = match known {
-        Some((old, table, places)) if old.columns == sheet.columns => (table, places),
-        Some((_, table, _)) => {
-            let places = sheet.matches(&table.columns);
-            (table, places)
-        }
-        None => {
-            let table = importer.table(target).await;
-            let table = table.map_err(|error| error.to_string())?;
-            let places = sheet.matches(&table.columns);
-            (Arc::new(table), places)
-        }
+    let to = match known {
+        Some((old, to)) if old.columns == sheet.columns => to,
+        Some((_, Destination::Table { table, .. })) => Destination::Table {
+            places: sheet.matches(&table.columns),
+            table,
+        },
+        _ => importer.destination(target, &sheet).await?,
     };
     Ok(Content::Rows {
-        places,
         sheet: Arc::new(sheet),
-        table,
+        to,
     })
 }
 

@@ -7,6 +7,7 @@
 pub mod complete;
 pub mod dates;
 pub mod effect;
+pub mod extended;
 pub mod format;
 pub mod lex;
 pub mod methods;
