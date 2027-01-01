@@ -457,6 +457,23 @@ async fn tables_and_fields_are_listed() {
     );
 }
 
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn the_preview_reads_objects_with_awkward_names() {
+    let mut session = open().await;
+    for text in [
+        r#"create schema if not exists "Mis ""Datos""""#,
+        r#"drop table if exists "Mis ""Datos"""."select.a""b""#,
+        r#"create table "Mis ""Datos"""."select.a""b" as select 7 as id"#,
+    ] {
+        run(&mut *session, text).await.unwrap();
+    }
+    let object = [r#"Mis "Datos""#.to_owned(), r#"select.a"b"#.to_owned()];
+    let preview = PostgresConnector.preview(&object);
+    let output = run(&mut *session, &preview).await.unwrap();
+    assert_eq!(output.rows, [[Value::Int(7)]]);
+}
+
 /// Red intermedia que se puede cortar.
 async fn network() -> (Target, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

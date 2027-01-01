@@ -492,6 +492,23 @@ async fn tables_and_fields_are_listed() {
 
 #[tokio::test]
 #[ignore = "necesita MySQL"]
+async fn the_preview_reads_objects_with_awkward_names() {
+    let mut session = open().await;
+    for text in [
+        "create database if not exists `Mis ``Datos```",
+        "drop table if exists `Mis ``Datos```.`select.a``b`",
+        "create table `Mis ``Datos```.`select.a``b` as select 7 as id",
+    ] {
+        run(&mut *session, text).await.unwrap();
+    }
+    let object = ["Mis `Datos`".to_owned(), "select.a`b".to_owned()];
+    let preview = MySqlConnector.preview(&object);
+    let output = run(&mut *session, &preview).await.unwrap();
+    assert_eq!(output.rows, [[Value::Int(7)]]);
+}
+
+#[tokio::test]
+#[ignore = "necesita MySQL"]
 async fn a_network_cut_ends_the_query() {
     let (target, proxy) = network().await;
     let mut session = MySqlConnector.open(&target, &secret()).await.unwrap();

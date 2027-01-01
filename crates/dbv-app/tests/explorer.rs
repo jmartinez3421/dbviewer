@@ -1,0 +1,247 @@
+//! Árbol de objetos contra el conector simulado.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use dbv_app::explorer::{Content, Explorer, Row};
+use dbv_core::connector::{
+    BoxFuture, Connector, Credentials, DbResult, Session, Stage, Target, TestReport,
+};
+use dbv_driver_mock::{MockConnector, Profile};
+use tokio::{runtime::Handle, time::timeout};
+
+/// Cuenta las conexiones, y puede fallar en las primeras.
+struct Counting {
+    inner: MockConnector,
+    opened: AtomicUsize,
+    failures: usize,
+}
+
+impl Connector for Counting {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn preview(&self, object: &[String]) -> String {
+        self.inner.preview(object)
+    }
+
+    fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
+        self.inner.test(t, c)
+    }
+
+    fn open<'a>(
+        &'a self,
+        target: &'a Target,
+        credentials: &'a Credentials,
+    ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
+        if self.opened.fetch_add(1, Ordering::Relaxed) < self.failures {
+            let broken = self.inner.clone().failing_at(Stage::Network);
+            return Box::pin(async move { broken.open(target, credentials).await });
+        }
+        self.inner.open(target, credentials)
+    }
+}
+
+fn mock() -> MockConnector {
+    MockConnector::new(Profile::Relational)
+}
+
+fn explore(inner: MockConnector, failures: usize) -> (Explorer, Arc<Counting>) {
+    let connector = Arc::new(Counting {
+        inner,
+        opened: AtomicUsize::new(0),
+        failures,
+    });
+    let (target, credentials) = (Target::default(), Credentials::default());
+    let explorer = Explorer::open(&Handle::current(), connector.clone(), target, credentials);
+    (explorer, connector)
+}
+
+/// El árbol como texto, con dos espacios por nivel.
+fn draw(rows: &[Row]) -> Vec<String> {
+    let draw = |row: &Row| {
+        let text = match &row.content {
+            Content::Object { name, open, .. } => {
+                format!("{}{name}", if *open { "-" } else { "+" })
+            }
+            Content::Field { name, native_type } => format!("{name}: {native_type}"),
+            Content::Loading => "…".into(),
+            Content::Empty => "(vacío)".into(),
+            Content::Failed(message) => format!("! {message}"),
+        };
+        format!("{}{text}", "  ".repeat(row.depth))
+    };
+    rows.iter().map(draw).collect()
+}
+
+fn loading(rows: &[Row]) -> bool {
+    rows.iter().any(|row| row.content == Content::Loading)
+}
+
+async fn settled(explorer: &Explorer) -> Vec<Row> {
+    let mut changes = explorer.changes();
+    let wait = changes.wait_for(|_| !loading(&explorer.rows()));
+    timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("el árbol no terminó de cargar")
+        .unwrap();
+    explorer.rows()
+}
+
+fn path(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn levels_load_when_they_are_opened() {
+    let (explorer, connector) = explore(mock().with_tables(2), 0);
+    assert_eq!(draw(&explorer.rows()), ["…"]);
+    assert_eq!(draw(&settled(&explorer).await), ["+principal"]);
+
+    explorer.toggle(&path(&["principal"]));
+    assert_eq!(draw(&explorer.rows()), ["-principal", "  …"]);
+    let tables = ["-principal", "  +tabla_000", "  +tabla_001"];
+    assert_eq!(draw(&settled(&explorer).await), tables);
+
+    explorer.toggle(&path(&["principal", "tabla_000"]));
+    let fields = [
+        "-principal",
+        "  -tabla_000",
+        "    id: integer",
+        "    nombre: text",
+        "  +tabla_001",
+    ];
+    assert_eq!(draw(&settled(&explorer).await), fields);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn closing_a_level_keeps_what_was_loaded() {
+    let (explorer, _) = explore(mock().with_tables(1), 0);
+    settled(&explorer).await;
+    let schema = path(&["principal"]);
+    explorer.toggle(&schema);
+    settled(&explorer).await;
+    explorer.toggle(&schema);
+    assert_eq!(draw(&explorer.rows()), ["+principal"]);
+    explorer.toggle(&schema);
+    assert_eq!(draw(&explorer.rows()), ["-principal", "  +tabla_000"]);
+}
+
+#[tokio::test]
+async fn an_empty_level_says_so() {
+    let (explorer, _) = explore(mock().with_tables(0), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    assert_eq!(draw(&settled(&explorer).await), ["-principal", "  (vacío)"]);
+}
+
+#[tokio::test]
+async fn every_page_of_a_long_level_arrives() {
+    let (explorer, _) = explore(mock(), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    assert_eq!(settled(&explorer).await.len(), 251);
+}
+
+#[tokio::test]
+async fn a_long_level_does_not_hold_up_the_others() {
+    let slow = mock()
+        .with_tables(10_000)
+        .with_latency(Duration::from_millis(20));
+    let (explorer, _) = explore(slow, 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    let mut changes = explorer.changes();
+    changes
+        .wait_for(|_| explorer.rows().len() > 3)
+        .await
+        .unwrap();
+    explorer.toggle(&path(&["principal", "tabla_000"]));
+    let has_fields = |rows: &[Row]| {
+        rows.iter()
+            .any(|row| matches!(row.content, Content::Field { .. }))
+    };
+    changes
+        .wait_for(|_| has_fields(&explorer.rows()))
+        .await
+        .unwrap();
+    assert!(loading(&explorer.rows()), "la lista larga no ha terminado");
+}
+
+#[tokio::test]
+async fn the_filter_keeps_matching_objects_and_their_parents() {
+    let (explorer, _) = explore(mock(), 0);
+    settled(&explorer).await;
+    let schema = path(&["principal"]);
+    explorer.toggle(&schema);
+    settled(&explorer).await;
+    explorer.filter("TABLA_01");
+    assert_eq!(explorer.rows().len(), 11);
+    explorer.filter("nada");
+    assert_eq!(draw(&explorer.rows()), Vec::<String>::new());
+    explorer.filter(" ");
+    assert_eq!(explorer.rows().len(), 251);
+    // Un nivel cerrado, pero ya cargado, también se busca.
+    explorer.toggle(&schema);
+    explorer.filter("tabla_249");
+    assert_eq!(draw(&explorer.rows()), ["-principal", "  +tabla_249"]);
+}
+
+#[tokio::test]
+async fn the_filter_does_not_hide_levels_that_were_never_opened() {
+    let (explorer, _) = explore(mock(), 0);
+    settled(&explorer).await;
+    explorer.filter("tabla");
+    assert_eq!(draw(&explorer.rows()), ["+principal"]);
+}
+
+#[tokio::test]
+async fn refreshing_reads_the_open_levels_again() {
+    let (explorer, connector) = explore(mock().with_tables(1), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    settled(&explorer).await;
+    explorer.refresh();
+    assert_eq!(draw(&explorer.rows()), ["…"]);
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows), ["-principal", "  +tabla_000"]);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_failure_is_shown_and_refreshing_tries_again() {
+    let (explorer, _) = explore(mock(), 1);
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows), ["! Fallo simulado al conectar."]);
+    explorer.refresh();
+    assert_eq!(draw(&settled(&explorer).await), ["+principal"]);
+}
+
+#[tokio::test]
+async fn a_connection_closed_while_idle_is_opened_again() {
+    let (explorer, connector) = explore(mock().with_tables(1).dropping_after(1), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows), ["-principal", "  +tabla_000"]);
+    assert_eq!(connector.opened.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stops_answering_does_not_load_forever() {
+    let (explorer, _) = explore(mock().with_latency(Duration::from_secs(10)), 0);
+    let mut changes = explorer.changes();
+    changes
+        .wait_for(|_| !loading(&explorer.rows()))
+        .await
+        .unwrap();
+    let rows = draw(&explorer.rows());
+    assert_eq!(rows, ["! El servidor no respondió en 15 segundos."]);
+}

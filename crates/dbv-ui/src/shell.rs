@@ -1,11 +1,8 @@
 //! Ventana principal: la lista de conexiones y lo que se abre desde ella.
 
-use dbv_app::{
-    connections::{Connections, Opened},
-    tab::Tab,
-};
+use dbv_app::connections::{Connections, Opened, Source};
 use dbv_core::{
-    connector::{Secret, SessionState},
+    connector::Secret,
     profile::{Profile, StorageError},
 };
 use gpui_kit::{
@@ -25,7 +22,7 @@ use gpui_kit::{
 
 use crate::{
     form::{ConnectionForm, FormEvent},
-    query::QueryView,
+    workbench::{Left, Workbench},
 };
 
 enum Screen {
@@ -40,11 +37,9 @@ enum Screen {
         reason: Option<String>,
         _events: Subscription,
     },
-    Query {
-        name: SharedString,
-        query: Entity<QueryView>,
-        /// Se pidió salir con una transacción abierta.
-        leaving: bool,
+    Workbench {
+        workbench: Entity<Workbench>,
+        _events: Subscription,
     },
 }
 
@@ -150,18 +145,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match opened {
-            Ok(Opened::Tab(tab)) => self.show_query(profile.name, tab, window, cx),
+            Ok(Opened::Ready(source)) => self.show_workbench(profile.name, *source, window, cx),
             Ok(Opened::NeedsPassword(reason)) => self.ask_password(profile, reason, window, cx),
             Err(error) => self.notice = Some(error.0),
         }
         cx.notify();
     }
 
-    fn show_query(&mut self, name: String, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Screen::Query {
-            name: name.into(),
-            query: cx.new(|cx| QueryView::new(tab, "select 1", window, cx)),
-            leaving: false,
+    fn show_workbench(
+        &mut self,
+        name: String,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workbench = cx.new(|cx| Workbench::new(name, source, window, cx));
+        let events = cx.subscribe(&workbench, |shell, _, _: &Left, cx| shell.show_list(cx));
+        self.screen = Screen::Workbench {
+            workbench,
+            _events: events,
         };
     }
 
@@ -191,30 +193,6 @@ impl Shell {
         if let Screen::Password { profile, input, .. } = &self.screen {
             let password = Secret::new(input.read(cx).value().to_string());
             self.open(Profile::clone(profile), Some(password), window, cx);
-        }
-    }
-
-    /// Cierra la consulta. Con una transacción abierta hay que confirmarlo.
-    fn leave(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        if let Screen::Query { query, leaving, .. } = &mut self.screen {
-            let session = query.read(cx).tab().snapshot().session;
-            let in_transaction = matches!(
-                session,
-                Some(SessionState::InTransaction | SessionState::FailedTransaction)
-            );
-            if in_transaction && !confirmed {
-                *leaving = true;
-                cx.notify();
-                return;
-            }
-        }
-        self.show_list(cx);
-    }
-
-    fn stay(&mut self, cx: &mut Context<Self>) {
-        if let Screen::Query { leaving, .. } = &mut self.screen {
-            *leaving = false;
-            cx.notify();
         }
     }
 
@@ -379,46 +357,7 @@ impl Render for Shell {
                     )
                     .into_any_element()
             }
-            Screen::Query {
-                name,
-                query,
-                leaving,
-            } => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .p_2()
-                        .child(
-                            Button::new("back")
-                                .ghost()
-                                .label("‹ Conexiones")
-                                .on_click(cx.listener(|shell, _, _, cx| shell.leave(false, cx))),
-                        )
-                        .child(name.clone())
-                        .when(*leaving, |bar| {
-                            bar.child("Hay una transacción abierta. Si sales, se revertirá.")
-                                .child(
-                                    Button::new("leave")
-                                        .danger()
-                                        .label("Revertir y salir")
-                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                            shell.leave(true, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("stay")
-                                        .label("Seguir aquí")
-                                        .on_click(cx.listener(|shell, _, _, cx| shell.stay(cx))),
-                                )
-                        }),
-                )
-                .child(div().flex_1().min_h_0().child(query.clone()))
-                .into_any_element(),
+            Screen::Workbench { workbench, .. } => workbench.clone().into_any_element(),
         };
         div()
             .size_full()

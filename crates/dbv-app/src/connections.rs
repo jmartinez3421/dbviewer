@@ -7,7 +7,8 @@ use std::{sync::Arc, time::Duration};
 
 use dbv_core::{
     connector::{
-        BoxFuture, Connector, Credentials, Secret, SessionState, Stage, Target, TestReport,
+        BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
+        TestReport,
     },
     error::{DbError, ErrorKind},
     profile::{PasswordMode, Profile, ProfileId, ProfileStore, SecretStore, StorageError},
@@ -15,7 +16,7 @@ use dbv_core::{
 };
 use tokio::{runtime::Handle, time::timeout};
 
-use crate::tab::Tab;
+use crate::{explorer::Explorer, tab::Tab};
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,9 +31,47 @@ pub struct Connections {
 }
 
 pub enum Opened {
-    Tab(Tab),
+    Ready(Box<Source>),
     /// Hay que pedirla. Si debía estar guardada, explica por qué no se pudo usar.
     NeedsPassword(Option<String>),
+}
+
+/// Conexión lista para usar. Cada pestaña y cada explorador abren su propia sesión.
+#[derive(Clone)]
+pub struct Source {
+    runtime: Handle,
+    connector: Arc<dyn Connector>,
+    target: Target,
+    credentials: Credentials,
+    results: Arc<ResultStore>,
+}
+
+impl Source {
+    /// Pestaña que conectará con la primera consulta.
+    pub fn tab(&self) -> Tab {
+        Tab::open(
+            &self.runtime,
+            self.connector.clone(),
+            self.target.clone(),
+            self.credentials.clone(),
+            self.results.clone(),
+        )
+    }
+
+    /// Conecta y lee el primer nivel de objetos.
+    pub fn explorer(&self) -> Explorer {
+        Explorer::open(
+            &self.runtime,
+            self.connector.clone(),
+            self.target.clone(),
+            self.credentials.clone(),
+        )
+    }
+
+    /// Consulta que lee todas las filas de un objeto.
+    pub fn preview(&self, object: &[String]) -> String {
+        self.connector.preview(object)
+    }
 }
 
 impl Connections {
@@ -120,7 +159,7 @@ impl Connections {
         })
     }
 
-    /// Abre una pestaña, que conectará con la primera consulta.
+    /// Reúne lo necesario para usar una conexión. Todavía no conecta.
     pub fn open(
         &self,
         profile: Profile,
@@ -140,17 +179,14 @@ impl Connections {
                     Err(error) => return Ok(Opened::NeedsPassword(Some(error.0))),
                 },
             };
-            Ok(Opened::Tab(this.tab(
+            Ok(Opened::Ready(Box::new(Source {
+                runtime: this.runtime.clone(),
                 connector,
-                profile.target,
-                credentials(password),
-            )))
+                target: profile.target,
+                credentials: credentials(password),
+                results: this.results.clone(),
+            })))
         })
-    }
-
-    fn tab(&self, connector: Arc<dyn Connector>, target: Target, credentials: Credentials) -> Tab {
-        let results = self.results.clone();
-        Tab::open(&self.runtime, connector, target, credentials, results)
     }
 
     fn connector(&self, engine: &str) -> Result<Arc<dyn Connector>, StorageError> {
@@ -197,6 +233,15 @@ fn credentials(password: Secret) -> Credentials {
         password,
         tunnel: Secret::default(),
     }
+}
+
+pub(crate) async fn connect(
+    connector: &dyn Connector,
+    target: &Target,
+    credentials: &Credentials,
+) -> DbResult<Box<dyn Session>> {
+    let opened = timeout(CONNECT_TIMEOUT, connector.open(target, credentials)).await;
+    opened.unwrap_or_else(|_| Err(connect_timed_out()))
 }
 
 pub(crate) fn connect_timed_out() -> DbError {

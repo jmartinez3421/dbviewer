@@ -12,8 +12,8 @@ use std::{
 
 use dbv_core::{
     connector::{
-        CancelOutcome, Canceller, Connector, Credentials, DbResult, Demand, ExecutionId, Request,
-        Session, SessionState, StreamEvent, Target,
+        CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request, Session,
+        SessionState, StreamEvent, Target,
     },
     error::{DbError, ErrorKind},
     results::{ResultSet, ResultStore, Status, StoreError},
@@ -26,7 +26,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::connections::{CONNECT_TIMEOUT, connect_timed_out};
+use crate::connections::connect;
 
 /// Filas que se leen por delante de la última visible.
 const AHEAD: u64 = 1_000;
@@ -454,15 +454,6 @@ impl Worker {
         set.set_status(Status::Receiving);
         self.enter(run, Phase::Running);
     }
-}
-
-async fn connect(
-    connector: &dyn Connector,
-    target: &Target,
-    credentials: &Credentials,
-) -> DbResult<Box<dyn Session>> {
-    let opened = timeout(CONNECT_TIMEOUT, connector.open(target, credentials)).await;
-    opened.unwrap_or_else(|_| Err(connect_timed_out()))
 }
 
 /// Insiste hasta que el servidor acepta: la orden puede llegar antes de que la

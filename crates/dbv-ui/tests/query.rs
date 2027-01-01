@@ -72,7 +72,7 @@ fn a_query_can_be_cancelled_and_another_one_run(cx: &mut TestAppContext) {
     f.click("cancel");
     f.wait_status("Consulta cancelada");
 
-    f.write("input-state", "rows 3");
+    f.write("editor", "rows 3");
     // El atajo equivale al botón.
     f.update(|window, cx| window.press(query::RUN_KEYS, cx));
     f.wait_status("3 filas");
@@ -86,7 +86,7 @@ fn a_new_result_replaces_the_previous_one(cx: &mut TestAppContext) {
     f.wait_status("hay más");
     f.scroll(300.);
     assert!(!f.shows("fila 1"));
-    f.write("input-state", "rows 90");
+    f.write("editor", "rows 90");
     f.click("run");
     f.wait_status("90 filas");
     assert!(f.shows("fila 1"));

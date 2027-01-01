@@ -35,6 +35,10 @@ impl Connector for Strict {
         "strict"
     }
 
+    fn preview(&self, object: &[String]) -> String {
+        self.0.preview(object)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         if c.password.expose() == "clave" {
             return self.0.test(t, c);
@@ -117,9 +121,10 @@ fn secret(text: &str) -> Option<Secret> {
 
 /// Ejecuta una consulta y devuelve si la contraseña sirvió.
 async fn works(opened: Opened) -> bool {
-    let Opened::Tab(tab) = opened else {
+    let Opened::Ready(source) = opened else {
         panic!("pidió la contraseña");
     };
+    let tab = source.tab();
     assert!(tab.run("rows 1"));
     let mut changes = tab.changes();
     let done = changes

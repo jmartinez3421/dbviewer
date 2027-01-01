@@ -17,7 +17,6 @@ use dbv_core::{
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-const TABLES: usize = 250;
 const LIST_PAGE: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +45,8 @@ pub struct MockConnector {
     profile: Profile,
     latency: Duration,
     fail_at: Option<Stage>,
+    tables: usize,
+    listings: usize,
 }
 
 impl MockConnector {
@@ -54,12 +55,26 @@ impl MockConnector {
             profile,
             latency: Duration::ZERO,
             fail_at: None,
+            tables: 250,
+            listings: usize::MAX,
         }
     }
 
     /// Espera antes de cada página y de cada orden.
     pub fn with_latency(mut self, latency: Duration) -> Self {
         self.latency = latency;
+        self
+    }
+
+    /// Tablas o colecciones que enseña; por defecto, 250.
+    pub fn with_tables(mut self, tables: usize) -> Self {
+        self.tables = tables;
+        self
+    }
+
+    /// Corta cada conexión cuando haya enseñado `listings` páginas de objetos.
+    pub fn dropping_after(mut self, listings: usize) -> Self {
+        self.listings = listings;
         self
     }
 
@@ -93,6 +108,10 @@ impl Connector for MockConnector {
         "mock"
     }
 
+    fn preview(&self, _: &[String]) -> String {
+        "rows 1000".into()
+    }
+
     fn test<'a>(&'a self, _: &'a Target, _: &'a Credentials) -> BoxFuture<'a, TestReport> {
         Box::pin(self.connect())
     }
@@ -109,6 +128,8 @@ impl Connector for MockConnector {
             let session: Box<dyn Session> = Box::new(MockSession {
                 profile: self.profile,
                 latency: self.latency,
+                tables: self.tables,
+                listings: self.listings,
                 capabilities: capabilities(self.profile),
                 state: SessionState::Ready,
                 active: Arc::default(),
@@ -163,6 +184,9 @@ impl Canceller for Active {
 struct MockSession {
     profile: Profile,
     latency: Duration,
+    tables: usize,
+    /// Páginas de objetos que enseñará antes de cortarse.
+    listings: usize,
     capabilities: Capabilities,
     state: SessionState,
     active: Arc<Active>,
@@ -284,7 +308,11 @@ impl Session for MockSession {
         cursor: Option<Cursor>,
     ) -> BoxFuture<'a, DbResult<Listing>> {
         Box::pin(async move {
+            if self.listings == 0 {
+                self.state = SessionState::Lost;
+            }
             self.check_alive()?;
+            self.listings -= 1;
             sleep(self.latency).await;
             let (container, leaf, prefix) = match self.profile {
                 Profile::Relational => (ObjectKind::Schema, ObjectKind::Table, "tabla"),
@@ -312,14 +340,14 @@ impl Session for MockSession {
                 })?,
                 None => 0,
             };
-            let end = (start + LIST_PAGE).min(TABLES);
+            let end = (start + LIST_PAGE).min(self.tables);
             let objects = (start..end)
                 .map(|i| Object {
                     name: format!("{prefix}_{i:03}"),
                     kind: leaf,
                 })
                 .collect();
-            let next = (end < TABLES).then(|| Cursor(end.to_string()));
+            let next = (end < self.tables).then(|| Cursor(end.to_string()));
             Ok(Listing { objects, next })
         })
     }

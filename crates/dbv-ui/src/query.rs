@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
+use dbv_core::connector::SessionState;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -102,11 +103,19 @@ impl QueryView {
         cx.notify();
     }
 
-    fn run(&mut self, cx: &mut Context<Self>) {
+    pub fn run(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         if !text.trim().is_empty() && self.tab.run(&text) {
             self.sync(cx);
         }
+    }
+
+    /// Hay una transacción que se revertiría al cerrar.
+    pub fn in_transaction(&self) -> bool {
+        matches!(
+            self.tab.snapshot().session,
+            Some(SessionState::InTransaction | SessionState::FailedTransaction)
+        )
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -159,7 +168,12 @@ impl Render for QueryView {
             .size_full()
             .flex()
             .flex_col()
-            .child(Editor::new(&self.editor).aria_label("Consulta").h(px(160.)))
+            .child(
+                div()
+                    .id("editor")
+                    .test_support()
+                    .child(Editor::new(&self.editor).aria_label("Consulta").h(px(160.))),
+            )
             .child(
                 div()
                     .flex()
