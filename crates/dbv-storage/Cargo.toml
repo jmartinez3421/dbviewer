@@ -13,5 +13,11 @@ workspace = true
 dbv-core.workspace = true
 chacha20poly1305.workspace = true
 getrandom.workspace = true
+keyring-core.workspace = true
 postcard.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
