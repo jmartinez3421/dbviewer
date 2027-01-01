@@ -51,10 +51,17 @@ icon_assets!(
     ]
 );
 
+/// El icono de la aplicación, en color. El archivo declara el tamaño al que se
+/// dibuja, 24 px: con uno mayor se reduce después y se ven los bordes dentados.
+pub const LOGO: &str = "ferroquery.svg";
+
 pub struct Icons;
 
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO {
+            return Ok(Some(include_bytes!("../assets/ferroquery.svg").into()));
+        }
         match Own.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => Assets.load(path),
@@ -64,6 +71,9 @@ impl AssetSource for Icons {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(Own.list(path)?);
+        if LOGO.starts_with(path) {
+            paths.push(LOGO.into());
+        }
         Ok(paths)
     }
 }
@@ -73,6 +83,11 @@ mod tests {
     use gpui_kit::assets::IconName;
 
     use super::*;
+
+    #[test]
+    fn the_logo_is_included() {
+        assert!(matches!(Icons.load(LOGO), Ok(Some(_))));
+    }
 
     #[test]
     fn every_icon_in_use_is_included() {

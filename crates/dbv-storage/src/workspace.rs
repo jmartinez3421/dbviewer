@@ -155,7 +155,7 @@ fn open_file(path: &Path, backup: &Path) -> Result<Connection, Problem> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > VERSION {
         return Err(Problem::Unusable(
-            "lo creó una versión más nueva de DBViewer".into(),
+            "lo creó una versión más nueva de Ferroquery".into(),
         ));
     }
     if version < VERSION {

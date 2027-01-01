@@ -51,7 +51,7 @@ impl Tone {
 pub fn window_options() -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("DBViewer".into()),
+            title: Some("Ferroquery".into()),
             traffic_light_position: Some(point(px(13.), px(13.))),
             ..TitleBar::title_bar_options()
         }),

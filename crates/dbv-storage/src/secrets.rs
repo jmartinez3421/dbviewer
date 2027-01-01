@@ -8,7 +8,9 @@ use dbv_core::{
 };
 use keyring_core::{CredentialStore, Entry, Error};
 
-/// Nombre con el que aparecen los secretos en el llavero.
+/// Nombre con el que aparecen los secretos en el llavero. Es
+/// el nombre anterior de la aplicación: con otro no se encontrarían las
+/// contraseñas ya guardadas.
 const SERVICE: &str = "DBViewer";
 
 /// Sin llavero todas las operaciones fallan: nunca se guarda en otro sitio.

@@ -1,4 +1,4 @@
-# DBViewer
+# Ferroquery
 
 Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL, MySQL y MongoDB, explora sus tablas, funciones, procedimientos y disparadores, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, favoritos, transacciones manuales, exportación a CSV, JSON y SQL, e importación de esos mismos formatos.
 
@@ -40,6 +40,8 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 - Las barras, los avisos, las etiquetas y los paneles vacíos están en `crates/dbv-ui/src/style.rs`. Una pantalla nueva debe usarlos.
 
 ## Datos guardados
+
+La carpeta y el llavero conservan el nombre anterior de la aplicación, DBViewer, para no perder lo que ya estaba guardado.
 
 - Las conexiones están en `~/Library/Application Support/DBViewer/dbviewer.sqlite`, con una copia al lado. No contienen contraseñas.
 - Las contraseñas están en el llavero de macOS, con el nombre «DBViewer». Mientras la aplicación no esté firmada, el sistema puede volver a pedir permiso después de compilarla.
