@@ -1,55 +1,22 @@
 //! Historial de una conexión.
-//!
-//! Todo pasa por una cola, así que se escribe en orden y nunca hace esperar a quien
-//! ejecuta una consulta.
 
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::{journal::Queue, tab::Outcome};
 use dbv_core::{
     connector::BoxFuture,
-    history::{Ending, HistoryStore, Past},
+    history::{Ending, Past},
     profile::{ProfileId, StorageError},
 };
-use tokio::{
-    runtime::Handle,
-    sync::{mpsc, oneshot},
-    task::spawn_blocking,
-};
-
-use crate::tab::Outcome;
 
 /// Consultas que se muestran como mucho. Para ver otras hay que filtrar.
 const SHOWN: usize = 500;
 
 /// Un texto mayor es un volcado de datos, no algo que se vaya a buscar.
 const MAX_TEXT: usize = 256 * 1024;
-
-type Work = Box<dyn FnOnce(&dyn HistoryStore) + Send>;
-
-/// Único escritor del historial.
-#[derive(Clone)]
-pub(crate) struct Queue(mpsc::UnboundedSender<Work>);
-
-impl Queue {
-    pub(crate) fn new(runtime: &Handle, store: Arc<dyn HistoryStore>) -> Self {
-        let (sender, mut queue) = mpsc::unbounded_channel::<Work>();
-        runtime.spawn(async move {
-            while let Some(work) = queue.recv().await {
-                let store = store.clone();
-                let _ = spawn_blocking(move || work(&*store)).await;
-            }
-        });
-        Self(sender)
-    }
-
-    /// Si la aplicación se está cerrando, no hace nada.
-    fn send(&self, work: impl FnOnce(&dyn HistoryStore) + Send + 'static) {
-        let _ = self.0.send(Box::new(work));
-    }
-}
 
 #[derive(Clone)]
 pub struct History {
@@ -104,26 +71,13 @@ impl History {
     /// Las últimas consultas que contienen `filter`, sin repetir.
     pub fn search(&self, filter: &str) -> BoxFuture<'static, Result<Vec<Past>, StorageError>> {
         let (profile, filter) = (self.profile.clone(), filter.trim().to_owned());
-        self.ask(move |store| store.search(&profile, &filter, SHOWN))
+        self.queue
+            .ask(move |store| store.search(&profile, &filter, SHOWN))
     }
 
     pub fn clear(&self) -> BoxFuture<'static, Result<(), StorageError>> {
         let profile = self.profile.clone();
-        self.ask(move |store| store.clear(&profile))
-    }
-
-    fn ask<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&dyn HistoryStore) -> Result<T, StorageError> + Send + 'static,
-    ) -> BoxFuture<'static, Result<T, StorageError>> {
-        let (reply, answer) = oneshot::channel();
-        self.queue.send(move |store| {
-            let _ = reply.send(work(store));
-        });
-        Box::pin(async move {
-            let closed = |_| Err(StorageError("El historial ya no está disponible.".into()));
-            answer.await.unwrap_or_else(closed)
-        })
+        self.queue.ask(move |store| store.clear(&profile))
     }
 }
 

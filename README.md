@@ -30,6 +30,7 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 - Las conexiones están en `~/Library/Application Support/DBViewer/dbviewer.sqlite`, con una copia al lado. No contienen contraseñas.
 - Las contraseñas están en el llavero de macOS, con el nombre «DBViewer». Mientras la aplicación no esté firmada, el sistema puede volver a pedir permiso después de compilarla.
 - El historial de consultas está en el mismo archivo que las conexiones, sin cifrar. Las sentencias que definen contraseñas, como `create role … password`, no se apuntan, pero sí cualquier otro dato que escribas en el SQL. Se puede desactivar al editar la conexión.
+- El texto de las pestañas se guarda ahí mientras escribes, con la misma excepción para las contraseñas. Una pestaña cerrada se puede recuperar durante 7 días.
 - Fuera de macOS las contraseñas no se guardan: hay que desmarcar la casilla y se piden al abrir.
 
 ## Estructura

@@ -15,10 +15,14 @@ use dbv_core::{
     error::{DbError, ErrorKind},
     profile::{ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
+    tabs::TabStore as _,
 };
 use dbv_driver_mock::{MockConnector, Profile, memory::MemorySecrets};
 use dbv_storage::workspace::Workspace;
-use dbv_ui::shell::Shell;
+use dbv_ui::{
+    shell::Shell,
+    workbench::{REOPEN_KEYS, SAVE_DELAY},
+};
 use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, test::TestWindowExt as _};
 
 /// Hace de PostgreSQL: solo acepta la contraseña «clave» y, por un túnel, «paso».
@@ -473,4 +477,54 @@ fn a_connection_can_keep_no_history(cx: &mut TestAppContext) {
     f.wait("el motivo", |f| {
         f.shows("Esta conexión no guarda el historial.")
     });
+}
+
+fn saved_texts(stores: &Stores) -> Vec<String> {
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    let (tabs, _) = stores.workspace.open_tabs(&id).unwrap();
+    tabs.into_iter().map(|tab| tab.text).collect()
+}
+
+#[gpui_kit::test]
+fn tabs_are_saved_while_writing_and_restored(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    f.write("editor", "rows 3");
+    f.advance(SAVE_DELAY);
+    f.wait("el guardado", |_| saved_texts(&stores) == ["rows 3"]);
+    f.click("new-tab");
+    f.write("editor", "rows 4");
+    // Lo que no dio tiempo a guardar se guarda al salir.
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    f.wait("el guardado", |_| {
+        saved_texts(&stores) == ["rows 3", "rows 4"]
+    });
+
+    f.click(("open", 0_usize));
+    f.wait("las pestañas", |f| f.exists(("tab", 1_usize)));
+    assert_eq!(f.status(), "Sin ejecutar");
+    f.click("run");
+    f.wait_status("4 filas");
+    f.click(("tab", 0_usize));
+    f.click("run");
+    f.wait_status("3 filas");
+}
+
+#[gpui_kit::test]
+fn a_closed_tab_is_recovered(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    f.write("editor", "rows 7");
+    f.click(("close-tab", 0_usize));
+    f.wait("el cierre", |_| saved_texts(&stores).is_empty());
+    f.click("reopen-tab");
+    f.wait("la pestaña", |f| f.exists(("tab", 1_usize)));
+    f.click("run");
+    f.wait_status("7 filas");
+    f.click(("close-tab", 1_usize));
+    assert!(!f.exists(("tab", 1_usize)));
+    f.click("editor");
+    f.update(|window, cx| window.press(REOPEN_KEYS, cx));
+    f.wait("la pestaña", |f| f.exists(("tab", 1_usize)));
 }

@@ -11,7 +11,7 @@ use gpui_kit::{
 icon_assets!(
     Own,
     [
-        Code, Database, Files, KeyRound, Link, ListTree, Table, Table2, X
+        Code, Database, Files, KeyRound, Link, ListTree, Table, Table2, Undo2, X
     ]
 );
 
@@ -55,6 +55,7 @@ mod tests {
             IconName::RefreshCw,
             IconName::Table,
             IconName::Table2,
+            IconName::Undo2,
             IconName::X,
         ] {
             let path = icon.path();

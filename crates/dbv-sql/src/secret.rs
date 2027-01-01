@@ -2,7 +2,10 @@
 
 use dbv_core::capabilities::Syntax;
 
-use crate::split::words;
+use crate::split::{statements, words};
+
+/// Ocupa el lugar de una sentencia que no se guarda.
+const REMOVED: &str = "-- Aquí había una sentencia con una contraseña, que no se guarda.\n";
 
 /// Indica si una sentencia define una contraseña o un secreto. Ante la duda dice que
 /// sí, pero no mira los datos: `insert into usuarios …` no se reconoce.
@@ -25,6 +28,24 @@ pub fn defines_secret(statement: &str, syntax: &Syntax) -> bool {
         _ => false,
     };
     defines && has(&["password", "passwd", "identified"])
+}
+
+/// El mismo texto sin las sentencias que definen una contraseña.
+pub fn without_secrets(text: String, syntax: &Syntax) -> String {
+    let mut clean = String::new();
+    let mut copied = 0;
+    for range in statements(&text, syntax) {
+        if defines_secret(&text[range.clone()], syntax) {
+            clean.push_str(&text[copied..range.start]);
+            clean.push_str(REMOVED);
+            copied = range.end;
+        }
+    }
+    if copied == 0 {
+        return text;
+    }
+    clean.push_str(&text[copied..]);
+    clean
 }
 
 #[cfg(test)]
@@ -65,5 +86,16 @@ mod tests {
         ] {
             assert!(!defines_secret(text, &Syntax::POSTGRES), "{text}");
         }
+    }
+
+    #[test]
+    fn only_the_secret_statements_are_removed() {
+        let clean = |text: &str| without_secrets(text.into(), &Syntax::POSTGRES);
+        let text = "select 1;\nselect 'password'";
+        assert_eq!(clean(text), text);
+        let text = "select 1;\ncreate role a password 'x;y';\nselect 2;";
+        assert_eq!(clean(text), format!("select 1;\n{REMOVED};\nselect 2;"));
+        // También mientras se escribe, con las comillas sin cerrar.
+        assert_eq!(clean("alter role a password 'cla"), REMOVED);
     }
 }

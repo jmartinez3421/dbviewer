@@ -10,7 +10,7 @@ use std::{
 
 use dbv_core::results::{Limits, ResultStore};
 use dbv_storage::spill::EncryptedSpills;
-use dbv_ui::query;
+use dbv_ui::{query, workbench};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Render, ScrollDelta, TestAppContext,
     Window,
@@ -46,6 +46,7 @@ pub fn open<'a, V: Render>(
     cx.update(|cx| {
         gpui_kit::init(cx);
         query::init(cx);
+        workbench::init(cx);
     });
     let runtime = Runtime::new().unwrap();
     let window = cx.open_window(size(px(900.), px(800.)), |window, cx| {
@@ -64,6 +65,12 @@ impl Fixture<'_> {
         self.cx
             .update_window(self.window, |_, window, cx| update(window, cx))
             .unwrap()
+    }
+
+    /// Adelanta el reloj de la interfaz.
+    pub fn advance(&mut self, time: Duration) {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
     }
 
     pub fn click(&mut self, id: impl Into<gpui_kit::ElementId>) {

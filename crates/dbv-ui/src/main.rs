@@ -23,6 +23,7 @@ use dbv_ui::{
     icons::Icons,
     query::{self, QueryView},
     shell::Shell,
+    workbench,
 };
 use directories::ProjectDirs;
 use gpui_kit::{App, AppContext as _, TaskExt as _, WindowOptions};
@@ -66,6 +67,8 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
         workspace,
         results,
     );
+    let pending = connections.clone();
+    cx.on_app_quit(move |_| pending.flush()).detach();
     gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
         cx.new(|cx| Shell::new(connections, warning, cx))
     })
@@ -104,6 +107,7 @@ fn main() -> ExitCode {
     gpui_kit::application().with_assets(Icons).run(move |cx| {
         gpui_kit::init(cx);
         query::init(cx);
+        workbench::init(cx);
         match requested {
             Some(connection) => open_query(&handle, results, connection, cx),
             None => open_shell(&handle, results, cx),

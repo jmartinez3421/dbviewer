@@ -14,15 +14,19 @@ use std::{
 use dbv_core::{
     history::{Ending, HistoryStore, Past},
     profile::{Profile, ProfileId, ProfileStore, StorageError},
+    tabs::{SavedTab, TabStore},
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
 const MAX_HISTORY_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// Cuánto se puede recuperar una pestaña cerrada.
+const MAX_CLOSED_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Cada cuánto renuevan la copia los cambios que no son del usuario.
 const BACKUP_EVERY: Duration = Duration::from_secs(3600);
@@ -123,9 +127,9 @@ impl Workspace {
     fn record<T>(
         &self,
         record: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, StorageError> {
+    ) -> rusqlite::Result<T> {
         let db = self.db();
-        let recorded = record(&db).map_err(history_failure)?;
+        let recorded = record(&db)?;
         if let Some(backup) = &self.backup {
             let written = fs::metadata(backup).and_then(|file| file.modified());
             if !written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < BACKUP_EVERY)) {
@@ -191,6 +195,19 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
                 duration INTEGER
             ) STRICT;
             CREATE INDEX history_by_profile ON history (profile, id)",
+        )?;
+    }
+    if from < 3 {
+        transaction.execute_batch(
+            "CREATE TABLE tab (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                profile TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT NOT NULL,
+                changed INTEGER NOT NULL,
+                closed INTEGER
+            ) STRICT",
         )?;
     }
     transaction.pragma_update(None, "user_version", VERSION)?;
@@ -262,6 +279,7 @@ impl ProfileStore for Workspace {
         self.change(|db| {
             let transaction = db.unchecked_transaction()?;
             transaction.execute("DELETE FROM history WHERE profile = ?1", [&id.0])?;
+            transaction.execute("DELETE FROM tab WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM profile WHERE id = ?1", [&id.0])?;
             transaction.commit()
         })
@@ -272,14 +290,24 @@ fn history_failure(error: impl std::fmt::Display) -> StorageError {
     StorageError(format!("No se pudo guardar o leer el historial: {error}"))
 }
 
+fn tab_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!(
+        "No se pudieron guardar o leer las pestañas: {error}"
+    ))
+}
+
 fn millis(time: Duration) -> i64 {
     i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
 }
 
+fn since_epoch(at: SystemTime) -> Duration {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 impl HistoryStore for Workspace {
     fn start(&self, id: &ProfileId, text: &str, at: SystemTime) -> Result<i64, StorageError> {
-        let at = at.duration_since(SystemTime::UNIX_EPOCH);
-        let at = at.unwrap_or_default();
+        let at = since_epoch(at);
         self.record(|db| {
             let transaction = db.unchecked_transaction()?;
             transaction.execute(
@@ -295,6 +323,7 @@ impl HistoryStore for Workspace {
             transaction.commit()?;
             Ok(entry)
         })
+        .map_err(history_failure)
     }
 
     fn finish(&self, entry: i64, ending: Ending, duration: Duration) -> Result<(), StorageError> {
@@ -308,8 +337,9 @@ impl HistoryStore for Workspace {
                 "UPDATE history SET ending = ?2, duration = ?3 WHERE id = ?1",
                 params![entry, ending, millis(duration)],
             )
-        })?;
-        Ok(())
+        })
+        .map(drop)
+        .map_err(history_failure)
     }
 
     fn search(
@@ -355,6 +385,72 @@ impl HistoryStore for Workspace {
     /// También desaparecen de la copia.
     fn clear(&self, id: &ProfileId) -> Result<(), StorageError> {
         self.change(|db| db.execute("DELETE FROM history WHERE profile = ?1", [&id.0]))
+    }
+}
+
+fn saved_tab(row: &Row<'_>) -> rusqlite::Result<SavedTab> {
+    Ok(SavedTab {
+        key: row.get(0)?,
+        title: row.get(1)?,
+        text: row.get(2)?,
+    })
+}
+
+impl TabStore for Workspace {
+    fn open_tabs(&self, id: &ProfileId) -> Result<(Vec<SavedTab>, usize), StorageError> {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT key, title, text, changed FROM tab
+                 WHERE profile = ?1 AND closed IS NULL ORDER BY id",
+            )
+            .map_err(tab_failure)?;
+        let rows = statement
+            .query_map([&id.0], |row| Ok((saved_tab(row)?, row.get::<_, i64>(3)?)))
+            .map_err(tab_failure)?;
+        let rows: Vec<_> = rows.collect::<Result<_, _>>().map_err(tab_failure)?;
+        let last = rows.iter().enumerate().max_by_key(|(_, (_, at))| *at);
+        let last = last.map_or(0, |(index, _)| index);
+        Ok((rows.into_iter().map(|(tab, _)| tab).collect(), last))
+    }
+
+    fn save_tab(&self, id: &ProfileId, tab: &SavedTab, at: SystemTime) -> Result<(), StorageError> {
+        let save = |db: &Connection| {
+            db.execute(
+                "INSERT INTO tab (key, profile, title, text, changed) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (key) DO UPDATE SET title = ?3, text = ?4, changed = ?5",
+                params![tab.key, id.0, tab.title, tab.text, millis(since_epoch(at))],
+            )
+        };
+        self.record(save).map(drop).map_err(tab_failure)
+    }
+
+    fn close_tab(&self, key: &str, at: SystemTime) -> Result<(), StorageError> {
+        let at = since_epoch(at);
+        let close = |db: &Connection| {
+            db.execute(
+                "UPDATE tab SET closed = ?2 WHERE key = ?1",
+                params![key, millis(at)],
+            )?;
+            let old = millis(at.saturating_sub(MAX_CLOSED_AGE));
+            db.execute("DELETE FROM tab WHERE closed < ?1", [old])
+        };
+        self.record(close).map(drop).map_err(tab_failure)
+    }
+
+    fn reopen_tab(&self, id: &ProfileId) -> Result<Option<SavedTab>, StorageError> {
+        let reopen = |db: &Connection| {
+            db.query_row(
+                "UPDATE tab SET closed = NULL WHERE id =
+                 (SELECT id FROM tab WHERE profile = ?1 AND closed IS NOT NULL
+                  AND trim(text) <> '' ORDER BY closed DESC, id DESC LIMIT 1)
+                 RETURNING key, title, text",
+                [&id.0],
+                saved_tab,
+            )
+            .optional()
+        };
+        self.record(reopen).map_err(tab_failure)
     }
 }
 
@@ -545,7 +641,7 @@ mod tests {
     fn a_file_from_the_first_version_is_updated() {
         let (_directory, path) = saved();
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE history; PRAGMA user_version = 1")
+        db.execute_batch("DROP TABLE history; DROP TABLE tab; PRAGMA user_version = 1")
             .unwrap();
         // Como lo escribía aquella versión.
         db.execute(
@@ -560,5 +656,56 @@ mod tests {
             .start(&ProfileId("1".into()), "select 1", SystemTime::now())
             .unwrap();
         assert_eq!(texts(&workspace, "1", ""), ["select 1"]);
+    }
+
+    fn tab(key: &str, text: &str) -> SavedTab {
+        SavedTab {
+            key: key.into(),
+            title: "Consulta".into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn open_tabs_survive_a_restart() {
+        let (_directory, path) = saved();
+        let id = ProfileId("1".into());
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let workspace = open(&path);
+        workspace.save_tab(&id, &tab("a", "uno"), at(1)).unwrap();
+        workspace.save_tab(&id, &tab("b", "dos"), at(2)).unwrap();
+        workspace.save_tab(&id, &tab("c", "tres"), at(3)).unwrap();
+        workspace
+            .save_tab(&id, &tab("b", "dos y medio"), at(4))
+            .unwrap();
+        workspace.close_tab("a", at(5)).unwrap();
+        drop(workspace);
+
+        let workspace = open(&path);
+        let (tabs, last) = workspace.open_tabs(&id).unwrap();
+        assert_eq!(tabs, [tab("b", "dos y medio"), tab("c", "tres")]);
+        assert_eq!(last, 0);
+        let other = ProfileId("2".into());
+        assert_eq!(workspace.open_tabs(&other).unwrap(), (Vec::new(), 0));
+        workspace.delete(&id).unwrap();
+        assert!(workspace.open_tabs(&id).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_closed_tab_can_be_reopened_for_a_week() {
+        let workspace = Workspace::in_memory();
+        let id = ProfileId("1".into());
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for (key, text) in [("a", "uno"), ("b", "dos"), ("c", " ")] {
+            workspace.save_tab(&id, &tab(key, text), start).unwrap();
+            workspace.close_tab(key, start).unwrap();
+        }
+        // La vacía no interesa.
+        assert_eq!(workspace.reopen_tab(&id).unwrap(), Some(tab("b", "dos")));
+        assert_eq!(workspace.open_tabs(&id).unwrap().0, [tab("b", "dos")]);
+        let late = start + MAX_CLOSED_AGE + Duration::from_secs(1);
+        workspace.close_tab("b", late).unwrap();
+        assert_eq!(workspace.reopen_tab(&id).unwrap(), Some(tab("b", "dos")));
+        assert_eq!(workspace.reopen_tab(&id).unwrap(), None);
     }
 }
