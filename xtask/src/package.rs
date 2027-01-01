@@ -1,11 +1,15 @@
 //! Empaqueta la aplicación como `Ferroquery.app`, dentro de un disco que se
 //! abre para arrastrarla a Aplicaciones.
 //!
-//! La firma es local, sin cuenta de desarrollador: sirve en el Mac que la crea.
+//! La firma es local, sin cuenta de desarrollador: en el Mac que la crea se abre
+//! sin más; si se descarga, macOS pide permiso la primera vez.
 
 use std::{fs, path::Path, process::Command};
 
 const PACKAGE: &str = "dbv-ui";
+
+/// Apple Silicon e Intel.
+const UNIVERSAL: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 
 /// Ejecuta una orden y falla si no termina bien.
 fn run_command(command: &mut Command) -> Result<(), String> {
@@ -35,7 +39,9 @@ fn assemble(folder: &Path, source: &Path, binary: &Path, version: &str) -> std::
     Ok(())
 }
 
-pub fn run() -> Result<(), String> {
+/// Con `universal`, la aplicación sirve para los dos tipos de procesador y el
+/// disco no se abre al terminar: es el que se publica.
+pub fn run(universal: bool) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("El instalador solo se puede crear en un Mac.".into());
     }
@@ -52,14 +58,32 @@ pub fn run() -> Result<(), String> {
     let target = metadata.target_directory.as_std_path();
 
     println!("Compilando Ferroquery. La primera vez tarda varios minutos.");
-    run_command(
-        Command::new(env!("CARGO"))
-            .args(["build", "--release", "--locked", "--package", PACKAGE])
-            .current_dir(root),
-    )?;
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .args(["build", "--release", "--locked", "--package", PACKAGE])
+        .current_dir(root);
+    if universal {
+        build.args(UNIVERSAL.iter().flat_map(|triple| ["--target", triple]));
+    }
+    run_command(&mut build)?;
+
+    let output = target.join("package");
+    let binary = if universal {
+        fs::create_dir_all(&output).map_err(|error| error.to_string())?;
+        let joined = output.join(PACKAGE);
+        run_command(
+            Command::new("lipo")
+                .arg("-create")
+                .args(UNIVERSAL.map(|triple| target.join(triple).join("release").join(PACKAGE)))
+                .arg("-output")
+                .arg(&joined),
+        )?;
+        joined
+    } else {
+        target.join("release").join(PACKAGE)
+    };
 
     // Se rehace entero: así no queda nada de una versión anterior.
-    let output = target.join("package");
     let volume = output.join("Ferroquery");
     if volume.exists() {
         fs::remove_dir_all(&volume).map_err(|error| error.to_string())?;
@@ -67,7 +91,7 @@ pub fn run() -> Result<(), String> {
     assemble(
         &volume,
         &root.join("crates/dbv-ui/macos"),
-        &target.join("release").join(PACKAGE),
+        &binary,
         &package.version.to_string(),
     )
     .map_err(|error| format!("No se pudo montar la aplicación: {error}"))?;
@@ -91,6 +115,9 @@ pub fn run() -> Result<(), String> {
             .arg(&disk),
     )?;
     println!("Instalador creado en {}", disk.display());
+    if universal {
+        return Ok(());
+    }
     println!("Arrastra Ferroquery a Aplicaciones en la ventana que se abre.");
     run_command(Command::new("open").arg(&disk))
 }

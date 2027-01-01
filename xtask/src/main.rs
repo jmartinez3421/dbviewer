@@ -1,5 +1,6 @@
 //! - `cargo xtask check-deps`: hace cumplir la dirección de dependencias de la arquitectura.
 //! - `cargo xtask package`: crea el instalador de la aplicación para este Mac.
+//! - `cargo xtask package --universal`: crea el que se publica, para cualquier Mac.
 
 mod package;
 
@@ -89,10 +90,13 @@ fn check_deps() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result = match std::env::args().nth(1).as_deref() {
-        Some("check-deps") => check_deps(),
-        Some("package") => package::run(),
-        _ => Err("Uso: cargo xtask check-deps | package".into()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["check-deps"] => check_deps(),
+        ["package"] => package::run(false),
+        ["package", "--universal"] => package::run(true),
+        _ => Err("Uso: cargo xtask check-deps | package [--universal]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
