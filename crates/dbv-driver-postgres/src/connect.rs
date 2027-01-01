@@ -107,7 +107,7 @@ async fn open(
         .user(&target.user)
         .password(credentials.password.expose())
         .dbname(&target.database)
-        .application_name("DBViewer")
+        .application_name("Ferroquery")
         // El cifrado ya está resuelto por debajo.
         .ssl_mode(SslMode::Disable);
     let status = Status::new();

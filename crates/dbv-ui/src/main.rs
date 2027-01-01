@@ -49,7 +49,8 @@ fn requested() -> Result<Option<Connection>, String> {
     }
 }
 
-/// Datos de la aplicación. En macOS están en `~/Library/Application Support/DBViewer`.
+/// Datos de la aplicación. En macOS están en `~/Library/Application Support/DBViewer`:
+/// conserva el nombre anterior para no perder lo que ya estaba guardado.
 fn workspace() -> (Workspace, Option<String>) {
     match ProjectDirs::from("", "", "DBViewer") {
         Some(directories) => Workspace::open(&directories.data_dir().join("dbviewer.sqlite")),
@@ -88,8 +89,8 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
         shell
     })
     .detach_and_log_err(cx);
-    let quit = MenuItem::action("Salir de DBViewer", Quit);
-    cx.set_menus([Menu::new("DBViewer").items([quit])]);
+    let quit = MenuItem::action("Salir de Ferroquery", Quit);
+    cx.set_menus([Menu::new("Ferroquery").items([quit])]);
 }
 
 fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connection, cx: &mut App) {
@@ -106,7 +107,7 @@ fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connectio
     themes::init(None, |_| {}, cx);
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("DBViewer".into()),
+            title: Some("Ferroquery".into()),
             ..TitlebarOptions::default()
         }),
         ..WindowOptions::default()

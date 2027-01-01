@@ -16,13 +16,14 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{InputEvent, InputState},
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px,
 };
 
 use crate::{
     form::{ConnectionForm, FormEvent, field},
+    icons::LOGO,
     style::{self, Tone},
     themes,
     workbench::{Left, Workbench, production},
@@ -494,9 +495,13 @@ impl Render for Shell {
                 style::title_bar(cx)
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .child("DBViewer"),
+                            .child(img(LOGO).size(px(24.)))
+                            .child("Ferroquery"),
                     )
                     .child(themes::picker(cx)),
             ),

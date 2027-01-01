@@ -133,7 +133,7 @@ async fn open(
         true => one_server(target, credentials, verification, passed).await?,
         false => (many_servers(target, srv, verification).await?, None),
     };
-    options.app_name = Some("DBViewer".into());
+    options.app_name = Some("Ferroquery".into());
     options.server_selection_timeout = Some(LIMIT);
     options.connect_timeout = Some(LIMIT);
 
