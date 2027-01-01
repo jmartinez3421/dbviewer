@@ -1,0 +1,44 @@
+name: Publicar
+
+# Al subir una etiqueta como v0.1.0 se crea el instalador y se adjunta a la
+# versión de GitHub. El README enlaza siempre al de la última.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Comprobar que la etiqueta es la versión de la aplicación
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "dbv-ui") | .version')
+          test "v$version" = "$GITHUB_REF_NAME"
+          test -f "docs/versiones/$GITHUB_REF_NAME.md"
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo xtask package --universal
+      - name: Instalar el disco y abrir la aplicación
+        run: |
+          hdiutil attach -quiet target/package/Ferroquery.dmg
+          cp -R /Volumes/Ferroquery/Ferroquery.app /Applications/
+          codesign --verify --deep --strict --verbose=2 /Applications/Ferroquery.app
+          lipo /Applications/Ferroquery.app/Contents/MacOS/Ferroquery -verify_arch arm64 x86_64
+          otool -l /Applications/Ferroquery.app/Contents/MacOS/Ferroquery | grep -E 'minos|LC_VERSION_MIN' -A1
+          open /Applications/Ferroquery.app
+          sleep 10
+          pgrep -lf Ferroquery.app/Contents/MacOS
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" target/package/Ferroquery.dmg \
+            --verify-tag --title "Ferroquery ${GITHUB_REF_NAME#v}" \
+            --notes-file "docs/versiones/$GITHUB_REF_NAME.md"
