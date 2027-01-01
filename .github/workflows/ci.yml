@@ -27,12 +27,13 @@ jobs:
       - run: cargo xtask check-deps
       - run: cargo clippy --workspace --exclude dbv-ui --exclude spike-grid --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude dbv-ui --exclude spike-grid --locked
-      # El servidor ya viene instalado en la máquina, con TLS activado.
-      - name: Arrancar PostgreSQL
+      # Ya vienen instalados en la máquina, con TLS activado. En MySQL, el usuario
+      # root ya tiene la contraseña root.
+      - name: Arrancar PostgreSQL y MySQL
         run: |
-          sudo systemctl start postgresql
+          sudo systemctl start postgresql mysql
           sudo -u postgres psql -c "alter user postgres password 'postgres'"
-      - run: cargo test -p dbv-driver-postgres --locked -- --ignored
+      - run: cargo test -p dbv-driver-postgres -p dbv-driver-mysql --locked -- --ignored
 
   # La aplicación completa, en la plataforma de destino.
   macos:

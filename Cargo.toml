@@ -23,6 +23,7 @@ gpui-kit = "=1.2.0"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
+mysql_async = { version = "0.37", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"] }
 postcard = { version = "1", features = ["use-std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 russh = { version = "0.67", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "flate2", "hash-sha1", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"] }

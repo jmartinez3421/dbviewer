@@ -1,0 +1,319 @@
+use std::{
+    mem,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use dbv_core::{
+    capabilities::{Cancellation, Capabilities, Level, Transactions},
+    connector::{
+        BoxFuture, Canceller, Cursor, DbResult, Field, Listing, Object, ObjectKind, Request,
+        ResultStream, Session, SessionState, Transaction,
+    },
+    error::{DbError, ErrorKind},
+};
+use mysql_async::{Conn, Error, consts::StatusFlags, prelude::Queryable};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+use crate::{
+    cancel::{Control, MyCanceller},
+    connect::Access,
+    error::translate,
+    stream, values,
+};
+
+const LIST_PAGE: usize = 500;
+
+pub(crate) struct MySession {
+    link: Link,
+    control: Arc<Control>,
+    state: State,
+    capabilities: Capabilities,
+}
+
+enum Link {
+    Idle(Conn),
+    /// Una tarea usa la conexión y la devolverá al terminar.
+    Busy(JoinHandle<Conn>),
+    Lost,
+}
+
+/// Estado compartido con la tarea que usa la conexión.
+#[derive(Clone)]
+pub(crate) struct State(Arc<Mutex<SessionState>>);
+
+impl State {
+    pub(crate) fn get(&self) -> SessionState {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, state: SessionState) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    /// Cierra una operación: averigua en qué estado quedó la sesión y traduce el error.
+    pub(crate) async fn settle<T>(
+        &self,
+        conn: &mut Conn,
+        result: Result<T, Error>,
+        text: &str,
+        cancelled: bool,
+    ) -> DbResult<T> {
+        let broken = matches!(&result, Err(Error::Io(_)));
+        // Un error no dice si la transacción sigue abierta. Y aunque MySQL 8 olvida las
+        // cancelaciones que llegan tarde, no todos los servidores compatibles lo hacen.
+        let unclear = result.is_err() || cancelled;
+        if broken || (unclear && !sync(conn).await) {
+            self.set(SessionState::Lost);
+            return Err(DbError::connection_lost());
+        }
+        let flags = conn.last_ok_packet().map(|ok| ok.status_flags());
+        let in_transaction =
+            flags.is_some_and(|flags| flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS));
+        self.set(if in_transaction {
+            SessionState::InTransaction
+        } else {
+            SessionState::Ready
+        });
+        result.map_err(|error| translate(&error, text, self.get()))
+    }
+}
+
+/// Ejecuta algo inocuo para conocer el estado. El primer intento puede llevarse una
+/// cancelación tardía.
+async fn sync(conn: &mut Conn) -> bool {
+    for _ in 0..3 {
+        match conn.query_drop("DO 0").await {
+            Ok(()) => return true,
+            Err(Error::Server(_)) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+impl MySession {
+    pub(crate) fn new(conn: Conn, access: Access) -> Self {
+        Self {
+            control: Control::new(conn.id(), access),
+            link: Link::Idle(conn),
+            state: State(Arc::new(Mutex::new(SessionState::Ready))),
+            capabilities: Capabilities {
+                transactions: Some(Transactions {
+                    savepoints: true,
+                    transactional_ddl: false,
+                    error_aborts: false,
+                }),
+                cancellation: Cancellation::OnServer,
+                server_read_only: true,
+                hierarchy: vec![Level::Catalog],
+                query_language: "sql",
+            },
+        }
+    }
+
+    /// Toma la conexión cuando esté libre. Quien la tome debe devolverla con
+    /// [`Link::Busy`] sin esperas por medio.
+    async fn take(&mut self) -> DbResult<Conn> {
+        if let Link::Busy(task) = &mut self.link {
+            self.link = match task.await {
+                Ok(conn) => Link::Idle(conn),
+                Err(_) => Link::Lost,
+            };
+        }
+        match mem::replace(&mut self.link, Link::Lost) {
+            Link::Idle(conn) if self.state.get() != SessionState::Lost => Ok(conn),
+            _ => {
+                self.state.set(SessionState::Lost);
+                Err(DbError::connection_lost())
+            }
+        }
+    }
+
+    /// Ejecuta una operación corta en su propia tarea.
+    async fn call<T: Send + 'static>(
+        &mut self,
+        text: String,
+        work: impl for<'c> FnOnce(&'c mut Conn, &'c str) -> BoxFuture<'c, Result<T, Error>>
+        + Send
+        + 'static,
+    ) -> DbResult<T> {
+        let mut conn = self.take().await?;
+        let (sender, receiver) = oneshot::channel();
+        let state = self.state.clone();
+        self.link = Link::Busy(tokio::spawn(async move {
+            let result = work(&mut conn, &text).await;
+            let result = state.settle(&mut conn, result, &text, false).await;
+            let _ = sender.send(result);
+            conn
+        }));
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(DbError::connection_lost()))
+    }
+
+    async fn rows(&mut self, text: &str, parameters: Vec<String>) -> DbResult<Vec<[String; 3]>> {
+        self.call(text.to_owned(), |conn, text| {
+            Box::pin(async move {
+                let rows: Vec<(String, String, String)> = conn.exec(text, parameters).await?;
+                Ok(rows.into_iter().map(|(a, b, c)| [a, b, c]).collect())
+            })
+        })
+        .await
+    }
+}
+
+fn quote(identifier: &str) -> String {
+    format!("`{}`", identifier.replace('`', "``"))
+}
+
+impl Session for MySession {
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    fn state(&self) -> SessionState {
+        self.state.get()
+    }
+
+    fn canceller(&self) -> Arc<dyn Canceller> {
+        Arc::new(MyCanceller(self.control.clone()))
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        request: Request,
+    ) -> BoxFuture<'a, DbResult<Box<dyn ResultStream + 'a>>> {
+        Box::pin(async move {
+            let conn = self.take().await?;
+            let (state, control) = (self.state.clone(), self.control.clone());
+            let (stream, task) = stream::start(conn, request, state, control);
+            self.link = Link::Busy(task);
+            let stream: Box<dyn ResultStream + 'a> = Box::new(stream);
+            Ok(stream)
+        })
+    }
+
+    fn transaction(&mut self, command: Transaction) -> BoxFuture<'_, DbResult<SessionState>> {
+        Box::pin(async move {
+            let text = match &command {
+                Transaction::Begin => "START TRANSACTION".to_owned(),
+                Transaction::Commit => "COMMIT".to_owned(),
+                Transaction::Rollback => "ROLLBACK".to_owned(),
+                Transaction::Savepoint(name) => format!("SAVEPOINT {}", quote(name)),
+                Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
+            };
+            if command == Transaction::Begin {
+                // Hay que saber cómo acabó la operación anterior.
+                let conn = self.take().await?;
+                self.link = Link::Idle(conn);
+                if self.state() == SessionState::InTransaction {
+                    return Err(DbError::new(
+                        ErrorKind::Server,
+                        "Ya hay una transacción abierta. MySQL la confirmaría al empezar otra.",
+                        SessionState::InTransaction,
+                    ));
+                }
+            }
+            let was_lost = self.state() == SessionState::Lost;
+            let result = self
+                .call(text, |conn, text| Box::pin(conn.query_drop(text)))
+                .await;
+            match result {
+                Ok(()) => Ok(self.state()),
+                Err(mut error) => {
+                    let lost = error.kind == ErrorKind::ConnectionLost && !was_lost;
+                    if command == Transaction::Commit && lost {
+                        error.kind = ErrorKind::OutcomeUnknown;
+                        error.message = "Se perdió la conexión al confirmar: no se sabe si los \
+                                         cambios se guardaron."
+                            .into();
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn ping(&mut self) -> BoxFuture<'_, DbResult<()>> {
+        Box::pin(self.call("DO 0".into(), |conn, text| Box::pin(conn.query_drop(text))))
+    }
+
+    fn list<'a>(
+        &'a mut self,
+        parent: &'a [String],
+        cursor: Option<Cursor>,
+    ) -> BoxFuture<'a, DbResult<Listing>> {
+        Box::pin(async move {
+            let after = cursor.map_or(String::new(), |cursor| cursor.0);
+            let rows = match parent {
+                [] => self.rows(SCHEMAS, vec![after]).await?,
+                [schema] => self.rows(TABLES, vec![schema.clone(), after]).await?,
+                _ => Vec::new(),
+            };
+            let more = rows.len() > LIST_PAGE;
+            let objects: Vec<_> = rows
+                .into_iter()
+                .take(LIST_PAGE)
+                .map(|[name, kind, _]| Object {
+                    name,
+                    kind: match kind.as_str() {
+                        "SCHEMA" => ObjectKind::Catalog,
+                        "VIEW" | "SYSTEM VIEW" => ObjectKind::View,
+                        _ => ObjectKind::Table,
+                    },
+                })
+                .collect();
+            let last = objects.last().filter(|_| more);
+            let next = last.map(|object| Cursor(object.name.clone()));
+            Ok(Listing { objects, next })
+        })
+    }
+
+    fn fields<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>> {
+        Box::pin(async move {
+            if object.len() != 2 {
+                return Ok(Vec::new());
+            }
+            let rows = self.rows(FIELDS, object.to_vec()).await?;
+            let fields = rows
+                .into_iter()
+                .map(|[name, native_type, data_type]| Field {
+                    name,
+                    native_type,
+                    logical_type: values::logical_type(&data_type),
+                    inferred: false,
+                });
+            Ok(fields.collect())
+        })
+    }
+
+    fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            if let Ok(conn) = self.take().await {
+                let _ = conn.disconnect().await;
+            }
+        })
+    }
+}
+
+// Los nombres se comparan byte a byte: así dos que solo difieren en mayúsculas no se
+// confunden al pasar de página.
+const SCHEMAS: &str = "\
+select schema_name, 'SCHEMA', ''
+from information_schema.schemata
+where cast(schema_name as binary) > cast(? as binary)
+order by cast(schema_name as binary)
+limit 501";
+
+const TABLES: &str = "\
+select table_name, table_type, ''
+from information_schema.tables
+where table_schema = ? and cast(table_name as binary) > cast(? as binary)
+order by cast(table_name as binary)
+limit 501";
+
+const FIELDS: &str = "\
+select column_name, cast(column_type as char), cast(data_type as char)
+from information_schema.columns
+where table_schema = ? and table_name = ?
+order by ordinal_position";
