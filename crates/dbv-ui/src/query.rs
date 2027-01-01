@@ -1,13 +1,19 @@
 //! Editor, botones, tabla de resultados y estado de una pestaña.
 
-use std::{env, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
+use std::{env, mem, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use dbv_app::{
+    arrange::{Arranged, Arrangement},
     complete::Completer,
     export::{self, Export, Format as FileFormat, Progress},
-    tab::{End, Outcome, Phase, Snapshot, Tab},
+    tab::{End, Outcome, Phase, ReadAll, Snapshot, Tab},
 };
-use dbv_core::{capabilities::Syntax, connector::SessionState, export::Output, results::Cell};
+use dbv_core::{
+    capabilities::Syntax,
+    connector::SessionState,
+    export::Output,
+    results::{Cell, Status},
+};
 use dbv_sql::{
     effect::{Danger, commits_silently, danger},
     format::format,
@@ -22,7 +28,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, InputEvent, ShowCompletions},
+        input::{Editor, EditorState, Input, InputEvent, InputState, ShowCompletions},
         resizable::{h_resizable, resizable_panel, v_resizable},
         table::{DataTable, TableEvent, TableState},
     },
@@ -40,6 +46,9 @@ use crate::{
 actions!(query, [Format, Run, RunAll]);
 
 const CONTEXT: &str = "Query";
+
+/// Espera a que se deje de escribir el filtro.
+pub const FILTER_DELAY: Duration = Duration::from_millis(200);
 
 /// Atajo para ejecutar.
 pub const RUN_KEYS: &str = if cfg!(target_os = "macos") {
@@ -117,6 +126,8 @@ struct Pending {
 struct Exporting {
     path: PathBuf,
     progress: Progress,
+    /// La tabla mostraba las filas ordenadas o filtradas.
+    arranged: bool,
     /// Al descartarla se abandona.
     export: Option<Export>,
     _changes: Task<()>,
@@ -137,7 +148,7 @@ pub struct QueryView {
     script: Script,
     /// Posición del resultado que se muestra.
     shown: usize,
-    /// Filas que muestra la tabla. El resultado puede haber recibido ya más.
+    /// Filas recibidas que conoce la tabla. El resultado puede tener ya más.
     rows: usize,
     editor: Entity<EditorState>,
     table: Entity<TableState<Grid>>,
@@ -156,6 +167,13 @@ pub struct QueryView {
     inspector: Option<(Entity<Inspector>, Subscription)>,
     /// El valor que se inspecciona está en disco.
     awaiting: bool,
+    filter: Entity<InputState>,
+    /// Llegó otro resultado: el filtro era del anterior.
+    forget_filter: bool,
+    arranging: Option<Task<()>>,
+    /// Se está leyendo lo que quedaba.
+    reading: Option<ReadAll>,
+    _filtered: Subscription,
     _edits: Subscription,
     _selection: Subscription,
 }
@@ -179,8 +197,18 @@ impl QueryView {
             InputEvent::Blur => cx.emit(EditorEvent::Blurred),
             _ => {}
         });
-        let table =
-            cx.new(|cx| TableState::new(Grid::new(tab.clone()), window, cx).cell_selectable(true));
+        let view = cx.entity().downgrade();
+        let sorted = move |_: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |view, cx| view.rearrange(Duration::ZERO, cx));
+        };
+        let grid = Grid::new(tab.clone(), sorted);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar filas"));
+        let filtered = cx.subscribe(&filter, |view: &mut Self, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.rearrange(FILTER_DELAY, cx);
+            }
+        });
+        let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true));
         let selection = cx.subscribe_in(&table, window, |view, _, event, window, cx| match event {
             TableEvent::DoubleClickedCell(..) => view.open_inspector(window, cx),
             TableEvent::SelectCell(..) | TableEvent::ClearSelection => view.inspect(window, cx),
@@ -193,6 +221,10 @@ impl QueryView {
                 changes.borrow_and_update();
                 let synced = view.update_in(cx, |view, window, cx| {
                     view.sync(cx);
+                    if mem::take(&mut view.forget_filter) {
+                        view.filter
+                            .update(cx, |filter, cx| filter.set_value("", window, cx));
+                    }
                     if view.awaiting {
                         view.inspect(window, cx);
                     }
@@ -220,6 +252,11 @@ impl QueryView {
             _changes: listen,
             inspector: None,
             awaiting: false,
+            filter,
+            forget_filter: false,
+            arranging: None,
+            reading: None,
+            _filtered: filtered,
             _edits: edits,
             _selection: selection,
         }
@@ -258,6 +295,8 @@ impl QueryView {
                 .delegate_mut()
                 .sync(&self.snapshot, self.shown, visible)
             {
+                self.arranging = None;
+                self.forget_filter = true;
                 table.clear_selection(cx);
                 table.refresh(cx);
                 if !self.snapshot.results.is_empty() {
@@ -265,9 +304,101 @@ impl QueryView {
                 }
             }
             cx.notify();
-            table.delegate().rows()
+            table.delegate().received()
+        });
+        if matches!(self.snapshot.phase, Phase::Finished(_)) {
+            self.reading = None;
+            // Lo que se ordenó o filtró pudo quedarse corto.
+            let table = self.table.read(cx).delegate();
+            let arranged = table.arranged();
+            if arranged.is_some_and(|arranged| (arranged.scanned as usize) < self.rows) {
+                self.rearrange(Duration::ZERO, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ordena y filtra las filas leídas, en segundo plano.
+    fn rearrange(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let arrangement = Arrangement {
+            sort: self.table.read(cx).delegate().sort,
+            filter: self.filter.read(cx).value().trim().to_owned(),
+        };
+        let result = self.snapshot.results.get(self.shown);
+        let Some(set) = result.filter(|_| !arrangement.is_empty()).cloned() else {
+            self.arranging = None;
+            self.failure = None;
+            return self.show_arranged(None, cx);
+        };
+        let tab = self.tab.clone();
+        self.arranging = Some(cx.spawn(async move |view, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let arranged = tab.arrange(set, arrangement).await;
+            let _ = view.update(cx, |view, cx| {
+                view.arranging = None;
+                match arranged {
+                    Ok(arranged) => {
+                        view.failure = None;
+                        view.show_arranged(Some(arranged), cx);
+                    }
+                    Err(problem) => {
+                        view.failure = Some(problem.into());
+                        view.table
+                            .update(cx, |table, _| table.delegate_mut().sort = None);
+                        view.show_arranged(None, cx);
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn show_arranged(&mut self, arranged: Option<Arranged>, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let before = table.delegate().arranged();
+            if before.is_none() && arranged.is_none() {
+                return;
+            }
+            table.delegate_mut().arrange(arranged);
+            table.clear_selection(cx);
+            table.refresh(cx);
+            table.scroll_to_row(0, cx);
+            // Las filas que se ven son otras, aunque estén en el mismo sitio.
+            let visible = table.visible_range().rows().clone();
+            table.delegate().show(&visible);
+            cx.notify();
         });
         cx.notify();
+    }
+
+    fn read_rest(&mut self, cx: &mut Context<Self>) {
+        self.reading = Some(self.tab.read_all());
+        cx.notify();
+    }
+
+    /// Sobre qué filas se ordenó o filtró.
+    fn scope(&self, cx: &App) -> Option<String> {
+        let arranged = self.table.read(cx).delegate().arranged()?;
+        let set = self.snapshot.results.get(self.shown)?;
+        let scanned = count(arranged.scanned, "fila", "filas");
+        let now = set.view(0..0);
+        let whole = now.status == Status::Complete && now.total_rows == arranged.scanned;
+        let filtered = !self.filter.read(cx).value().trim().is_empty();
+        let rest = match now.status {
+            Status::Partial(_) | Status::Failed(_) => "El resultado está incompleto.",
+            _ => "El resultado tiene más.",
+        };
+        Some(match (filtered, whole) {
+            (true, true) => format!("{} de {scanned}", arranged.rows.len()),
+            (true, false) => {
+                let found = arranged.rows.len();
+                format!("{found} de las {scanned} leídas. {rest}")
+            }
+            (false, true) => format!("Ordenado entero: {scanned}"),
+            (false, false) => format!("Ordenadas solo las {scanned} leídas. {rest}"),
+        })
     }
 
     /// Ejecuta lo seleccionado o, si no hay nada, la sentencia del cursor.
@@ -409,15 +540,15 @@ impl QueryView {
             };
             let found = cell.and_then(|(row, column)| {
                 let shown = grid.column_at(column)?;
-                Some((row, column, shown))
+                Some((row, column, shown, grid.place(row)?))
             });
-            let Some((row, index, column)) = found else {
+            let Some((row, index, column, place)) = found else {
                 inspector.clear("Elige una celda.", window, cx);
                 return false;
             };
             grid.read(row, index, |cell| match cell {
                 Some(Cell::Loaded(value)) => {
-                    inspector.show(column, row, value, window, cx);
+                    inspector.show(column, place, value, window, cx);
                     false
                 }
                 Some(Cell::Pending) => {
@@ -502,6 +633,7 @@ impl QueryView {
         self.exporting = Some(Exporting {
             path,
             progress: Progress::default(),
+            arranged: self.table.read(cx).delegate().arranged().is_some(),
             export: Some(export),
             _changes: listen,
         });
@@ -590,12 +722,16 @@ impl QueryView {
 fn describe(exporting: &Exporting) -> String {
     let rows = count(exporting.progress.rows, "fila", "filas");
     let path = exporting.path.display();
+    let whole = match exporting.arranged {
+        true => " Es el resultado entero, sin el filtro ni el orden.",
+        false => "",
+    };
     match &exporting.progress.end {
         None => format!("Exportando… {rows}"),
-        Some(export::End::Done { missing: None }) => format!("Exportado a {path}: {rows}."),
+        Some(export::End::Done { missing: None }) => format!("Exportado a {path}: {rows}.{whole}"),
         Some(export::End::Done {
             missing: Some(reason),
-        }) => format!("Exportado incompleto a {path}: {rows}. {reason}"),
+        }) => format!("Exportado incompleto a {path}: {rows}. {reason}{whole}"),
         Some(export::End::Failed(reason)) => reason.clone(),
     }
 }
@@ -714,6 +850,53 @@ impl QueryView {
                             cx.notify();
                         })),
                 ),
+        )
+    }
+
+    /// Filtro, su alcance y cómo ampliarlo.
+    fn render_scope(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.snapshot.results.get(self.shown)?;
+        let muted = cx.theme().muted_foreground;
+        let scope = match &self.arranging {
+            Some(_) => Some("Mirando las filas…".into()),
+            None => self.scope(cx),
+        };
+        let last = self.shown + 1 == self.snapshot.results.len();
+        let more = last && self.snapshot.phase == Phase::Paused && self.reading.is_none();
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .pb_2()
+                .text_sm()
+                .child(
+                    div().w(px(220.)).child(
+                        Input::new(&self.filter)
+                            .id("filter-rows")
+                            .aria_label("Filtrar filas")
+                            .small(),
+                    ),
+                )
+                .children(scope.map(SharedString::from).map(|scope| {
+                    div()
+                        .id("scope")
+                        .role(Role::Status)
+                        .aria_label(scope.clone())
+                        .test_support()
+                        .min_w_0()
+                        .text_color(muted)
+                        .child(scope)
+                }))
+                .children(more.then(|| {
+                    Button::new("read-rest")
+                        .ghost()
+                        .xsmall()
+                        .label("Leer el resto")
+                        .on_click(cx.listener(|view, _, _, cx| view.read_rest(cx)))
+                })),
         )
     }
 
@@ -880,6 +1063,7 @@ impl Render for QueryView {
                                     )
                                     .children(self.render_pending(cx))
                                     .children(self.render_results(cx))
+                                    .children(self.render_scope(cx))
                                     .child(div().flex_1().min_h_0().child(self.render_rows())),
                             ),
                         ),

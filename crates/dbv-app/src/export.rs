@@ -3,7 +3,6 @@
 use std::{
     collections::HashSet,
     io::{self, BufWriter, Write},
-    ops::Range,
     sync::Arc,
 };
 
@@ -17,7 +16,7 @@ use serde_json::Value as Json;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::tab::Snapshot;
+use crate::{arrange::load, tab::Snapshot};
 
 /// Filas que se escriben de una vez.
 const CHUNK: u64 = 500;
@@ -129,7 +128,7 @@ impl Job {
                 .iter()
                 .any(|set| Arc::ptr_eq(set, &self.set));
             drop(snapshot);
-            let window = self.load(written..written + CHUNK)?;
+            let window = load(&self.set, written, written + CHUNK).map_err(io::Error::other)?;
             if !window.rows().is_empty() {
                 for row in window.rows() {
                     writer.row(row, &window)?;
@@ -164,23 +163,6 @@ impl Job {
             .map_err(|error| error.into_error())?;
         output.finish()?;
         Ok(Some(missing))
-    }
-
-    /// Filas con todas sus páginas en memoria.
-    fn load(&self, rows: Range<u64>) -> io::Result<Window> {
-        let mut problem = None;
-        loop {
-            let window = self.set.view(rows.clone());
-            if window.missing.is_empty() {
-                return Ok(window);
-            }
-            if let Some(problem) = problem {
-                return Err(io::Error::other(problem));
-            }
-            // Puede fallar al hacer sitio, con la página ya cargada.
-            let mut missing = window.missing.iter();
-            problem = missing.find_map(|id| self.set.load(*id).err());
-        }
     }
 }
 

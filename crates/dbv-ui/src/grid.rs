@@ -3,6 +3,7 @@
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 use dbv_app::{
+    arrange::{Arranged, Sort},
     export::full_text,
     tab::{Snapshot, Tab},
 };
@@ -14,12 +15,14 @@ use gpui_kit::{
     App, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _,
-        table::{Column, TableDelegate, TableState},
+        table::{Column, ColumnSort, TableDelegate, TableState},
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
+
+type Listener = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub struct Grid {
@@ -27,21 +30,66 @@ pub struct Grid {
     /// Posición del resultado que se muestra.
     index: usize,
     result: Option<Arc<ResultSet>>,
-    rows: usize,
+    /// Filas recibidas.
+    received: usize,
+    pub sort: Option<Sort>,
+    /// Filas que se muestran, si no son todas en su orden.
+    arranged: Option<Arranged>,
+    /// Se pidió otro orden desde la cabecera.
+    on_sort: Listener,
 }
 
 impl Grid {
-    pub fn new(tab: Rc<Tab>) -> Self {
+    pub fn new(tab: Rc<Tab>, on_sort: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         Self {
             tab,
             index: 0,
             result: None,
-            rows: 0,
+            received: 0,
+            sort: None,
+            arranged: None,
+            on_sort: Rc::new(on_sort),
         }
     }
 
-    pub fn rows(&self) -> usize {
-        self.rows
+    pub fn received(&self) -> usize {
+        self.received
+    }
+
+    pub fn arranged(&self) -> Option<&Arranged> {
+        self.arranged.as_ref()
+    }
+
+    pub fn arrange(&mut self, arranged: Option<Arranged>) {
+        self.arranged = arranged;
+    }
+
+    /// Posición en el resultado de una fila de la tabla.
+    pub fn place(&self, row: usize) -> Option<usize> {
+        match &self.arranged {
+            Some(arranged) => arranged.rows.get(row).map(|row| *row as usize),
+            None => Some(row),
+        }
+    }
+
+    pub fn show(&self, visible: &Range<usize>) {
+        match &self.arranged {
+            Some(arranged) => {
+                let end = visible.end.min(arranged.rows.len());
+                let rows = &arranged.rows[visible.start.min(end)..end];
+                self.tab.show_scattered(self.index, rows.into());
+            }
+            None => self.tab.show(self.index, rows(visible)),
+        }
+    }
+
+    /// Algo de lo visible está en disco.
+    fn is_missing(&self, set: &ResultSet, visible: &Range<usize>) -> bool {
+        if self.arranged.is_none() {
+            return !set.view(rows(visible)).missing.is_empty();
+        }
+        let mut places = visible.clone().filter_map(|row| self.place(row));
+        places.any(|row| !set.view(rows(&(row..row + 1))).missing.is_empty())
     }
 
     /// Adopta el resultado `index`. Devuelve `true` si es otro distinto.
@@ -54,13 +102,16 @@ impl Grid {
             _ => false,
         };
         self.result = result.cloned();
-        self.rows = 0;
-        if let Some(result) = &self.result {
-            let window = result.view(rows(&visible));
-            self.rows = window.total_rows as usize;
+        if !same {
+            self.sort = None;
+            self.arranged = None;
+        }
+        self.received = 0;
+        if let Some(result) = self.result.clone() {
+            self.received = result.view(0..0).total_rows as usize;
             // Lo visible puede haber pasado a disco mientras llegaban más filas.
-            if same && !window.missing.is_empty() {
-                self.tab.show(self.index, rows(&visible));
+            if same && self.is_missing(&result, &visible) {
+                self.show(&visible);
             }
         }
         !same
@@ -68,7 +119,9 @@ impl Grid {
 
     /// Lee una celda. `None` si no existe.
     pub fn read<R>(&self, row: usize, column: usize, read: impl FnOnce(Option<Cell>) -> R) -> R {
-        let row = row as u64;
+        let Some(row) = self.place(row).map(|row| row as u64) else {
+            return read(None);
+        };
         let window = self.result.as_ref().map(|set| set.view(row..row + 1));
         read(window.as_ref().and_then(|window| window.get(row, column)))
     }
@@ -100,7 +153,8 @@ impl TableDelegate for Grid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows
+        let arranged = self.arranged.as_ref();
+        arranged.map_or(self.received, |arranged| arranged.rows.len())
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
@@ -110,7 +164,14 @@ impl TableDelegate for Grid {
             .and_then(|set| set.columns().get(index));
         let name = column.map_or_else(String::new, |column| column.name.clone());
         // Los nombres se pueden repetir; la posición, no.
-        let shown = Column::new(index.to_string(), name).width(px(160.));
+        let sort = match self.sort {
+            Some(sort) if sort.column == index && sort.descending => ColumnSort::Descending,
+            Some(sort) if sort.column == index => ColumnSort::Ascending,
+            _ => ColumnSort::Default,
+        };
+        let shown = Column::new(index.to_string(), name)
+            .width(px(160.))
+            .sort(sort);
         match column.map(|column| column.logical_type) {
             Some(LogicalType::Integer | LogicalType::Decimal | LogicalType::Float) => {
                 shown.text_right()
@@ -152,7 +213,26 @@ impl TableDelegate for Grid {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) {
-        self.tab.show(self.index, rows(&visible));
+        self.show(&visible);
+    }
+
+    fn perform_sort(
+        &mut self,
+        column: usize,
+        sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = match sort {
+            ColumnSort::Default => None,
+            sort => Some(Sort {
+                column,
+                descending: sort == ColumnSort::Descending,
+            }),
+        };
+        // La tabla se está cambiando: hay que esperar a que termine.
+        let on_sort = self.on_sort.clone();
+        window.defer(cx, move |window, cx| on_sort(window, cx));
     }
 
     fn render_empty(
