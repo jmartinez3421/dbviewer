@@ -24,4 +24,4 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 url.workspace = true
 
 [dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["profiler", "test-support"] }

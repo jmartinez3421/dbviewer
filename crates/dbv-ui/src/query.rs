@@ -77,6 +77,14 @@ impl QueryView {
         }
     }
 
+    pub fn tab(&self) -> &Tab {
+        &self.tab
+    }
+
+    pub fn table(&self) -> &Entity<TableState<Grid>> {
+        &self.table
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.snapshot = self.tab.snapshot();
         self.rows = self.table.update(cx, |table, cx| {
@@ -101,7 +109,7 @@ impl QueryView {
         }
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.tab.cancel();
         self.sync(cx);
     }

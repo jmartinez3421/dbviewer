@@ -33,6 +33,7 @@ pub enum Profile {
 /// | Orden | Efecto |
 /// | --- | --- |
 /// | `rows N` | Devuelve N filas, o N documentos de forma variable |
+/// | `rows N C` | Igual, con C columnas más en el perfil relacional |
 /// | `sleep MS` | Tarda MS milisegundos y termina sin filas |
 /// | `stuck` | No responde nunca, ni siquiera al cancelar |
 /// | `write` | Afecta a una fila |
@@ -241,7 +242,7 @@ impl Session for MockSession {
                 session: self,
                 cancelled,
                 step: match command {
-                    Command::Rows(total) => Step::Start { total },
+                    Command::Rows { total, extra } => Step::Start { total, extra },
                     Command::Sleep(time) => Step::Sleep(tokio::time::Instant::now() + time),
                     Command::Stuck => Step::Stuck,
                     Command::Write => Step::Done { affected: Some(1) },
@@ -342,7 +343,7 @@ impl Session for MockSession {
 }
 
 enum Command {
-    Rows(u64),
+    Rows { total: u64, extra: usize },
     Sleep(Duration),
     Stuck,
     Write,
@@ -353,7 +354,11 @@ impl Command {
     fn parse(text: &str) -> Option<Self> {
         let words: Vec<_> = text.split_whitespace().collect();
         match words[..] {
-            ["rows", n] => n.parse().ok().map(Self::Rows),
+            ["rows", n] => n.parse().ok().map(|total| Self::Rows { total, extra: 0 }),
+            ["rows", n, extra] => match (n.parse(), extra.parse()) {
+                (Ok(total), Ok(extra)) => Some(Self::Rows { total, extra }),
+                _ => None,
+            },
             ["sleep", ms] => ms.parse().ok().map(Duration::from_millis).map(Self::Sleep),
             ["stuck"] => Some(Self::Stuck),
             ["write"] => Some(Self::Write),
@@ -364,8 +369,8 @@ impl Command {
 }
 
 enum Step {
-    Start { total: u64 },
-    Rows { sent: u64, total: u64 },
+    Start { total: u64, extra: usize },
+    Rows { sent: u64, total: u64, extra: usize },
     Sleep(tokio::time::Instant),
     Stuck,
     Die,
@@ -390,22 +395,27 @@ impl MockStream<'_> {
                 Ok(done(None, &mut self.step))
             }
             Step::Stuck => std::future::pending().await,
-            Step::Start { total } => {
-                self.step = Step::Rows { sent: 0, total };
+            Step::Start { total, extra } => {
+                self.step = Step::Rows {
+                    sent: 0,
+                    total,
+                    extra,
+                };
                 Ok(StreamEvent::SetStart {
-                    columns: columns(self.session.profile).into(),
+                    columns: columns(self.session.profile, extra).into(),
                 })
             }
-            Step::Rows { sent, total } if sent == total => {
+            Step::Rows { sent, total, .. } if sent == total => {
                 self.step = Step::Done { affected: None };
                 Ok(StreamEvent::SetEnd { rows: total })
             }
-            Step::Rows { sent, total } => {
+            Step::Rows { sent, total, extra } => {
                 sleep(self.session.latency).await;
-                let page = build_page(self.session.profile, sent, total, demand);
+                let page = build_page(self.session.profile, extra, sent, total, demand);
                 self.step = Step::Rows {
                     sent: sent + page.rows() as u64,
                     total,
+                    extra,
                 };
                 Ok(StreamEvent::Page(page))
             }
@@ -456,7 +466,7 @@ impl Drop for MockStream<'_> {
     }
 }
 
-fn columns(profile: Profile) -> Vec<Column> {
+fn columns(profile: Profile, extra: usize) -> Vec<Column> {
     let column = |name: &str, native: &str, logical_type| Column {
         name: name.into(),
         native_type: native.into(),
@@ -465,23 +475,33 @@ fn columns(profile: Profile) -> Vec<Column> {
         origin: None,
     };
     match profile {
-        Profile::Relational => vec![
-            column("id", "integer", LogicalType::Integer),
-            column("nombre", "text", LogicalType::Text),
-            column("importe", "numeric", LogicalType::Decimal),
-        ],
+        Profile::Relational => {
+            let mut columns = vec![
+                column("id", "integer", LogicalType::Integer),
+                column("nombre", "text", LogicalType::Text),
+                column("importe", "numeric", LogicalType::Decimal),
+            ];
+            let extra =
+                (0..extra).map(|i| column(&format!("extra_{i}"), "text", LogicalType::Text));
+            columns.extend(extra);
+            columns
+        }
         Profile::Document => vec![column("documento", "document", LogicalType::Document)],
     }
 }
 
-fn row(profile: Profile, n: u64) -> Vec<Value> {
+fn row(profile: Profile, extra: usize, n: u64) -> Vec<Value> {
     let id = Value::UInt(n);
     let name = match n % 7 {
         0 => Value::Null,
         _ => Value::Text(format!("fila {n}")),
     };
     match profile {
-        Profile::Relational => vec![id, name, Value::Decimal(format!("{n}.10"))],
+        Profile::Relational => {
+            let mut row = vec![id, name, Value::Decimal(format!("{n}.10"))];
+            row.extend((0..extra).map(|i| Value::Text(format!("valor {n} {i}"))));
+            row
+        }
         Profile::Document => {
             let mut fields = vec![("_id".to_owned(), id), ("nombre".to_owned(), name)];
             // No todos los documentos tienen los mismos campos ni los mismos tipos.
@@ -494,10 +514,16 @@ fn row(profile: Profile, n: u64) -> Vec<Value> {
     }
 }
 
-fn build_page(profile: Profile, sent: u64, total: u64, demand: Demand) -> dbv_core::page::Page {
-    let mut page = PageBuilder::new(sent, columns(profile).len());
+fn build_page(
+    profile: Profile,
+    extra: usize,
+    sent: u64,
+    total: u64,
+    demand: Demand,
+) -> dbv_core::page::Page {
+    let mut page = PageBuilder::new(sent, columns(profile, extra).len());
     for n in sent..total {
-        let row = row(profile, n);
+        let row = row(profile, extra, n);
         let size: usize = row.iter().map(Value::byte_size).sum();
         let full = page.rows() >= demand.max_rows || page.byte_size() + size > demand.max_bytes;
         if full && !page.is_empty() {
