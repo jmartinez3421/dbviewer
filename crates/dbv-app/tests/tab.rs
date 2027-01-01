@@ -1,6 +1,7 @@
 //! Comportamiento de una pestaña contra el conector simulado.
 
 use std::{
+    io::{self, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -8,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use dbv_app::tab::{End, Outcome, Phase, Snapshot, Tab};
+use dbv_app::{
+    export::{self, Export, Format},
+    tab::{End, Outcome, Phase, Snapshot, Tab},
+};
 use dbv_core::{
     capabilities::Syntax,
     connector::{
@@ -16,6 +20,7 @@ use dbv_core::{
         TestReport,
     },
     error::ErrorKind,
+    export::Output,
     page::{Page, ValueRef},
     results::{
         Cell, Limits, ResultStore, Spill, SpillFactory, SpillRef, Status, StoreError, Window,
@@ -522,4 +527,139 @@ async fn a_new_connection_warns_about_what_was_lost() {
     assert_eq!(f.finished().await.0.notices.len(), 1);
     f.run("rows 1");
     assert!(f.finished().await.0.notices.is_empty());
+}
+
+/// Archivo en memoria. Está vacío hasta que se termina.
+#[derive(Clone, Default)]
+struct FakeFile {
+    written: Vec<u8>,
+    finished: Arc<Mutex<Option<String>>>,
+}
+
+impl Write for FakeFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.written.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Output for FakeFile {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        *self.finished.lock().unwrap() = Some(String::from_utf8(self.written).unwrap());
+        Ok(())
+    }
+}
+
+impl FakeFile {
+    fn export(&self, tab: &Tab, format: Format) -> Export {
+        let file = self.clone();
+        let open = move || Ok(Box::new(file) as Box<dyn Output>);
+        tab.export(0, format, open).unwrap()
+    }
+
+    fn text(&self) -> String {
+        self.finished.lock().unwrap().clone().unwrap_or_default()
+    }
+}
+
+async fn ended(export: &Export) -> (u64, export::End) {
+    let mut progress = export.progress();
+    let found = progress.wait_for(|progress| progress.end.is_some());
+    let found = timeout(Duration::from_secs(20), found).await;
+    let progress = found.expect("no terminó").unwrap().clone();
+    (progress.rows, progress.end.unwrap())
+}
+
+const WHOLE: export::End = export::End::Done { missing: None };
+
+#[tokio::test]
+async fn exporting_reads_what_was_not_shown() {
+    // Con tan poca memoria, casi todo pasa por el disco.
+    let f = open_with(mock(), SMALL, FakeDisk { full: false });
+    f.run("rows 20000");
+    assert!(window(&f.paused().await).total_rows < 20_000);
+    let (csv, json) = (FakeFile::default(), FakeFile::default());
+    let exports = [
+        csv.export(&f.tab, Format::Csv),
+        json.export(&f.tab, Format::Json),
+    ];
+    for export in &exports {
+        assert_eq!(ended(export).await, (20_000, WHOLE));
+    }
+    assert_eq!(csv.text().lines().count(), 20_001);
+    assert!(
+        csv.text()
+            .lines()
+            .nth(20_000)
+            .unwrap()
+            .starts_with("19999,")
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json.text()).unwrap();
+    assert_eq!((rows.len(), &rows[19_999]["id"]), (20_000, &19_999.into()));
+
+    // Lo siguiente se vuelve a leer a medida que se muestra.
+    f.run("rows 100000");
+    f.paused().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_export_says_what_is_missing() {
+    let f = open_with(mock(), SMALL, FakeDisk { full: true });
+    f.run("rows 100000");
+    f.until(|s| !s.results.is_empty()).await;
+    let file = FakeFile::default();
+    let (rows, end) = ended(&file.export(&f.tab, Format::Csv)).await;
+    assert!(matches!(end, export::End::Done { missing: Some(_) }));
+    assert!(rows > 0);
+    assert_eq!(file.text().lines().count() as u64, rows + 1);
+}
+
+#[tokio::test]
+async fn an_abandoned_export_leaves_no_file() {
+    let f = open_with(
+        mock().with_latency(Duration::from_millis(5)),
+        Limits::default(),
+        FakeDisk { full: false },
+    );
+    f.run("rows 1000000");
+    f.paused().await;
+    let file = FakeFile::default();
+    let export = file.export(&f.tab, Format::Csv);
+    let mut progress = export.progress();
+    progress
+        .wait_for(|progress| progress.rows > 0)
+        .await
+        .unwrap();
+    drop(export);
+    // El archivo se descarta sin terminar y se deja de leer.
+    while Arc::strong_count(&file.finished) > 1 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(file.text(), "");
+    f.paused().await;
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_created_is_reported() {
+    let f = open();
+    f.run("rows 1");
+    f.finished().await;
+    let export = f
+        .tab
+        .export(0, Format::Csv, || Err(io::Error::other("sin permiso")))
+        .unwrap();
+    let (_, end) = ended(&export).await;
+    assert_eq!(
+        end,
+        export::End::Failed("No se pudo exportar: sin permiso".into())
+    );
+    assert!(
+        f.tab
+            .export(1, Format::Csv, || Err(io::Error::other("")))
+            .is_none()
+    );
 }

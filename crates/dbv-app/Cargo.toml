@@ -13,6 +13,8 @@ workspace = true
 dbv-core.workspace = true
 dbv-sql.workspace = true
 getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 

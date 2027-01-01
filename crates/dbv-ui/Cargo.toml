@@ -27,3 +27,4 @@ url.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["profiler", "test-support"] }
+tempfile.workspace = true

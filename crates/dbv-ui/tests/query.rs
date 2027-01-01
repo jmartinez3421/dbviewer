@@ -219,3 +219,32 @@ fn a_statement_that_commits_silently_asks_first(cx: &mut TestAppContext) {
     f.wait_status("Orden desconocida.");
     assert!(f.shows("Transacción fallida: reviértela"));
 }
+
+#[gpui_kit::test]
+fn a_result_is_exported(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut f = open(cx, "rows 20000", Limits::default());
+    assert!(!f.exists("export-csv"));
+    f.click("run");
+    f.wait_status("hay más");
+    let path = directory.path().join("filas.csv");
+    f.click("export-csv");
+    f.choose_path(&path);
+    let done = format!("Exportado a {}: 20000 filas.", path.display());
+    f.wait(&done, |f| f.shows(&done));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 20_001);
+    f.click("close-export");
+    assert!(!f.exists("export"));
+
+    f.click("export-json");
+    f.choose_path(&directory.path().join("no existe").join("a.json"));
+    f.wait("el fallo", |f| f.exists("export"));
+    f.wait("el fallo", |f| {
+        let label = f.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("export").label().unwrap_or_default().to_owned()
+        });
+        label.contains("No se pudo exportar")
+    });
+}
