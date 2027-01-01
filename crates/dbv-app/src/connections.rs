@@ -89,16 +89,37 @@ pub struct Source {
 }
 
 impl Source {
-    /// Pestaña que conectará con la primera consulta.
-    pub fn tab(&self) -> Tab {
+    /// Pestaña que conectará con la primera consulta. Sin `database`, a la de la conexión.
+    pub fn tab(&self, database: Option<&str>) -> Tab {
         Tab::open(
             &self.runtime,
             self.connector.clone(),
-            self.target.clone(),
+            self.target_in(database),
             self.credentials.clone(),
             self.results.clone(),
         )
         .with_history(self.history.clone())
+    }
+
+    fn target_in(&self, database: Option<&str>) -> Target {
+        match database {
+            Some(name) => self.target.with_database(name),
+            None => self.target.clone(),
+        }
+    }
+
+    /// Base de datos de la conexión, si para ver otra hace falta conectar de nuevo.
+    pub fn database(&self) -> Option<String> {
+        self.connector.database(&self.target)
+    }
+
+    /// Separa la ruta de un objeto del árbol en su base de datos y lo que entiende una
+    /// sesión abierta en ella. La base de datos es `None` si es la de la conexión.
+    pub fn locate<'a>(&self, path: &'a [String]) -> (Option<String>, &'a [String]) {
+        match (self.database(), path.split_first()) {
+            (Some(own), Some((name, rest))) => ((own != *name).then(|| name.clone()), rest),
+            _ => (None, path),
+        }
     }
 
     /// Sus datos son los de verdad.
@@ -143,17 +164,17 @@ impl Source {
         )
     }
 
-    /// Lleva archivos a la base de datos. `None` si el motor no lo admite.
-    pub fn importer(&self) -> Option<Importer> {
+    /// Lleva archivos a una base de datos, o a la de la conexión. `None` si el motor no lo admite.
+    pub fn importer(&self, database: Option<&str>) -> Option<Importer> {
         Importer::new(
             &self.runtime,
             self.connector.clone(),
-            self.target.clone(),
+            self.target_in(database),
             self.credentials.clone(),
         )
     }
 
-    /// Consulta que lee todas las filas de un objeto.
+    /// Consulta que lee todas las filas de un objeto, dentro de su base de datos.
     pub fn preview(&self, object: &[String]) -> String {
         self.connector.preview(object)
     }

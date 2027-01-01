@@ -72,6 +72,7 @@ Siete temas, claros y oscuros, que distinguen tablas, columnas, alias y funcione
 | | |
 | --- | --- |
 | **Explorador completo** | Tablas, vistas, columnas, claves, índices, funciones, procedimientos y disparadores, con su DDL |
+| **Todas las bases de datos** | Las del servidor en el mismo árbol, y cada pestaña en la que elijas |
 | **Filtro global** | Encuentra cualquier tabla de la conexión, aunque no hayas abierto su esquema |
 | **Importar y exportar** | CSV, JSON y SQL, también los archivos de `mysqldump`, `pg_dump --inserts` y `mongoexport` |
 | **Favoritos e historial** | Guarda las consultas que repites y recupera las que ejecutaste |
@@ -95,6 +96,7 @@ Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si
 
 - MongoDB: cambiar, añadir y borrar documentos en la tabla, revisando antes los cambios.
 - MongoDB: importar documentos de un JSON o un CSV, y exportarlos sin perder sus tipos.
+- PostgreSQL: ver y usar todas las bases de datos del servidor desde una sola conexión.
 
 ### 0.2.0
 

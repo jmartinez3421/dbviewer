@@ -190,7 +190,7 @@ impl MongoSession {
     }
 
     /// Si no se pueden ver todas, al menos la de la conexión.
-    async fn databases(&self) -> DbResult<Vec<Object>> {
+    async fn every_database(&self) -> DbResult<Vec<Object>> {
         let command = doc! { "listDatabases": 1, "nameOnly": true };
         let admin = self.client.database("admin");
         let listed = match admin.run_command(command).await {
@@ -392,7 +392,7 @@ impl Session for MongoSession {
         Box::pin(async move {
             self.alive()?;
             let objects = match parent {
-                [] => self.databases().await?,
+                [] => self.every_database().await?,
                 [database] => self.collections(database).await?,
                 _ => Vec::new(),
             };

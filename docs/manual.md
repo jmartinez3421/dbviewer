@@ -16,9 +16,17 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 - macOS puede pedir la contraseña del Mac la primera vez que una versión nueva lee cada contraseña guardada en el llavero. Con «Permitir siempre» no vuelve a pedirla hasta la siguiente versión.
 - También puede pedir permiso para acceder a la red local si el servidor está en ella.
 
+## Ver todas las bases de datos
+
+- En MySQL y MongoDB, el árbol siempre enseña todas las bases de datos a las que llega el usuario.
+- En PostgreSQL, marca «Mostrar todas las bases de datos del servidor» al crear o editar la conexión. Sin marcar, se ve solo la indicada. Las plantillas, como `template1`, no aparecen, ni tampoco las que el usuario no puede abrir.
+- Cada pestaña trabaja en una base de datos: se ve, y se cambia, junto a «Modo manual». Al abrir una tabla, la pestaña queda en la suya. Una pestaña nueva se abre en la misma que la activa, y el botón que aparece al pasar por una base de datos del árbol abre una en ella.
+- Cambiar de base de datos es otra conexión: se pierden los resultados, las variables y las tablas temporales de la pestaña. Con una transacción abierta o cambios sin aplicar, antes hay que terminarlos.
+- Un archivo SQL se ejecuta en la base de datos de la pestaña activa, que se indica antes de empezar.
+
 ## Filtrar objetos
 
-El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la conexión abierta: lee en segundo plano los esquemas o bases de datos que falten. En los internos del motor, como `pg_catalog`, solo busca si los abres.
+El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la conexión abierta: lee en segundo plano los esquemas o bases de datos que falten. En PostgreSQL, las demás bases de datos solo se buscan si el árbol las enseña. En los internos del motor, como `pg_catalog`, solo busca si los abres.
 
 ## Funciones, procedimientos y disparadores
 

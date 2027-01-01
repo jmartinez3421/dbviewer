@@ -100,6 +100,8 @@ struct Tab {
     key: String,
     title: SharedString,
     query: Entity<QueryView>,
+    /// `None` si es la de la conexión.
+    database: Option<String>,
     /// Tiene cambios sin guardar.
     unsaved: bool,
     _edits: Subscription,
@@ -143,7 +145,7 @@ impl EventEmitter<Left> for Workbench {}
 impl Workbench {
     pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let explorer = source.explorer();
-        let importer = source.importer();
+        let importer = source.importer(None);
         let scripts = importer.as_ref().is_some_and(Importer::has_scripts);
         let explorer = cx.new(|cx| {
             let mut view = ExplorerView::new(explorer, window, cx);
@@ -155,13 +157,24 @@ impl Workbench {
             window,
             |bench, _, event, window, cx| match event {
                 ExplorerEvent::Data(path) => bench.show_data(path, window, cx),
-                ExplorerEvent::Import(path) => bench.choose_file(Some(path.clone()), cx),
-                ExplorerEvent::RunFile => bench.choose_file(None, cx),
+                ExplorerEvent::Query(path) => {
+                    let (database, _) = bench.source.locate(path);
+                    bench.add(UNTITLED, "", database, window, cx);
+                    bench.focus_editor(window, cx);
+                }
+                ExplorerEvent::Import(path) => {
+                    let (database, table) = bench.source.locate(path);
+                    bench.choose_file(Some(table.to_vec()), database, cx);
+                }
+                ExplorerEvent::RunFile => bench.choose_file(None, bench.database(), cx),
                 ExplorerEvent::Definition(path, definition) => {
                     let name = path.last().map_or("", String::as_str);
                     bench.failure = None;
                     match definition {
-                        Ok(text) => bench.add(&format!("DDL de {name}"), text, window, cx),
+                        Ok(text) => {
+                            let (database, _) = bench.source.locate(path);
+                            bench.add(&format!("DDL de {name}"), text, database, window, cx);
+                        }
                         Err(error) => {
                             let message = format!("No se pudo leer el DDL de {name}. {error}");
                             bench.failure = Some(message.into());
@@ -194,9 +207,9 @@ impl Workbench {
             Err(error) => (Vec::new(), 0, Some(SharedString::from(error.0.clone()))),
         };
         if restored.is_empty() {
-            let completer = bench.explorer.read(cx).completer();
+            let completer = bench.explorer.read(cx).completer(None);
             let text = query::starter(completer.syntax());
-            bench.add(UNTITLED, text, window, cx);
+            bench.add(UNTITLED, text, None, window, cx);
         }
         for tab in restored {
             bench.restore(tab, window, cx);
@@ -216,12 +229,25 @@ impl Workbench {
         bench
     }
 
+    /// Base de datos de la pestaña activa. Lo nuevo se abre en la misma.
+    fn database(&self) -> Option<String> {
+        self.tabs.get(self.active)?.database.clone()
+    }
+
     /// Una pestaña vacía no se guarda hasta que se escribe en ella.
-    fn add(&mut self, title: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn add(
+        &mut self,
+        title: &str,
+        text: &str,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab = SavedTab {
             key: Drafts::new_key(),
             title: title.to_owned(),
             text: text.to_owned(),
+            database,
         };
         self.restore(tab, window, cx);
         if !text.is_empty() {
@@ -230,28 +256,107 @@ impl Workbench {
         }
     }
 
-    /// Abre una pestaña que ya está guardada, sin ejecutarla.
-    fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self.source.tab();
+    /// Editor y resultados de una pestaña, que conectará a `database`.
+    fn query(
+        &self,
+        text: &str,
+        database: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<QueryView>, Subscription) {
+        let source = self.source.tab(database);
         let production = self.source.is_production();
         let panes = self.source.panes().clone();
-        let completer = self.explorer.read(cx).completer();
+        let tree = self.explorer.read(cx);
+        let completer = tree.completer(database);
+        // Si solo se ve la de la conexión, no hace falta decir cuál es.
+        let named = (tree.shows_databases() || database.is_some())
+            .then(|| {
+                database
+                    .map(str::to_owned)
+                    .or_else(|| self.source.database())
+            })
+            .flatten();
+        let explorer = self.explorer.downgrade();
         let query = cx.new(|cx| {
-            let mut query = QueryView::new(source, &tab.text, window, cx);
+            let mut query = QueryView::new(source, text, window, cx);
             query.suggest(completer, window, cx);
             query.set_production(production);
             query.set_panes(panes);
+            if let Some(name) = named {
+                query.set_database(name, explorer);
+            }
             query
         });
-        let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
-            EditorEvent::Edited => bench.edited(&query, cx),
-            EditorEvent::Blurred => bench.save(cx),
-            EditorEvent::Restructured => bench.explorer.read(cx).refresh(),
-        });
+        let edits = cx.subscribe_in(
+            &query,
+            window,
+            |bench, query, event, window, cx| match event {
+                EditorEvent::Edited => bench.edited(query, cx),
+                EditorEvent::Blurred => bench.save(cx),
+                EditorEvent::Restructured => bench.explorer.read(cx).refresh(),
+                EditorEvent::Database(name) => bench.move_to(query, name, window, cx),
+            },
+        );
+        (query, edits)
+    }
+
+    /// Sigue con una pestaña en otra base de datos. Es otra conexión, así que sus resultados
+    /// se descartan.
+    fn move_to(
+        &mut self,
+        query: &Entity<QueryView>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.query == *query) else {
+            return;
+        };
+        let (text, manual, problem) = {
+            let query = query.read(cx);
+            let snapshot = query.tab().snapshot();
+            let problem = if !snapshot.phase.is_runnable() {
+                Some(
+                    "Espera a que termine la consulta, o cancélala, para cambiar de base de datos.",
+                )
+            } else if snapshot.in_transaction() {
+                Some("Confirma o revierte la transacción antes de cambiar de base de datos.")
+            } else if query.has_changes(cx) {
+                Some("Aplica o descarta los cambios de la tabla antes de cambiar de base de datos.")
+            } else {
+                None
+            };
+            (query.text(cx), query.tab().is_manual(), problem)
+        };
+        self.failure = problem.map(SharedString::from);
+        if problem.is_some() {
+            return cx.notify();
+        }
+        let database = (self.source.database().as_deref() != Some(name)).then(|| name.to_owned());
+        let (query, edits) = self.query(&text, database.as_deref(), window, cx);
+        query.read(cx).tab().set_manual(manual);
+        let tab = &mut self.tabs[index];
+        (tab.query, tab._edits, tab.database) = (query, edits, database);
+        tab.unsaved = true;
+        // Lo que se estaba nombrando era de la anterior.
+        self.naming = None;
+        self.save(cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Abre una pestaña que ya está guardada, sin ejecutarla.
+    fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
+        // La conexión pudo cambiar a esa misma.
+        let own = self.source.database();
+        let database = tab.database.filter(|name| own.as_ref() != Some(name));
+        let (query, edits) = self.query(&tab.text, database.as_deref(), window, cx);
         self.tabs.push(Tab {
             key: tab.key,
             title: tab.title.into(),
             query,
+            database,
             unsaved: false,
             _edits: edits,
         });
@@ -295,6 +400,7 @@ impl Workbench {
                 key: tab.key.clone(),
                 title: tab.title.to_string(),
                 text: tab.query.read(cx).text(cx).to_string(),
+                database: tab.database.clone(),
             })
         });
         written.collect()
@@ -336,7 +442,7 @@ impl Workbench {
                 let view = cx.new(|cx| HistoryView::new(history, window, cx));
                 let chosen = cx.subscribe_in(&view, window, |bench, _, chosen, window, cx| {
                     let Chosen(text) = chosen;
-                    bench.add(UNTITLED, text, window, cx);
+                    bench.add(UNTITLED, text, bench.database(), window, cx);
                 });
                 Some(Panel::History(view, chosen))
             }
@@ -345,7 +451,12 @@ impl Workbench {
     }
 
     /// Pregunta qué archivo importar. Sin `table`, es un script.
-    fn choose_file(&mut self, table: Option<Vec<String>>, cx: &mut Context<Self>) {
+    fn choose_file(
+        &mut self,
+        table: Option<Vec<String>>,
+        database: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.failure = None;
         if self.is_importing(cx) {
             self.panel = Some(Panel::Import);
@@ -366,7 +477,7 @@ impl Workbench {
                 match chosen {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            bench.import(path, table, cx);
+                            bench.import(path, table, database, cx);
                         }
                     }
                     Ok(Ok(None)) | Err(_) => {}
@@ -380,8 +491,14 @@ impl Workbench {
         }));
     }
 
-    fn import(&mut self, path: PathBuf, table: Option<Vec<String>>, cx: &mut Context<Self>) {
-        let Some(importer) = self.source.importer() else {
+    fn import(
+        &mut self,
+        path: PathBuf,
+        table: Option<Vec<String>>,
+        database: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(importer) = self.source.importer(database.as_deref()) else {
             return;
         };
         if Kind::of(&path) == Kind::Script && !importer.has_scripts() {
@@ -392,7 +509,10 @@ impl Workbench {
         // Un script dice por sí mismo a qué tablas van sus filas.
         let table = table.filter(|_| Kind::of(&path) == Kind::Rows);
         let production = self.source.is_production();
-        let view = cx.new(|cx| ImportView::new(importer, path, table, production, cx));
+        let shown = self.explorer.read(cx).shows_databases() || database.is_some();
+        let database = database.or_else(|| self.source.database());
+        let database = database.filter(|_| shown);
+        let view = cx.new(|cx| ImportView::new(importer, path, table, database, production, cx));
         let events = cx.subscribe(&view, |bench, _, event, cx| {
             match event {
                 ImportEvent::Close => {
@@ -422,7 +542,7 @@ impl Workbench {
                 let view = cx.new(|cx| FavoritesView::new(favorites, window, cx));
                 let opened = cx.subscribe_in(&view, window, |bench, _, opened, window, cx| {
                     let Opened(favorite) = opened;
-                    bench.add(&favorite.name, &favorite.text, window, cx);
+                    bench.add(&favorite.name, &favorite.text, bench.database(), window, cx);
                     bench.focus_editor(window, cx);
                 });
                 Some(Panel::Favorites(view, opened))
@@ -469,7 +589,9 @@ impl Workbench {
 
     fn show_data(&mut self, path: &[String], window: &mut Window, cx: &mut Context<Self>) {
         let title = path.last().map_or("Datos", String::as_str);
-        self.add(title, &self.source.preview(path), window, cx);
+        let (database, inside) = self.source.locate(path);
+        let text = self.source.preview(inside);
+        self.add(title, &text, database, window, cx);
         self.tabs[self.active]
             .query
             .update(cx, |query, cx| query.run(cx));
@@ -576,13 +698,14 @@ impl Workbench {
                 // Lo último que se escribió también se podrá recuperar.
                 self.save(cx);
                 let closed = self.tabs.remove(index);
+                let database = closed.database;
                 let closed = self.source.drafts().close(&closed.key);
                 self.report(closed, cx);
                 if self.active > index || self.active == self.tabs.len() {
                     self.active = self.active.saturating_sub(1);
                 }
                 if self.tabs.is_empty() {
-                    self.add(UNTITLED, "", window, cx);
+                    self.add(UNTITLED, "", database, window, cx);
                 }
             }
             Closing::Tab(_) => {}
@@ -765,7 +888,7 @@ impl Workbench {
                     .icon(IconName::Plus)
                     .tooltip("Nueva consulta")
                     .on_click(cx.listener(|bench, _, window, cx| {
-                        bench.add(UNTITLED, "", window, cx);
+                        bench.add(UNTITLED, "", bench.database(), window, cx);
                     })),
             )
             .child(

@@ -263,6 +263,13 @@ impl Session for PgSession {
         })
     }
 
+    fn databases(&mut self) -> BoxFuture<'_, DbResult<Vec<String>>> {
+        Box::pin(async {
+            let rows = self.query(DATABASES, &[]).await?;
+            Ok(rows.iter().map(|row| row.get(0)).collect())
+        })
+    }
+
     fn list<'a>(
         &'a mut self,
         parent: &'a [String],
@@ -383,6 +390,14 @@ fn key(row: &Row) -> Key {
         definition: row.get(2),
     }
 }
+
+/// Las plantillas solo sirven para crear otras.
+const DATABASES: &str = "\
+select datname::text
+from pg_catalog.pg_database
+where datname = current_database()
+  or (datallowconn and not datistemplate and has_database_privilege(oid, 'connect'))
+order by datname";
 
 const SCHEMAS: &str = "\
 select nspname::text, 'schema'

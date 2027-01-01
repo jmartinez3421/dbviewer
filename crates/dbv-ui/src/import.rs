@@ -77,6 +77,8 @@ pub struct ImportView {
     path: PathBuf,
     /// Tabla o colección que recibe las filas. Un script no la necesita.
     target: Option<Vec<String>>,
+    /// Donde se importa, si conviene decirlo.
+    database: Option<String>,
     production: bool,
     content: Content,
     progress: Progress,
@@ -91,6 +93,7 @@ impl ImportView {
         importer: Importer,
         path: PathBuf,
         target: Option<Vec<String>>,
+        database: Option<String>,
         production: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -98,6 +101,7 @@ impl ImportView {
             importer,
             path,
             target,
+            database,
             production,
             content: Content::Reading,
             progress: Progress::default(),
@@ -218,9 +222,13 @@ impl ImportView {
 
     fn title(&self) -> String {
         let file = self.path.file_name().unwrap_or_default().to_string_lossy();
-        match &self.target {
+        let title = match &self.target {
             Some(target) => format!("Importar {file} en {}", target.join(".")),
             None => format!("Ejecutar {file}"),
+        };
+        match &self.database {
+            Some(database) => format!("{title}, en la base de datos {database}"),
+            None => title,
         }
     }
 

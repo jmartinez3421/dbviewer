@@ -174,7 +174,7 @@ async fn works(opened: Opened) -> bool {
     let Opened::Ready(source) = opened else {
         panic!("pidió la contraseña");
     };
-    let tab = source.tab();
+    let tab = source.tab(None);
     assert!(tab.run("rows 1"));
     let mut changes = tab.changes();
     let done = changes
@@ -344,7 +344,7 @@ async fn what_runs_is_remembered_except_passwords() {
     let Opened::Ready(source) = opened.await.unwrap() else {
         panic!("pidió la contraseña");
     };
-    let tab = source.tab();
+    let tab = source.tab(None);
     let run = async |source: &str, statements: &[&str]| {
         let statements = statements.iter().map(|text| (*text).to_owned());
         assert!(tab.run_script(source, statements.collect()));
@@ -402,6 +402,7 @@ async fn open_tabs_come_back_without_passwords() {
         key: Drafts::new_key(),
         title: "Consulta".into(),
         text: text.into(),
+        database: None,
     };
     // No hace falta esperar: lo que se abra después ya lo ve.
     drop(source.drafts().save(tab.clone()));
