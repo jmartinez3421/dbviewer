@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use crate::{
     history::HistoryStore,
+    panes::PaneStore,
     profile::{ProfileId, StorageError},
 };
 
@@ -33,6 +34,6 @@ pub trait TabStore: Send + Sync {
 }
 
 /// Lo que se va guardando solo, sin que nadie lo pida.
-pub trait Journal: HistoryStore + TabStore {}
+pub trait Journal: HistoryStore + TabStore + PaneStore {}
 
-impl<T: HistoryStore + TabStore> Journal for T {}
+impl<T: HistoryStore + TabStore + PaneStore> Journal for T {}

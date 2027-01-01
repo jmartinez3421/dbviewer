@@ -27,6 +27,7 @@ use gpui_kit::{
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
     history::{Chosen, HistoryView},
+    panes::Pane,
     query::{EditorEvent, QueryView},
 };
 
@@ -57,6 +58,13 @@ pub enum Left {
     /// Para cerrar la ventana.
     Window,
 }
+
+const EXPLORER: Pane = Pane {
+    name: "explorer",
+    index: 0,
+    default: 260.,
+    range: 160.0..600.,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Closing {
@@ -180,11 +188,13 @@ impl Workbench {
     fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.tab();
         let production = self.source.is_production();
+        let panes = self.source.panes().clone();
         let completer = self.explorer.read(cx).completer();
         let query = cx.new(|cx| {
             let mut query = QueryView::new(source, &tab.text, window, cx);
             query.suggest(completer, cx);
             query.set_production(production);
+            query.set_panes(panes);
             query
         });
         let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
@@ -585,6 +595,7 @@ impl Render for Workbench {
                 tab.map(|tab| tab.query.clone().into_any_element())
             }
         };
+        let panes = Some(self.source.panes());
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|bench, _: &ReopenTab, window, cx| bench.reopen(window, cx)))
@@ -606,13 +617,9 @@ impl Render for Workbench {
             }))
             .child(
                 div().flex_1().min_h_0().child(
-                    h_resizable("workbench")
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(160.)..px(600.))
-                                .child(self.explorer.clone()),
-                        )
+                    EXPLORER
+                        .remember(h_resizable("workbench"), panes)
+                        .child(EXPLORER.panel(panes).child(self.explorer.clone()))
                         .child(
                             resizable_panel().child(
                                 div()

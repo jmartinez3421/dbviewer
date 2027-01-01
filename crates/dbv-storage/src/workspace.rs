@@ -13,13 +13,14 @@ use std::{
 
 use dbv_core::{
     history::{Ending, HistoryStore, Past},
+    panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, StorageError},
     tabs::{SavedTab, TabStore},
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
@@ -207,6 +208,14 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
                 text TEXT NOT NULL,
                 changed INTEGER NOT NULL,
                 closed INTEGER
+            ) STRICT",
+        )?;
+    }
+    if from < 4 {
+        transaction.execute_batch(
+            "CREATE TABLE pane (
+                name TEXT PRIMARY KEY,
+                size INTEGER NOT NULL
             ) STRICT",
         )?;
     }
@@ -454,6 +463,36 @@ impl TabStore for Workspace {
     }
 }
 
+fn pane_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!(
+        "No se pudieron guardar o leer los paneles: {error}"
+    ))
+}
+
+impl PaneStore for Workspace {
+    fn panes(&self) -> Result<Vec<(String, u32)>, StorageError> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT name, size FROM pane")
+            .map_err(pane_failure)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(pane_failure)?;
+        rows.collect::<Result<_, _>>().map_err(pane_failure)
+    }
+
+    fn save_pane(&self, name: &str, size: u32) -> Result<(), StorageError> {
+        let save = |db: &Connection| {
+            db.execute(
+                "INSERT INTO pane (name, size) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET size = ?2",
+                params![name, size],
+            )
+        };
+        self.record(save).map(drop).map_err(pane_failure)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dbv_core::{connector::Target, profile::PasswordMode};
@@ -642,8 +681,10 @@ mod tests {
     fn a_file_from_the_first_version_is_updated() {
         let (_directory, path) = saved();
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE history; DROP TABLE tab; PRAGMA user_version = 1")
-            .unwrap();
+        db.execute_batch(
+            "DROP TABLE history; DROP TABLE tab; DROP TABLE pane; PRAGMA user_version = 1",
+        )
+        .unwrap();
         // Como lo escribía aquella versión.
         db.execute(
             "UPDATE profile SET data = json_remove(data, '$.history')",
@@ -665,6 +706,16 @@ mod tests {
             title: "Consulta".into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn panes_survive_a_restart() {
+        let (_directory, path) = saved();
+        let workspace = open(&path);
+        workspace.save_pane("editor", 200).unwrap();
+        workspace.save_pane("editor", 300).unwrap();
+        drop(workspace);
+        assert_eq!(open(&path).panes().unwrap(), [("editor".into(), 300)]);
     }
 
     #[test]

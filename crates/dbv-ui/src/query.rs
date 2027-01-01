@@ -6,6 +6,7 @@ use dbv_app::{
     arrange::{Arranged, Arrangement},
     complete::Completer,
     export::{self, Export, Format as FileFormat, Progress, full_text},
+    panes::Panes,
     tab::{End, Outcome, Phase, ReadAll, Snapshot, Tab},
 };
 use dbv_core::{
@@ -42,6 +43,7 @@ use crate::{
     complete::Suggest,
     grid::Grid,
     inspect::{self, Inspector},
+    panes::Pane,
 };
 
 actions!(query, [Explain, Format, Run, RunAll]);
@@ -97,6 +99,20 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some("Query > Input")),
     ]);
 }
+
+const EDITOR: Pane = Pane {
+    name: "editor",
+    index: 0,
+    default: 160.,
+    range: 60.0..2000.,
+};
+
+const INSPECTOR: Pane = Pane {
+    name: "inspector",
+    index: 1,
+    default: 380.,
+    range: 160.0..1200.,
+};
 
 /// Texto ejecutado, para situar un error aunque el editor ya haya cambiado.
 #[derive(Default)]
@@ -177,6 +193,8 @@ pub struct QueryView {
     formatting: Option<Task<()>>,
     /// Hay que confirmar lo más destructivo.
     production: bool,
+    /// Recuerda el tamaño de los paneles.
+    panes: Option<Panes>,
     pending: Option<Pending>,
     exporting: Option<Exporting>,
     /// Espera a que se elija el archivo.
@@ -267,6 +285,7 @@ impl QueryView {
             unformatted: None,
             formatting: None,
             production: false,
+            panes: None,
             pending: None,
             exporting: None,
             choosing: None,
@@ -295,6 +314,11 @@ impl QueryView {
     /// Pide confirmación antes de lo más destructivo.
     pub fn set_production(&mut self, production: bool) {
         self.production = production;
+    }
+
+    /// Recuerda ahí el tamaño de los paneles.
+    pub fn set_panes(&mut self, panes: Panes) {
+        self.panes = Some(panes);
     }
 
     pub fn tab(&self) -> &Tab {
@@ -977,17 +1001,14 @@ impl QueryView {
             let plan = Editor::new(plan).aria_label("Plan").readonly(true);
             return plan.h_full().into_any_element();
         }
+        let panes = self.panes.as_ref();
         let table = DataTable::new(&self.table).bordered(false);
         match &self.inspector {
             None => table.into_any_element(),
-            Some((inspector, _)) => h_resizable("inspected")
+            Some((inspector, _)) => INSPECTOR
+                .remember(h_resizable("inspected"), panes)
                 .child(resizable_panel().child(table))
-                .child(
-                    resizable_panel()
-                        .size(px(380.))
-                        .size_range(px(160.)..px(1200.))
-                        .child(inspector.clone()),
-                )
+                .child(INSPECTOR.panel(panes).child(inspector.clone()))
                 .into_any_element(),
         }
     }
@@ -1060,6 +1081,7 @@ impl Render for QueryView {
         let (runnable, cancellable) = (phase.is_runnable(), phase.is_cancellable());
         let status = SharedString::from(self.status());
         let explains = !self.tab.syntax().explain.is_empty();
+        let panes = self.panes.as_ref();
         let exportable = self.snapshot.results.get(self.shown).is_some();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
@@ -1081,14 +1103,14 @@ impl Render for QueryView {
             .flex_col()
             .child(
                 div().flex_1().min_h_0().child(
-                    v_resizable("query")
+                    EDITOR
+                        .remember(v_resizable("query"), panes)
                         .child(
-                            resizable_panel()
-                                .size(px(160.))
-                                .size_range(px(60.)..px(2000.))
-                                .child(div().id("editor").test_support().size_full().child(
+                            EDITOR.panel(panes).child(
+                                div().id("editor").test_support().size_full().child(
                                     Editor::new(&self.editor).aria_label("Consulta").h_full(),
-                                )),
+                                ),
+                            ),
                         )
                         .child(
                             resizable_panel().child(

@@ -1,4 +1,4 @@
-//! Cola de lo que se guarda solo: el historial y las pestañas.
+//! Cola de lo que se guarda solo: el historial, las pestañas y los paneles.
 //!
 //! Hay un único escritor, así que se guarda en orden, y nunca hace esperar a la
 //! interfaz ni a una consulta.
