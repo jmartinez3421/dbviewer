@@ -1,6 +1,6 @@
 //! Interfaz GPUI.
 
 pub mod connection;
-mod grid;
+pub mod grid;
 mod preview;
 pub mod query;
