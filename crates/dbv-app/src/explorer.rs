@@ -75,6 +75,7 @@ pub enum Content {
 
 /// Al descartarlo se abandona lo que se esté leyendo y se cierra la sesión.
 pub struct Explorer {
+    connector: Arc<dyn Connector>,
     tree: Arc<Mutex<Tree>>,
     jobs: mpsc::UnboundedSender<Job>,
     changes: watch::Sender<()>,
@@ -154,6 +155,8 @@ struct Load {
     path: Path,
     part: Part,
     cursor: Option<Cursor>,
+    /// Solo lo necesita el filtro: cede el paso a lo demás y se abandona al quitarlo.
+    searching: bool,
 }
 
 /// Lo que se lee de un nivel.
@@ -182,6 +185,7 @@ impl Explorer {
     ) -> Self {
         let (jobs, queue) = mpsc::unbounded_channel();
         let explorer = Self {
+            connector: connector.clone(),
             tree: Arc::default(),
             jobs,
             changes: watch::Sender::new(()),
@@ -227,9 +231,16 @@ impl Explorer {
     }
 
     /// Muestra solo los objetos cuyo nombre contiene `text`, y los que los contienen.
-    /// Busca en lo que ya se ha leído.
+    /// Lee los niveles que falten, salvo los internos del motor.
     pub fn filter(&self, text: &str) {
-        lock(&self.tree).filter = text.trim().to_lowercase();
+        let mut tree = lock(&self.tree);
+        tree.filter = text.trim().to_lowercase();
+        for path in tree.containers() {
+            if let Some(load) = tree.search(&path, &*self.connector) {
+                let _ = self.jobs.send(Job::Load(load));
+            }
+        }
+        drop(tree);
         self.changes.send_replace(());
     }
 
@@ -410,7 +421,51 @@ impl Tree {
             path: path.to_vec(),
             part,
             cursor: None,
+            searching: false,
         })
+    }
+
+    /// Prepara la lectura de un contenedor si el filtro tiene que buscar en él. Los que
+    /// fallaron no se reintentan con cada letra.
+    fn search(&mut self, path: &[String], connector: &dyn Connector) -> Option<Load> {
+        if self.filter.is_empty() || self.levels.contains_key(path) || connector.is_internal(path) {
+            return None;
+        }
+        let load = self.start(path)?;
+        Some(Load {
+            searching: true,
+            ..load
+        })
+    }
+
+    /// Contenedores que se conocen, leídos o no.
+    fn containers(&self) -> Vec<Path> {
+        let inside = |(path, level): (&Path, &Level)| {
+            let containers = level.items.iter().filter_map(|item| match item {
+                Item::Object { name, kind } if kind.is_container() => {
+                    Some([path.as_slice(), std::slice::from_ref(name)].concat())
+                }
+                _ => None,
+            });
+            containers.collect::<Vec<_>>()
+        };
+        self.levels.iter().flat_map(inside).collect()
+    }
+
+    /// Elige lo siguiente que hay que leer. Lo que solo busca el filtro va al final.
+    fn next(&mut self, pending: &mut VecDeque<Load>) -> Option<Load> {
+        let wanted = |load: &Load| !load.searching || self.open.contains(&load.path);
+        let at = pending.iter().position(wanted).unwrap_or(0);
+        let load = pending.remove(at)?;
+        if load.generation != self.generation {
+            return None;
+        }
+        if self.filter.is_empty() && !wanted(&load) {
+            // Se leerá cuando haga falta.
+            self.levels.remove(&load.path);
+            return None;
+        }
+        Some(load)
     }
 
     fn kind(&self, path: &[String]) -> Option<ObjectKind> {
@@ -572,12 +627,11 @@ impl Worker {
                 }
                 None => {}
             }
-            let Some(load) = pending.pop_front() else {
+            let next = lock(&self.tree).next(&mut pending);
+            let Some(load) = next else {
+                self.changes.send_replace(());
                 continue;
             };
-            if load.generation != lock(&self.tree).generation {
-                continue;
-            }
             let answer = self.ask(session, Question::Page(&load)).await;
             pending.extend(self.store(load, answer));
             self.changes.send_replace(());
@@ -652,12 +706,13 @@ impl Worker {
             }
         };
         let names = items.iter().filter_map(|item| match item {
-            Item::Object { name, .. } => {
-                Some([load.path.as_slice(), std::slice::from_ref(name)].concat())
+            Item::Object { name, kind } => {
+                let path = [load.path.as_slice(), std::slice::from_ref(name)].concat();
+                Some((path, kind.is_container()))
             }
             _ => None,
         });
-        let children: Vec<Path> = names.collect();
+        let children: Vec<(Path, bool)> = names.collect();
         level.items.extend(items);
         let routines = next.is_none() && load.part == Part::Objects && !load.path.is_empty();
         if next.is_none() && !routines {
@@ -665,9 +720,11 @@ impl Worker {
         }
         // Tras actualizar, los objetos que siguen abiertos se leen al reaparecer.
         let mut loads = Vec::new();
-        for path in children {
+        for (path, container) in children {
             if tree.open.contains(&path) {
                 loads.extend(tree.start(&path));
+            } else if container {
+                loads.extend(tree.search(&path, &*self.connector));
             }
         }
         if next.is_some() {

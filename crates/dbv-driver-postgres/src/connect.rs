@@ -50,6 +50,11 @@ impl Connector for PostgresConnector {
         vec!["public".into()]
     }
 
+    fn is_internal(&self, container: &[String]) -> bool {
+        // PostgreSQL reserva el prefijo `pg_`.
+        matches!(container, [schema] if schema == "information_schema" || schema.starts_with("pg_"))
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,

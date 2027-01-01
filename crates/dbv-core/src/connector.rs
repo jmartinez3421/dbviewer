@@ -47,6 +47,12 @@ pub trait Connector: Send + Sync {
     /// Donde se buscan los objetos que se escriben sin decir de qué esquema son.
     fn namespace(&self, target: &Target) -> Vec<String>;
 
+    /// Contenedores con los objetos internos del motor. Al buscar por nombre no se leen si
+    /// nadie los ha abierto.
+    fn is_internal(&self, _container: &[String]) -> bool {
+        false
+    }
+
     /// Prueba la conexión y detalla cada etapa intentada, en orden.
     /// La primera que falla es la última del informe.
     fn test<'a>(
