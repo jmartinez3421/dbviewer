@@ -10,4 +10,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-dbv-core.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

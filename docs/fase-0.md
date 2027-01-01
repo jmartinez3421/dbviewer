@@ -67,3 +67,45 @@ Un millón de filas con valores mezclados, en la máquina Linux virtual de 4 nú
 **Cumple el umbral de memoria**: 64 MB o menos por resultado. La interfaz solo consulta ventanas, y una prueba comprueba que esa consulta no espera aunque el disco esté bloqueado. Falta medir en el Mac y con la tabla leyendo de este almacén.
 
 Ordenar y filtrar llegarán con el MVP. Al agotarse los 2 GB de disco se conservan todas las filas recibidas y se avisa para dejar de leer.
+
+## Conexión a PostgreSQL
+
+`crates/dbv-driver-postgres` supera la suite común contra un PostgreSQL 16 real, con y sin TLS. Otras 15 pruebas cubren lo propio del motor. Necesitan un servidor local y se ejecutan con `cargo test -p dbv-driver-postgres -- --ignored`.
+
+### Decisión: tokio-postgres en lugar de sqlx
+
+| Necesidad | tokio-postgres 0.7.19 | sqlx 0.9.1 |
+| --- | --- | --- |
+| Cancelar sin cerrar la sesión | Sí | Guarda la clave necesaria, pero no ofrece la operación |
+| Usar un canal ya abierto, para SSH y TLS propios | Sí | No se encontró una vía pública |
+| Recibir cualquier tipo como texto | Sí, con el protocolo simple | Sí, con el protocolo simple |
+| Estado de la transacción | No lo expone | Solo para uso interno |
+
+La comparación con sqlx se hizo leyendo su código, no ejecutándolo.
+
+### Cómo queda
+
+1. **Todos los valores llegan como texto exacto.** La sentencia se prepara para conocer los tipos y se ejecuta con el protocolo simple. Los tipos de extensiones, compuestos y rangos llegan como los escribe el servidor, sin convertirlos en la consulta.
+2. **El estado de la transacción sale del propio protocolo.** Un observador lee los límites de los mensajes al pasar. Así se detecta también un `BEGIN` escrito a mano.
+3. **Una cancelación tardía no alcanza a la consulta siguiente.** PostgreSQL cancela lo que la conexión esté haciendo en ese momento, así que ninguna operación empieza con una cancelación en camino.
+4. **Descartar un resultado a medias lo cancela**, y fuera de una transacción deshace lo que esa sentencia hubiera escrito. Dentro de una transacción se espera a que termine, porque cancelar la invalidaría.
+5. **El certificado del servidor se comprueba por defecto.** Supabase usa su propia autoridad: habrá que indicar su archivo con `tls_ca`.
+
+### Mediciones
+
+Servidor local en la máquina Linux virtual (2027-01-01), con `cargo run --release -p dbv-driver-postgres --example million`.
+
+| Medida | Resultado |
+| --- | --- |
+| Leer un millón de filas y 20 columnas (566 MB) | 2,6 s |
+| Primera página | 2,6 ms |
+| Memoria máxima del proceso, sin guardar las páginas | 13 MB |
+| Cancelar, peor de 20 | 2,3 ms |
+
+### Pendiente
+
+- Probar contra un proyecto real de Supabase.
+- `COPY` desde o hacia el cliente se rechaza. Si lleva un comentario delante, además se pierde la sesión.
+- Tabla de origen de cada columna, necesaria para editar.
+- Recortar los valores muy grandes: ahora cada fila se recibe entera en memoria.
+- Los vectores llegan como texto, sin separar sus elementos.

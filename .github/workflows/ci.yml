@@ -27,6 +27,12 @@ jobs:
       - run: cargo xtask check-deps
       - run: cargo clippy --workspace --exclude dbv-ui --exclude spike-grid --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude dbv-ui --exclude spike-grid --locked
+      # El servidor ya viene instalado en la máquina, con TLS activado.
+      - name: Arrancar PostgreSQL
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "alter user postgres password 'postgres'"
+      - run: cargo test -p dbv-driver-postgres --locked -- --ignored
 
   # La aplicación completa, en la plataforma de destino.
   macos:
