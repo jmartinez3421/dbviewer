@@ -6,6 +6,7 @@ use dbv_core::{
         BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
         Request, ResultStream, Session, SessionState, Transaction,
     },
+    edit::Table,
     error::{DbError, ErrorKind},
     value::LogicalType,
 };
@@ -17,10 +18,10 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
-use crate::ddl;
 use crate::{
     cancel::{Control, PgCanceller},
     connect::Endpoint,
+    ddl, edit,
     error::translate,
     status::{Status, Tap},
     stream::PgStream,
@@ -314,6 +315,10 @@ impl Session for PgSession {
         })
     }
 
+    fn table<'a>(&'a mut self, origin: &'a [String]) -> BoxFuture<'a, DbResult<Table>> {
+        Box::pin(edit::table(self, origin))
+    }
+
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
         Box::pin(ddl::definition(self, object))
     }
@@ -329,17 +334,21 @@ impl Session for PgSession {
     }
 }
 
-fn field(row: &Row) -> Field {
-    let logical_type = match (row.get(2), row.get(3)) {
-        (_, "enum" | "citext") => LogicalType::Text,
-        (oid, _) => {
+/// Familia de un tipo del catálogo.
+pub(crate) fn logical_type(oid: u32, name: &str) -> LogicalType {
+    match name {
+        "enum" | "citext" => LogicalType::Text,
+        _ => {
             Type::from_oid(oid).map_or(LogicalType::Unknown, |ty| crate::values::logical_type(&ty))
         }
-    };
+    }
+}
+
+fn field(row: &Row) -> Field {
     Field {
         name: row.get(0),
         native_type: row.get(1),
-        logical_type,
+        logical_type: logical_type(row.get(2), row.get(3)),
         inferred: false,
     }
 }

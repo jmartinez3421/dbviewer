@@ -10,9 +10,10 @@ use dbv_core::{
         ExecutionId, Field, Key, KeyKind, Listing, Object, ObjectKind, Request, ResultStream,
         Session, SessionState, Stage, StreamEvent, Target, TestReport, Transaction,
     },
+    edit::{ChangeSql, Table, TableColumn},
     error::{DbError, ErrorKind},
     page::PageBuilder,
-    value::{Column, LogicalType, Value},
+    value::{Column, ColumnOrigin, LogicalType, Value},
 };
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,8 @@ pub enum Profile {
 /// | `sleep MS` | Tarda MS milisegundos y termina sin filas |
 /// | `stuck` | No responde nunca, ni siquiera al cancelar |
 /// | `write` | Afecta a una fila |
+/// | `select … N` | Como `rows N`, pero las filas salen de una tabla que se puede editar |
+/// | `update …`, `insert …`, `delete …` | Sobre `principal.tabla`, afecta a una fila, o a ninguna si contiene `conflicto` |
 /// | `begin` | Abre una transacción, si el perfil las admite |
 /// | `die` | Corta la conexión |
 ///
@@ -134,6 +137,10 @@ impl Connector for MockConnector {
 
     fn preview(&self, _: &[String]) -> String {
         "rows 1000".into()
+    }
+
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        (self.profile == Profile::Relational).then_some(&MockChanges)
     }
 
     fn namespace(&self, _: &Target) -> Vec<String> {
@@ -297,11 +304,22 @@ impl Session for MockSession {
                 session: self,
                 cancelled,
                 step: match command {
-                    Command::Rows { total, extra } => Step::Start { total, extra },
+                    Command::Rows { total, extra } => Step::Start {
+                        total,
+                        extra,
+                        table: false,
+                    },
+                    Command::Select { total } => Step::Start {
+                        total,
+                        extra: 0,
+                        table: true,
+                    },
                     Command::Sleep(time) => Step::Sleep(tokio::time::Instant::now() + time),
                     Command::Stuck => Step::Stuck,
                     Command::Begin => Step::Done { affected: None },
-                    Command::Write => Step::Done { affected: Some(1) },
+                    Command::Write { rows } => Step::Done {
+                        affected: Some(rows),
+                    },
                     Command::Die => Step::Die,
                 },
             });
@@ -429,6 +447,30 @@ impl Session for MockSession {
         })
     }
 
+    fn table<'a>(&'a mut self, origin: &'a [String]) -> BoxFuture<'a, DbResult<Table>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            sleep(self.latency).await;
+            if origin != TABLE {
+                return Err(self.unsupported("No se encuentra la tabla."));
+            }
+            let columns = columns(self.profile, 0, true).into_iter();
+            let columns = columns.map(|column| TableColumn {
+                id: column.name.clone(),
+                nullable: column.name != "id",
+                name: column.name,
+                native_type: column.native_type,
+                logical_type: column.logical_type,
+                writable: true,
+            });
+            Ok(Table {
+                path: TABLE.map(str::to_owned).into(),
+                columns: columns.collect(),
+                keys: vec![vec![0]],
+            })
+        })
+    }
+
     fn definition<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<String>> {
         Box::pin(async move {
             self.check_alive()?;
@@ -446,10 +488,19 @@ impl Session for MockSession {
 }
 
 enum Command {
-    Rows { total: u64, extra: usize },
+    Rows {
+        total: u64,
+        extra: usize,
+    },
     Sleep(Duration),
     Stuck,
-    Write,
+    /// Filas de una tabla.
+    Select {
+        total: u64,
+    },
+    Write {
+        rows: u64,
+    },
     Begin,
     Die,
 }
@@ -466,7 +517,13 @@ impl Command {
             ["sleep", ms] => ms.parse().ok().map(Duration::from_millis).map(Self::Sleep),
             ["stuck"] => Some(Self::Stuck),
             ["begin"] => Some(Self::Begin),
-            ["write"] => Some(Self::Write),
+            ["write"] => Some(Self::Write { rows: 1 }),
+            ["select", .., n] => n.parse().ok().map(|total| Self::Select { total }),
+            ["update" | "insert" | "delete", ..] if text.contains("principal.tabla") => {
+                Some(Self::Write {
+                    rows: u64::from(!text.contains("conflicto")),
+                })
+            }
             ["die"] => Some(Self::Die),
             _ => None,
         }
@@ -474,12 +531,22 @@ impl Command {
 }
 
 enum Step {
-    Start { total: u64, extra: usize },
-    Rows { sent: u64, total: u64, extra: usize },
+    Start {
+        total: u64,
+        extra: usize,
+        table: bool,
+    },
+    Rows {
+        sent: u64,
+        total: u64,
+        extra: usize,
+    },
     Sleep(tokio::time::Instant),
     Stuck,
     Die,
-    Done { affected: Option<u64> },
+    Done {
+        affected: Option<u64>,
+    },
     Finished,
 }
 
@@ -500,14 +567,18 @@ impl MockStream<'_> {
                 Ok(done(None, &mut self.step))
             }
             Step::Stuck => std::future::pending().await,
-            Step::Start { total, extra } => {
+            Step::Start {
+                total,
+                extra,
+                table,
+            } => {
                 self.step = Step::Rows {
                     sent: 0,
                     total,
                     extra,
                 };
                 Ok(StreamEvent::SetStart {
-                    columns: columns(self.session.profile, extra).into(),
+                    columns: columns(self.session.profile, extra, table).into(),
                 })
             }
             Step::Rows { sent, total, .. } if sent == total => {
@@ -571,13 +642,53 @@ impl Drop for MockStream<'_> {
     }
 }
 
-fn columns(profile: Profile, extra: usize) -> Vec<Column> {
+/// La tabla de la que lee `select`.
+const TABLE: [&str; 2] = ["principal", "tabla"];
+
+struct MockChanges;
+
+impl ChangeSql for MockChanges {
+    fn name(&self, name: &str) -> String {
+        name.to_owned()
+    }
+
+    fn text(&self, text: &str) -> String {
+        format!("'{text}'")
+    }
+
+    fn bytes(&self, bytes: &[u8]) -> String {
+        format!("{bytes:?}")
+    }
+
+    fn has_special_numbers(&self) -> bool {
+        false
+    }
+
+    fn keeps(&self, column: &TableColumn, value: &Value, _: bool) -> Option<String> {
+        let value = match value {
+            Value::UInt(value) => value.to_string(),
+            Value::Decimal(text) => text.clone(),
+            Value::Text(text) => self.text(text),
+            _ => return None,
+        };
+        Some(format!("{} = {value}", column.name))
+    }
+
+    fn defaults(&self) -> &'static str {
+        "default values"
+    }
+}
+
+fn columns(profile: Profile, extra: usize, table: bool) -> Vec<Column> {
     let column = |name: &str, native: &str, logical_type| Column {
         name: name.into(),
         native_type: native.into(),
         logical_type,
         nullable: None,
-        origin: None,
+        origin: table.then(|| ColumnOrigin {
+            table: TABLE.map(str::to_owned).into(),
+            column: name.into(),
+        }),
     };
     match profile {
         Profile::Relational => {
@@ -626,7 +737,7 @@ fn build_page(
     total: u64,
     demand: Demand,
 ) -> dbv_core::page::Page {
-    let mut page = PageBuilder::new(sent, columns(profile, extra).len());
+    let mut page = PageBuilder::new(sent, columns(profile, extra, false).len());
     for n in sent..total {
         let row = row(profile, extra, n);
         let size: usize = row.iter().map(Value::byte_size).sum();

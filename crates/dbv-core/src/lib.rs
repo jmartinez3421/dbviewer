@@ -5,6 +5,7 @@
 
 pub mod capabilities;
 pub mod connector;
+pub mod edit;
 pub mod error;
 pub mod export;
 pub mod history;

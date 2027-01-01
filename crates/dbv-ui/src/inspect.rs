@@ -24,15 +24,21 @@ use gpui_kit::{
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_BYTES: usize = 64 * 1024;
 
-pub struct Close;
+pub enum InspectorEvent {
+    Close,
+    /// Cambiar el valor que se ve.
+    Edit,
+}
 
-impl EventEmitter<Close> for Inspector {}
+impl EventEmitter<InspectorEvent> for Inspector {}
 
 pub struct Inspector {
     title: SharedString,
     note: SharedString,
     /// El valor como se copia: entero y tal cual.
     full: Option<String>,
+    /// El resultado se puede editar.
+    pub editable: bool,
     /// Lo que se enseña.
     shown: Entity<EditorState>,
 }
@@ -43,6 +49,7 @@ impl Inspector {
             title: "Inspector".into(),
             note: "Elige una celda.".into(),
             full: None,
+            editable: false,
             shown: cx.new(|cx| EditorState::new(window, cx).language("json")),
         }
     }
@@ -50,14 +57,14 @@ impl Inspector {
     pub fn show(
         &mut self,
         column: &Column,
-        row: usize,
+        row: String,
         value: ValueRef<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let full = full_text(value);
         let (text, note) = describe(value, full.as_deref());
-        self.title = format!("{}, fila {}", column.name, row + 1).into();
+        self.title = format!("{}, {row}", column.name).into();
         self.note = format!("{}. {note}", column.native_type).into();
         self.full = full;
         self.shown
@@ -197,6 +204,13 @@ impl Render for Inspector {
                             .truncate()
                             .child(self.title.clone()),
                     )
+                    .children(self.editable.then(|| {
+                        Button::new("edit-value")
+                            .ghost()
+                            .xsmall()
+                            .label("Editar")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(InspectorEvent::Edit)))
+                    }))
                     .children(self.full.clone().map(|full| {
                         Button::new("copy-value")
                             .ghost()
@@ -211,7 +225,7 @@ impl Render for Inspector {
                             .ghost()
                             .xsmall()
                             .label("Cerrar")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(InspectorEvent::Close))),
                     ),
             )
             .child(

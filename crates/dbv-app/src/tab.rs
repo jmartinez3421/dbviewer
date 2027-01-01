@@ -11,15 +11,16 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request,
-        Session, SessionState, StreamEvent, Target, Transaction,
+        BoxFuture, CancelOutcome, Canceller, Connector, Credentials, DbResult, Demand, ExecutionId,
+        Request, Session, SessionState, StreamEvent, Target, Transaction,
     },
+    edit::{ChangeSql, Table},
     error::{DbError, ErrorKind},
     export::Output,
     results::{ResultSet, ResultStore, Status, StoreError},
@@ -27,7 +28,7 @@ use dbv_core::{
 use dbv_sql::secret::defines_secret;
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::spawn_blocking,
     time::{sleep, timeout},
 };
@@ -94,6 +95,16 @@ pub enum Outcome {
     Stopped(String),
     Failed(DbError),
     Ended(End),
+    /// Se hicieron todos los cambios. En una transacción ya abierta o en modo manual,
+    /// quedan pendientes de confirmar.
+    Applied {
+        changes: usize,
+        duration: Duration,
+    },
+    /// Una sentencia no encontró su fila, o encontró varias: no se hizo ningún cambio.
+    Conflict {
+        statement: usize,
+    },
 }
 
 /// Estado visible de la pestaña. Copiarlo es barato: las filas se comparten.
@@ -102,6 +113,8 @@ pub struct Snapshot {
     execution: ExecutionId,
     pub phase: Phase,
     pub results: Vec<Arc<ResultSet>>,
+    /// Sentencia de la que salió cada resultado.
+    pub sources: Vec<usize>,
     pub notices: Vec<String>,
     /// Sentencia en curso o, al terminar, la última que se ejecutó. Empieza en cero.
     pub statement: usize,
@@ -130,12 +143,34 @@ pub struct Tab {
     /// Cada sentencia va en una transacción, que hay que cerrar.
     manual: AtomicBool,
     history: Option<History>,
-    syntax: Syntax,
+    server: Arc<Server>,
     runtime: Handle,
     jobs: mpsc::UnboundedSender<Job>,
     current: Mutex<Run>,
     visible: watch::Sender<Visible>,
     snapshot: watch::Sender<Snapshot>,
+}
+
+/// Con qué se abre una sesión.
+struct Server {
+    connector: Arc<dyn Connector>,
+    syntax: Syntax,
+    target: Target,
+    credentials: Credentials,
+}
+
+impl Server {
+    async fn connect(&self) -> DbResult<Box<dyn Session>> {
+        connect(&*self.connector, &self.target, &self.credentials).await
+    }
+
+    /// Describe una tabla con una conexión aparte, que se cierra al terminar.
+    async fn table(&self, origin: &[String]) -> DbResult<Table> {
+        let mut session = self.connect().await?;
+        let table = session.table(origin).await;
+        session.close().await;
+        table
+    }
 }
 
 /// Filas que se están mostrando.
@@ -181,6 +216,10 @@ struct Job {
 enum Work {
     Script(Script),
     End(End),
+    Describe {
+        origin: Vec<String>,
+        reply: oneshot::Sender<DbResult<Table>>,
+    },
 }
 
 struct Script {
@@ -188,6 +227,8 @@ struct Script {
     statements: Vec<String>,
     /// Abre una transacción si no la hay.
     manual: bool,
+    /// Son cambios de una fila cada uno: o se hacen todos o ninguno.
+    changes: bool,
 }
 
 impl Tab {
@@ -209,17 +250,21 @@ impl Tab {
             execution: run.execution,
             phase: Phase::Idle,
             results: Vec::new(),
+            sources: Vec::new(),
             notices: Vec::new(),
             statement: 0,
             session: None,
         });
         let visible = watch::Sender::new(Visible::default());
         runtime.spawn(bring_visible(visible.subscribe(), snapshot.clone()));
-        let syntax = connector.syntax();
-        let worker = Worker {
+        let server = Arc::new(Server {
+            syntax: connector.syntax(),
             connector,
             target,
             credentials,
+        });
+        let worker = Worker {
+            server: server.clone(),
             store,
             snapshot: snapshot.clone(),
             visible: visible.subscribe(),
@@ -228,7 +273,7 @@ impl Tab {
         Self {
             manual: AtomicBool::new(false),
             history: None,
-            syntax,
+            server,
             runtime: runtime.clone(),
             jobs,
             current: Mutex::new(run),
@@ -245,7 +290,65 @@ impl Tab {
 
     /// Cómo se escriben los scripts de este motor.
     pub fn syntax(&self) -> &Syntax {
-        &self.syntax
+        &self.server.syntax
+    }
+
+    /// Cómo se cambian filas sueltas, si el motor lo admite.
+    pub fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        self.server.connector.change_sql()
+    }
+
+    /// Describe la tabla de la que salió un resultado. No interrumpe su lectura: si la
+    /// sesión está ocupada, usa otra conexión.
+    pub fn table(&self, origin: Vec<String>) -> BoxFuture<'static, DbResult<Table>> {
+        let current = self.current();
+        let server = self.server.clone();
+        // Solo la propia sesión ve las tablas temporales o sin confirmar.
+        if matches!(self.snapshot.borrow().phase, Phase::Finished(_)) {
+            let (reply, described) = oneshot::channel();
+            let job = Job {
+                run: current.clone(),
+                work: Work::Describe { origin, reply },
+            };
+            let _ = self.jobs.send(job);
+            return Box::pin(async move {
+                let gone = |_| Err(DbError::connection_lost());
+                described.await.unwrap_or_else(gone)
+            });
+        }
+        let task = self
+            .runtime
+            .spawn(async move { server.table(&origin).await });
+        Box::pin(finished(task))
+    }
+
+    /// Hace varios cambios de una fila: todos o ninguno. Conserva los resultados a la
+    /// vista, aunque deja de leer el que estuviera a medias. Devuelve `false`, sin hacer
+    /// nada, si hay una sentencia en marcha.
+    pub fn apply(&self, statements: Vec<String>) -> bool {
+        let mut current = self.current();
+        let phase = self.snapshot().phase;
+        if statements.is_empty() || !phase.is_runnable() {
+            return false;
+        }
+        self.replace(&mut current);
+        self.snapshot.send_modify(|snapshot| {
+            snapshot.execution = current.execution;
+            snapshot.phase = Phase::Running;
+            snapshot.notices.clear();
+            snapshot.statement = 0;
+        });
+        let source = statements.join(";\n");
+        let job = Job {
+            run: current.clone(),
+            work: Work::Script(Script {
+                entry: self.record(&source, &statements),
+                statements,
+                manual: self.is_manual(),
+                changes: true,
+            }),
+        };
+        self.jobs.send(job).is_ok()
     }
 
     /// En modo manual, lo que se ejecute queda pendiente hasta llamar a [`Tab::end`].
@@ -316,6 +419,7 @@ impl Tab {
                 Phase::Connecting
             },
             results: Vec::new(),
+            sources: Vec::new(),
             notices: Vec::new(),
             statement: 0,
             session: previous.session,
@@ -326,13 +430,14 @@ impl Tab {
                 entry: self.record(source, &statements),
                 statements,
                 manual: self.is_manual(),
+                changes: false,
             }),
         };
         self.jobs.send(job).is_ok()
     }
 
     fn record(&self, source: &str, statements: &[String]) -> Option<Entry> {
-        let secret = |text: &String| defines_secret(text, &self.syntax);
+        let secret = |text: &String| defines_secret(text, self.syntax());
         let history = self.history.as_ref()?;
         (!statements.iter().any(secret)).then(|| history.start(source))?
     }
@@ -478,9 +583,7 @@ fn add_notice(snapshot: &mut Snapshot, notice: String) -> bool {
 }
 
 struct Worker {
-    connector: Arc<dyn Connector>,
-    target: Target,
-    credentials: Credentials,
+    server: Arc<Server>,
     store: Arc<ResultStore>,
     snapshot: watch::Sender<Snapshot>,
     visible: watch::Receiver<Visible>,
@@ -494,6 +597,15 @@ impl Worker {
                 continue;
             }
             let outcome = match work {
+                Work::Describe { origin, reply } => {
+                    let described = self.describe(&mut slot, &run, &origin).await;
+                    let _ = reply.send(described);
+                    let session = slot.as_ref().map(|session| session.state());
+                    self.update(&run, |snapshot| {
+                        snapshot.session = session.or(snapshot.session);
+                    });
+                    continue;
+                }
                 Work::End(end) => self.end(&mut slot, &run, end).await,
                 Work::Script(mut script) => {
                     let outcome = self.execute(&mut slot, &run, &script).await;
@@ -535,13 +647,40 @@ impl Worker {
         });
     }
 
-    async fn end(&self, slot: &mut Option<Box<dyn Session>>, run: &Run, end: End) -> Outcome {
+    async fn describe(
+        &self,
+        slot: &mut Option<Box<dyn Session>>,
+        run: &Run,
+        origin: &[String],
+    ) -> DbResult<Table> {
+        let free = |session: &&mut Box<dyn Session>| {
+            let state = session.state();
+            matches!(state, SessionState::Ready | SessionState::InTransaction)
+        };
+        let describing = async {
+            match slot.as_mut().filter(free) {
+                Some(session) => session.table(origin).await,
+                None => self.server.table(origin).await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = run.abandon.cancelled() => Err(DbError::connection_lost()),
+            described = describing => described,
+        }
+    }
+
+    /// Lo que quedaba por leer ya no llegará.
+    fn stop_reading(&self, reason: &str) {
         for set in &self.snapshot.borrow().results {
             if matches!(set.view(0..0).status, Status::Paused | Status::Receiving) {
-                let reason = "Se dejó de leer al cerrar la transacción.";
                 set.set_status(Status::Partial(reason.into()));
             }
         }
+    }
+
+    async fn end(&self, slot: &mut Option<Box<dyn Session>>, run: &Run, end: End) -> Outcome {
+        self.stop_reading("Se dejó de leer al cerrar la transacción.");
         let Some(mut session) = slot.take() else {
             return Outcome::Failed(DbError::connection_lost());
         };
@@ -579,7 +718,7 @@ impl Worker {
                     biased;
                     () = run.abandon.cancelled() => return Outcome::Cancelled,
                     () = run.cancel.cancelled() => return Outcome::Cancelled,
-                    opened = connect(&*self.connector, &self.target, &self.credentials) => opened,
+                    opened = self.server.connect() => opened,
                 };
                 match opened {
                     Ok(session) => {
@@ -598,7 +737,13 @@ impl Worker {
         self.enter(run, Phase::Running);
         let canceller = session.canceller();
         let outcome = {
-            let mut reading = pin!(self.read(session.as_mut(), run, script));
+            let session = session.as_mut();
+            let mut reading = pin!(async {
+                match script.changes {
+                    true => self.apply(session, run, script).await,
+                    false => self.read(session, run, script).await,
+                }
+            });
             tokio::select! {
                 // Cancelar va antes que seguir leyendo: si no, podrían colarse páginas.
                 biased;
@@ -657,6 +802,111 @@ impl Worker {
         }
     }
 
+    /// Hace todos los cambios en una transacción propia o, si ya hay una, desde un punto
+    /// al que se pueda volver.
+    async fn apply(&self, session: &mut dyn Session, run: &Run, script: &Script) -> Outcome {
+        const SAVEPOINT: &str = "dbviewer_cambios";
+        self.stop_reading("Se dejó de leer al aplicar los cambios.");
+        let started = Instant::now();
+        let nested = session.state() != SessionState::Ready;
+        let (begin, undo) = match nested {
+            true => (
+                Transaction::Savepoint(SAVEPOINT.into()),
+                Transaction::RollbackTo(SAVEPOINT.into()),
+            ),
+            false => (Transaction::Begin, Transaction::Rollback),
+        };
+        if let Err(error) = session.transaction(begin).await {
+            return failure(error);
+        }
+        self.show_state(run, session);
+        let mut outcome = self.change_rows(session, run, script).await;
+        let commits = !nested && !script.manual;
+        if outcome.is_none() && commits && !self.start_commit(run) {
+            outcome = Some(Outcome::Cancelled);
+        }
+        if let Some(outcome) = outcome {
+            if session.state() != SessionState::Lost
+                && let Err(error) = session.transaction(undo).await
+            {
+                return Outcome::Failed(error);
+            }
+            self.show_state(run, session);
+            return outcome;
+        }
+        if commits && let Err(error) = session.transaction(Transaction::Commit).await {
+            // El servidor pudo comprobar algo al final y revertirla, o dejarla abierta.
+            if matches!(
+                session.state(),
+                SessionState::InTransaction | SessionState::FailedTransaction
+            ) {
+                let _ = session.transaction(Transaction::Rollback).await;
+            }
+            return Outcome::Failed(error);
+        }
+        Outcome::Applied {
+            changes: script.statements.len(),
+            duration: started.elapsed(),
+        }
+    }
+
+    /// A partir de aquí ya no se puede cancelar. Devuelve `false` si se canceló antes.
+    fn start_commit(&self, run: &Run) -> bool {
+        let mut started = false;
+        self.update(run, |snapshot| {
+            started = snapshot.phase != Phase::Cancelling;
+            if started {
+                snapshot.phase = Phase::Ending(End::Commit);
+            }
+        });
+        started
+    }
+
+    /// `None` si cada sentencia cambió exactamente una fila.
+    async fn change_rows(
+        &self,
+        session: &mut dyn Session,
+        run: &Run,
+        script: &Script,
+    ) -> Option<Outcome> {
+        for (index, text) in script.statements.iter().enumerate() {
+            if run.cancel.is_cancelled() {
+                return Some(Outcome::Cancelled);
+            }
+            self.update(run, |snapshot| snapshot.statement = index);
+            match self.change_row(session, run, text).await {
+                Ok(Some(1)) => {}
+                Ok(_) => return Some(Outcome::Conflict { statement: index }),
+                Err(error) => return Some(failure(error)),
+            }
+        }
+        None
+    }
+
+    async fn change_row(
+        &self,
+        session: &mut dyn Session,
+        run: &Run,
+        text: &str,
+    ) -> DbResult<Option<u64>> {
+        let request = Request {
+            execution: run.execution,
+            text: text.to_owned(),
+        };
+        let mut stream = session.execute(request).await?;
+        let mut rows = None;
+        loop {
+            match stream.next(Demand::default()).await? {
+                StreamEvent::Done { affected, .. } => rows = affected,
+                StreamEvent::Notice(notice) => self.update(run, |snapshot| {
+                    add_notice(snapshot, notice);
+                }),
+                StreamEvent::Finished(_) => return Ok(rows),
+                _ => {}
+            }
+        }
+    }
+
     fn show_state(&self, run: &Run, session: &dyn Session) {
         self.update(run, |snapshot| snapshot.session = Some(session.state()));
     }
@@ -674,7 +924,10 @@ impl Worker {
         let outcome = receiving.await;
         if let Some(set) = current {
             set.set_status(match &outcome {
-                Outcome::Done { .. } | Outcome::Ended(_) => Status::Complete,
+                Outcome::Done { .. }
+                | Outcome::Ended(_)
+                | Outcome::Applied { .. }
+                | Outcome::Conflict { .. } => Status::Complete,
                 Outcome::Cancelled => Status::Partial("Consulta cancelada.".into()),
                 Outcome::Stopped(reason) => Status::Partial(reason.clone()),
                 Outcome::Failed(error) => Status::Failed(error.clone()),
@@ -709,7 +962,10 @@ impl Worker {
                     let set = self.store.create(columns);
                     *current = Some(set.clone());
                     *results += 1;
-                    self.update(run, |snapshot| snapshot.results.push(set));
+                    self.update(run, |snapshot| {
+                        snapshot.results.push(set);
+                        snapshot.sources.push(snapshot.statement);
+                    });
                 }
                 Ok(StreamEvent::Page(page)) => {
                     let Some(set) = current.clone() else {

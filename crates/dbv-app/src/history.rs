@@ -85,9 +85,13 @@ impl Entry {
     pub(crate) fn finish(self, outcome: &Outcome) {
         let (ending, duration): (_, Duration) = match outcome {
             // No incluye el tiempo que se tardó en mirar las filas.
-            Outcome::Done { duration, .. } => (Ending::Done, *duration),
+            Outcome::Done { duration, .. } | Outcome::Applied { duration, .. } => {
+                (Ending::Done, *duration)
+            }
             Outcome::Cancelled => (Ending::Cancelled, self.started.elapsed()),
-            Outcome::Stopped(_) | Outcome::Failed(_) => (Ending::Failed, self.started.elapsed()),
+            Outcome::Stopped(_) | Outcome::Failed(_) | Outcome::Conflict { .. } => {
+                (Ending::Failed, self.started.elapsed())
+            }
             // No es una consulta: no llega aquí.
             Outcome::Ended(_) => return,
         };

@@ -1,0 +1,200 @@
+//! Cambios hechos sobre las filas de un resultado y el SQL que los aplica.
+//!
+//! Cada sentencia busca su fila por la clave y por los valores que se leyeron, así que
+//! debe afectar exactamente a una. Si no, alguien cambió la fila entretanto.
+
+use crate::value::{LogicalType, Value};
+
+/// Una tabla con lo necesario para cambiar sus filas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    /// Nombres, de fuera hacia dentro.
+    pub path: Vec<String>,
+    pub columns: Vec<TableColumn>,
+    /// Claves únicas que no admiten nulos, como posiciones en `columns`. La primera es la
+    /// preferida.
+    pub keys: Vec<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumn {
+    /// Lo que aparece en [`ColumnOrigin::column`].
+    ///
+    /// [`ColumnOrigin::column`]: crate::value::ColumnOrigin::column
+    pub id: String,
+    pub name: String,
+    pub native_type: String,
+    pub logical_type: LogicalType,
+    pub nullable: bool,
+    /// `false` si su valor lo calcula siempre el servidor.
+    pub writable: bool,
+}
+
+/// Valor escrito por el usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewValue {
+    Null,
+    /// El que ponga el servidor.
+    Default,
+    /// Texto que el servidor convierte al tipo de la columna.
+    Text(String),
+}
+
+/// Un cambio en una fila. Las columnas son posiciones en [`Table::columns`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Insert {
+        values: Vec<(usize, NewValue)>,
+    },
+    Update {
+        key: Vec<(usize, Value)>,
+        /// Valores leídos de las columnas que cambian.
+        before: Vec<(usize, Value)>,
+        after: Vec<(usize, NewValue)>,
+    },
+    Delete {
+        key: Vec<(usize, Value)>,
+        before: Vec<(usize, Value)>,
+    },
+}
+
+/// Cómo escribe un motor las sentencias que cambian filas.
+pub trait ChangeSql: Send + Sync {
+    fn name(&self, name: &str) -> String;
+
+    fn text(&self, text: &str) -> String;
+
+    fn bytes(&self, bytes: &[u8]) -> String;
+
+    /// Los números con decimales pueden ser infinitos o no ser un número.
+    fn has_special_numbers(&self) -> bool;
+
+    /// Condición que cumple la columna si conserva `value`, que nunca es nulo. `None` si
+    /// el motor no sabe compararlo. Las columnas de la clave deben poder usar su índice.
+    fn keeps(&self, column: &TableColumn, value: &Value, key: bool) -> Option<String>;
+
+    /// Final de un `insert` en el que todo lo pone el servidor.
+    fn defaults(&self) -> &'static str;
+}
+
+/// Escribe lo que tecleó el usuario como un valor de la columna.
+pub fn literal(
+    sql: &dyn ChangeSql,
+    column: &TableColumn,
+    value: &NewValue,
+) -> Result<String, String> {
+    let text = match value {
+        NewValue::Null if !column.nullable => {
+            return Err(format!("«{}» no admite nulos.", column.name));
+        }
+        NewValue::Null => return Ok("null".into()),
+        NewValue::Default => return Ok("default".into()),
+        NewValue::Text(text) => text,
+    };
+    let trimmed = text.trim();
+    match column.logical_type {
+        LogicalType::Integer => match trimmed.parse::<i128>() {
+            Ok(number) => Ok(number.to_string()),
+            Err(_) => Err(format!("«{}» necesita un número entero.", column.name)),
+        },
+        LogicalType::Decimal | LogicalType::Float => {
+            let special = trimmed.trim_start_matches(['+', '-']).to_ascii_lowercase();
+            let special = ["nan", "inf", "infinity"].contains(&special.as_str());
+            if special && sql.has_special_numbers() {
+                Ok(sql.text(trimmed))
+            } else if !special && trimmed.parse::<f64>().is_ok() {
+                Ok(trimmed.to_owned())
+            } else {
+                Err(format!("«{}» necesita un número.", column.name))
+            }
+        }
+        LogicalType::Bytes => match hex(trimmed) {
+            Some(bytes) => Ok(sql.bytes(&bytes)),
+            None => Err(format!(
+                "«{}» necesita bytes en hexadecimal, como 0x48ff.",
+                column.name
+            )),
+        },
+        _ => Ok(sql.text(text)),
+    }
+}
+
+fn hex(text: &str) -> Option<Vec<u8>> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix(r"\x"))?;
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as u8);
+    let pairs = digits.as_bytes().chunks(2);
+    pairs
+        .map(|pair| match *pair {
+            [high, low] => Some(digit(high)? << 4 | digit(low)?),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sentencia que aplica un cambio, sin separador al final.
+pub fn statement(sql: &dyn ChangeSql, table: &Table, change: &Change) -> Result<String, String> {
+    let path: Vec<_> = table.path.iter().map(|name| sql.name(name)).collect();
+    let path = path.join(".");
+    let name = |column: usize| sql.name(&table.columns[column].name);
+    let literal = |(column, value): &(usize, NewValue)| {
+        literal(sql, &table.columns[*column], value).map(|text| (name(*column), text))
+    };
+    match change {
+        Change::Insert { values } if values.is_empty() => {
+            Ok(format!("insert into {path} {}", sql.defaults()))
+        }
+        Change::Insert { values } => {
+            let values: Vec<_> = values.iter().map(literal).collect::<Result<_, _>>()?;
+            let (names, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+            let (names, values) = (names.join(", "), values.join(", "));
+            Ok(format!("insert into {path} ({names}) values ({values})"))
+        }
+        Change::Update { key, before, after } => {
+            let set: Vec<_> = after
+                .iter()
+                .map(|value| literal(value).map(|(name, text)| format!("{name} = {text}")))
+                .collect::<Result<_, _>>()?;
+            let found = condition(sql, table, key, before)?;
+            Ok(format!(
+                "update {path} set {} where {found}",
+                set.join(", ")
+            ))
+        }
+        Change::Delete { key, before } => {
+            let found = condition(sql, table, key, before)?;
+            Ok(format!("delete from {path} where {found}"))
+        }
+    }
+}
+
+fn condition(
+    sql: &dyn ChangeSql,
+    table: &Table,
+    key: &[(usize, Value)],
+    before: &[(usize, Value)],
+) -> Result<String, String> {
+    let unknown = || "No se puede buscar la fila por su clave.".to_owned();
+    if key.is_empty() {
+        return Err(unknown());
+    }
+    let mut all = Vec::new();
+    for (column, value) in key {
+        let found = (*value != Value::Null)
+            .then(|| sql.keeps(&table.columns[*column], value, true))
+            .flatten();
+        all.push(found.ok_or_else(unknown)?);
+    }
+    for (index, value) in before {
+        let column = &table.columns[*index];
+        if key.iter().any(|(key, _)| key == index) {
+            continue;
+        }
+        match value {
+            Value::Null => all.push(format!("{} is null", sql.name(&column.name))),
+            value => all.extend(sql.keeps(column, value, false)),
+        }
+    }
+    Ok(all.join(" and "))
+}

@@ -13,6 +13,7 @@ use dbv_core::{
         Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
         Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
+    edit::{Change, NewValue, statement},
     error::{DbError, ErrorKind},
     page::ValueRef,
     value::{Column, LogicalType, TemporalKind, Value},
@@ -585,4 +586,130 @@ async fn network() -> (Target, JoinHandle<()>) {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     });
     (target, proxy)
+}
+
+async fn one(session: &mut dyn Session, text: &str) -> Output {
+    let output = run(session, text).await;
+    output.unwrap_or_else(|error| panic!("{text}: {error}"))
+}
+
+#[tokio::test]
+#[ignore = "necesita MySQL"]
+async fn rows_are_changed_from_a_result() {
+    let mut session = open().await;
+    let s = &mut *session;
+    let sql = MySqlConnector.change_sql().unwrap();
+    for text in [
+        "drop database if exists dbv_editar",
+        "create database dbv_editar",
+        "create table dbv_editar.`Mi ``tabla``` (
+            id binary(2) primary key, n bigint unsigned, d decimal(10, 2), f float, g double,
+            t text, l varchar(20) character set latin1, c char(5), y blob, j json,
+            ts timestamp(3) null, h time, e enum('uno', 'dos'), b bit(4), yr year, dt date,
+            s set('x', 'y'), p point, calc int as (1))",
+        r#"insert into dbv_editar.`Mi ``tabla``` (id, n, d, f, g, t, l, c, y, j, ts, h, e, b, yr,
+            dt, s, p) values (x'00ff', 18446744073709551615, 1.50, 3.14159265, 1e300,
+            'it''s \\ \n ñ', 'añB', 'ab', x'00ff', '{"a":  "\\n"}', '2026-01-02 03:04:05.678',
+            '-10:00:00', 'dos', 5, 2026, '2026-01-02', 'x,y', point(1, 2))"#,
+    ] {
+        one(s, text).await;
+    }
+    let select = "select * from dbv_editar.`Mi ``tabla```";
+    let output = one(s, select).await;
+    let origin = output.columns[0].origin.clone().unwrap();
+    let table = s.table(&origin.table).await.unwrap();
+    assert_eq!(table.path, ["dbv_editar", "Mi `tabla`"]);
+    assert_eq!(table.keys, [[0]]);
+    assert!(!table.columns[18].writable && !table.columns[17].writable);
+    assert!(table.columns[1].writable);
+    let ids = output
+        .columns
+        .iter()
+        .map(|c| &c.origin.as_ref().unwrap().column);
+    assert!(ids.eq(table.columns.iter().map(|column| &column.id)));
+
+    // Cada valor leído se vuelve a encontrar.
+    let before: Vec<_> = output.rows[0].iter().cloned().enumerate().collect();
+    for (column, value) in before.iter().skip(1).filter(|(column, _)| *column != 17) {
+        let column = &table.columns[*column];
+        let condition = sql.keeps(column, value, false).unwrap();
+        let found = one(s, &format!("{select} where {condition}")).await;
+        assert_eq!(found.rows.len(), 1, "{condition}");
+    }
+    let key = vec![before[0].clone()];
+    let after = [
+        (1, NewValue::Text("7".into())),
+        (5, NewValue::Text(r"a\'b".into())),
+        (8, NewValue::Text("0x01".into())),
+        (10, NewValue::Null),
+        (13, NewValue::Text("6".into())),
+    ];
+    let update = Change::Update {
+        key: key.clone(),
+        before: before.clone(),
+        after: after.into(),
+    };
+    let update = statement(sql, &table, &update).unwrap();
+    assert_eq!(one(s, &update).await.affected, Some(1), "{update}");
+    assert_eq!(one(s, &update).await.affected, Some(0), "ya cambió");
+    // Escribir lo mismo también encuentra la fila, y las mayúsculas cuentan.
+    let same = |before: &str| Change::Update {
+        key: key.clone(),
+        before: vec![(6, Value::Text(before.into()))],
+        after: vec![(6, NewValue::Text("añB".into()))],
+    };
+    for (before, rows) in [("añB", 1), ("añb", 0)] {
+        let text = statement(sql, &table, &same(before)).unwrap();
+        assert_eq!(one(s, &text).await.affected, Some(rows), "{text}");
+    }
+    let row = &one(s, select).await.rows[0];
+    assert_eq!(row[1], Value::UInt(7));
+    assert_eq!(row[5], Value::Text(r"a\'b".into()));
+    assert_eq!(row[8], Value::Bytes(vec![1]));
+    assert_eq!((&row[10], &row[13]), (&Value::Null, &Value::UInt(6)));
+
+    let before = row.iter().cloned().enumerate().collect();
+    let delete = statement(sql, &table, &Change::Delete { key, before }).unwrap();
+    assert_eq!(one(s, &delete).await.affected, Some(1), "{delete}");
+    one(s, "drop database dbv_editar").await;
+}
+
+#[tokio::test]
+#[ignore = "necesita MySQL"]
+async fn only_tables_with_a_safe_key_can_be_edited() {
+    let mut session = open().await;
+    let s = &mut *session;
+    for text in [
+        "drop database if exists dbv_claves",
+        "create database dbv_claves",
+        "create table dbv_claves.t (a int unique, b int not null, c int not null,
+            unique z (c, b), unique y ((b + 1)))",
+        "create table dbv_claves.isam (id int primary key) engine = myisam",
+        "create view dbv_claves.v as select x.c, y.b from dbv_claves.t x, dbv_claves.t y",
+    ] {
+        one(s, text).await;
+    }
+    let path = |name: &str| ["dbv_claves".to_owned(), name.to_owned()];
+    assert_eq!(s.table(&path("t")).await.unwrap().keys, [[2, 1]]);
+    for name in ["isam", "v", "nada"] {
+        let error = s.table(&path(name)).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+    }
+    let output = one(
+        s,
+        "select a + 1, (select max(b) from dbv_claves.t) from dbv_claves.t",
+    )
+    .await;
+    assert!(output.columns.iter().all(|column| column.origin.is_none()));
+    // Así se sabe que una vista no es la tabla que hay debajo.
+    let output = one(s, "select * from dbv_claves.v").await;
+    let origin = output.columns[0].origin.as_ref().unwrap();
+    assert_eq!(origin.table, path("v"));
+    let output = one(
+        s,
+        "select a, (select b from dbv_claves.t x limit 1) from dbv_claves.t",
+    )
+    .await;
+    assert!(output.columns[1].origin.is_none());
+    one(s, "drop database dbv_claves").await;
 }
