@@ -14,5 +14,6 @@ mod panes;
 mod preview;
 pub mod query;
 pub mod shell;
+pub mod style;
 pub mod themes;
 pub mod workbench;

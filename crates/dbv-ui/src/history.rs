@@ -14,9 +14,10 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window,
+    assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -24,6 +25,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, uniform_list,
 };
+
+use crate::style::{self, Tone};
 
 /// Principio de la consulta que cabe en una fila.
 const MAX_CHARS: usize = 300;
@@ -116,13 +119,18 @@ impl HistoryView {
                     Some((Ending::Failed, _)) => ("falló".into(), true),
                     Some((Ending::Cancelled, _)) => ("cancelada".into(), false),
                 };
+                let tone = match &past.ending {
+                    Some((Ending::Done, _)) => Tone::Success,
+                    Some((Ending::Failed, _)) => Tone::Danger,
+                    _ => Tone::Quiet,
+                };
                 let row = div()
                     .id(("past", index))
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(format!("{text}, {when}, {ending}")))
                     .test_support()
                     .w_full()
-                    .h(px(30.))
+                    .h(px(28.))
                     .px_3()
                     .flex()
                     .items_center()
@@ -135,6 +143,7 @@ impl HistoryView {
                             cx.emit(Chosen(past.text.clone()));
                         }
                     }))
+                    .child(style::dot(tone, cx))
                     .child(
                         div()
                             .flex_1()
@@ -162,9 +171,11 @@ impl HistoryView {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let bar = div().flex().items_center().gap_2().p_2();
+        let bar = style::bar(cx);
+        let muted = cx.theme().muted_foreground;
         if self.clearing {
             return bar
+                .text_sm()
                 .child("¿Borrar todo el historial de esta conexión?")
                 .child(
                     Button::new("confirm-clear")
@@ -188,12 +199,14 @@ impl HistoryView {
                 .id("search")
                 .aria_label("Buscar en el historial")
                 .small()
+                .prefix(Icon::new(IconName::Search).xsmall().text_color(muted))
                 .cleanable(true),
         )
         .child(
             Button::new("clear-history")
                 .ghost()
                 .small()
+                .icon(IconName::Trash)
                 .label("Borrar todo")
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.clearing = true;
@@ -263,6 +276,7 @@ impl Render for HistoryView {
                         .aria_label(text.clone())
                         .test_support()
                         .px_3()
+                        .py_2()
                         .text_sm()
                         .text_color(color)
                         .child(text),

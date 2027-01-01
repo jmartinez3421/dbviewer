@@ -8,7 +8,7 @@ use dbv_app::{
 };
 use dbv_core::connector::{DbResult, KeyKind, ObjectKind};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     assets::IconName,
@@ -24,8 +24,13 @@ use gpui_kit::{
     px, relative, uniform_list,
 };
 
-const ROW_HEIGHT: f32 = 26.;
+use crate::style;
+
+const ROW_HEIGHT: f32 = 24.;
 const INDENT: f32 = 14.;
+
+/// Grupo de una fila, para enseñar sus botones al pasar el ratón.
+const ROW: &str = "node";
 
 /// Lo que se pide desde el árbol.
 pub enum ExplorerEvent {
@@ -117,6 +122,7 @@ impl ExplorerView {
         let (muted, danger, hover) = (theme.muted_foreground, theme.danger, theme.list_hover);
         let line = div()
             .id(("node", index))
+            .group(ROW)
             .role(Role::TreeItem)
             .aria_level(row.depth + 1)
             .test_support()
@@ -147,13 +153,13 @@ impl ExplorerView {
                         view.click(&path, kind, event.click_count(), cx);
                     }))
                     .child(Icon::new(arrow).xsmall().text_color(muted))
-                    .child(Icon::new(icon(kind)).xsmall().text_color(muted))
+                    .child(Icon::new(icon(kind)).xsmall().text_color(color(kind, cx)))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .when(
                         matches!(kind, ObjectKind::Table | ObjectKind::View),
                         |line| {
                             line.child(
-                                Button::new(("definition", index))
+                                hidden(Button::new(("definition", index)))
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Code)
@@ -167,7 +173,7 @@ impl ExplorerView {
                     )
                     .when(!kind.is_container(), |line| {
                         line.child(
-                            Button::new(("data", index))
+                            hidden(Button::new(("data", index)))
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Table2)
@@ -186,6 +192,7 @@ impl ExplorerView {
                 .child(
                     div()
                         .truncate()
+                        .text_xs()
                         .text_color(muted)
                         .child(native_type.clone()),
                 )
@@ -199,10 +206,11 @@ impl ExplorerView {
                 let text = SharedString::from(text);
                 line.aria_label(text.clone())
                     .child(
-                        div()
-                            .w(px(14.))
-                            .flex_shrink_0()
-                            .child(Icon::new(key_icon(*kind)).xsmall().text_color(muted)),
+                        div().w(px(14.)).flex_shrink_0().child(
+                            Icon::new(key_icon(*kind))
+                                .xsmall()
+                                .text_color(key_color(*kind, cx)),
+                        ),
                     )
                     .child(
                         div()
@@ -243,6 +251,15 @@ impl ExplorerView {
     }
 }
 
+/// Un botón que solo se ve con el ratón en su fila. Sigue estando: se puede pulsar y
+/// lo encuentra un lector de pantalla.
+fn hidden(button: Button) -> Button {
+    button
+        // Con un cero exacto no se dibuja y nada lo encuentra.
+        .opacity(0.01)
+        .group_hover(ROW, |button| button.opacity(1.))
+}
+
 fn describe(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Catalog => "base de datos",
@@ -270,6 +287,23 @@ fn key_icon(kind: KeyKind) -> IconName {
     }
 }
 
+fn key_color(kind: KeyKind, cx: &App) -> Hsla {
+    match kind {
+        KeyKind::Primary | KeyKind::Unique => cx.theme().yellow,
+        KeyKind::Foreign => cx.theme().cyan,
+        KeyKind::Index => cx.theme().muted_foreground,
+    }
+}
+
+/// El mismo color que tiene en el editor.
+fn color(kind: ObjectKind, cx: &App) -> Hsla {
+    match kind {
+        ObjectKind::Catalog | ObjectKind::Schema => cx.theme().muted_foreground,
+        ObjectKind::Table | ObjectKind::Collection => cx.theme().blue,
+        ObjectKind::View => cx.theme().cyan,
+    }
+}
+
 fn icon(kind: ObjectKind) -> IconName {
     match kind {
         ObjectKind::Catalog => IconName::Database,
@@ -288,17 +322,15 @@ impl Render for ExplorerView {
             .size_full()
             .flex()
             .flex_col()
+            .bg(cx.theme().sidebar)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_2()
+                style::bar(cx)
                     .child(
                         Input::new(&self.filter)
                             .id("filter")
                             .aria_label("Filtrar objetos")
                             .small()
+                            .prefix(Icon::new(IconName::Search).xsmall().text_color(muted))
                             .cleanable(true),
                     )
                     .child(
@@ -312,7 +344,7 @@ impl Render for ExplorerView {
             )
             .when(filtered && self.rows.is_empty(), |panel| {
                 let text = "Nada coincide con el filtro.";
-                panel.child(div().px_3().text_sm().text_color(muted).child(text))
+                panel.child(div().px_3().pt_2().text_sm().text_color(muted).child(text))
             })
             .child(
                 uniform_list(
@@ -320,6 +352,7 @@ impl Render for ExplorerView {
                     self.rows.len(),
                     cx.processor(|view, range, _, cx| view.render_rows(range, cx)),
                 )
+                .pt_1()
                 .flex_1(),
             )
     }

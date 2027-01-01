@@ -9,13 +9,14 @@ use dbv_app::{
 };
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    actions,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         resizable::{h_resizable, resizable_panel},
     },
@@ -29,6 +30,7 @@ use crate::{
     history::{Chosen, HistoryView},
     panes::Pane,
     query::{EditorEvent, QueryView},
+    style::{self, Tone},
     themes,
 };
 
@@ -440,15 +442,11 @@ impl Workbench {
                 let snapshot = query.tab().snapshot();
                 !snapshot.in_transaction() || snapshot.can_end(End::Commit)
             });
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .pb_2()
-                .child(div().min_w_0().child(question))
+            style::notice("closing", Tone::Warning, question, cx)
+                .child(div().flex_1())
                 .children(commits.then(|| {
                     Button::new("commit-leave")
+                        .small()
                         .label("Confirmar y cerrar")
                         .disabled(!can_commit)
                         .on_click(cx.listener(move |bench, _, window, cx| {
@@ -457,6 +455,7 @@ impl Workbench {
                 }))
                 .child(
                     Button::new("leave")
+                        .small()
                         .danger()
                         .label(leave)
                         .on_click(cx.listener(move |bench, _, window, cx| {
@@ -465,6 +464,7 @@ impl Workbench {
                 )
                 .child(
                     Button::new("stay")
+                        .small()
                         .label("Seguir aquí")
                         .on_click(cx.listener(|bench, _, _, cx| {
                             bench.closing = None;
@@ -472,39 +472,49 @@ impl Workbench {
                         })),
                 )
         });
-        let bar = div()
+        let production = self.source.is_production();
+        let danger = cx.theme().danger;
+        let connection = div()
             .flex()
+            .min_w_0()
             .items_center()
-            .gap_3()
-            .p_2()
+            .gap_1()
             .child(
                 Button::new("back")
                     .ghost()
-                    .label("‹ Conexiones")
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .label("Conexiones")
                     .on_click(cx.listener(|bench, _, window, cx| {
                         bench.close(Closing::Everything(Left::Connection), false, window, cx);
                     })),
             )
-            .child(self.name.clone())
-            .children(
-                self.source
-                    .is_production()
-                    .then(|| production("production", cx)),
+            .child(style::divider(cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .px_1()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.name.clone()),
             )
-            .child(div().flex_1())
-            .child(themes::picker());
-        let danger = cx.theme().danger;
-        div()
-            .when(self.source.is_production(), |bar| {
-                bar.border_t_4().border_color(danger)
+            .children(production.then(|| self::production("production", cx)));
+        let bar = style::title_bar(cx)
+            .when(production, |bar| {
+                bar.border_b_2()
+                    .border_color(danger)
+                    .bg(cx.theme().title_bar.blend(danger.opacity(0.12)))
             })
-            .child(bar)
-            .children(warning)
+            .child(connection)
+            .child(themes::picker(cx));
+        div().child(bar).children(warning)
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (border, muted, selected) = (theme.border, theme.muted_foreground, theme.tab_active);
+        let (accent, hover) = (theme.primary, theme.list_hover);
         div()
             .id("tabs")
             .role(Role::TabList)
@@ -512,8 +522,11 @@ impl Workbench {
             .flex_shrink_0()
             .items_center()
             .overflow_x_scroll()
+            .h(px(style::BAR_HEIGHT))
+            .pr_2()
             .border_b_1()
             .border_color(border)
+            .bg(theme.tab_bar)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let active = index == self.active && self.history.is_none();
                 div()
@@ -525,17 +538,23 @@ impl Workbench {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .h_full()
                     .max_w(px(220.))
                     .pl_3()
-                    .pr_1()
-                    .py_1()
+                    .pr_1p5()
                     .border_r_1()
                     .border_color(border)
                     .text_sm()
                     .cursor_pointer()
-                    .when(active, |tab| tab.bg(selected))
-                    .when(!active, |tab| tab.text_color(muted))
+                    .relative()
+                    .when(active, |tab| {
+                        let line = div().absolute().bottom_0().left_0().right_0();
+                        tab.bg(selected).child(line.h(px(2.)).bg(accent))
+                    })
+                    .when(!active, |tab| {
+                        tab.text_color(muted).hover(|tab| tab.bg(hover))
+                    })
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
                         bench.history = None;
@@ -543,6 +562,11 @@ impl Workbench {
                         bench.failure = None;
                         cx.notify();
                     }))
+                    .child(
+                        Icon::new(IconName::SquareTerminal)
+                            .xsmall()
+                            .text_color(if active { accent } else { muted }),
+                    )
                     .child(div().min_w_0().truncate().child(tab.title.clone()))
                     .child(
                         Button::new(("close-tab", index))
@@ -579,6 +603,7 @@ impl Workbench {
                 Button::new("history")
                     .ghost()
                     .small()
+                    .icon(IconName::ScrollText)
                     .label("Historial")
                     .selected(self.history.is_some())
                     .on_click(cx.listener(|bench, _, window, cx| {
@@ -590,25 +615,11 @@ impl Workbench {
 
 /// Marca de una conexión de producción.
 pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyElement {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .role(Role::Status)
-        .aria_label("Producción")
-        .test_support()
-        .flex_shrink_0()
-        .px_2()
-        .rounded_md()
-        .text_sm()
-        .bg(theme.danger)
-        .text_color(theme.danger_foreground)
-        .child("Producción")
-        .into_any_element()
+    style::badge(id, Tone::Danger, "Producción", cx)
 }
 
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
         let content = match &self.history {
             Some((history, _)) => Some(history.clone().into_any_element()),
             None => {
@@ -624,18 +635,11 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .child(self.render_bar(cx))
-            .children(self.failure.clone().map(|failure| {
-                div()
-                    .id("failure")
-                    .role(Role::Status)
-                    .aria_label(failure.clone())
-                    .test_support()
-                    .px_3()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(danger)
-                    .child(failure)
-            }))
+            .children(
+                self.failure
+                    .clone()
+                    .map(|failure| style::notice("failure", Tone::Danger, failure, cx)),
+            )
             .child(
                 div().flex_1().min_h_0().child(
                     EXPLORER

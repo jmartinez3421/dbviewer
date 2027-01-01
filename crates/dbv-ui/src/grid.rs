@@ -15,8 +15,8 @@ use dbv_core::{
     value::LogicalType,
 };
 use gpui_kit::{
-    App, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, Styled as _, Window,
+    App, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Stateful, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         input::{Input, InputState},
@@ -363,6 +363,8 @@ impl TableDelegate for Grid {
         };
         let shown = Column::new(index.to_string(), name)
             .width(px(160.))
+            // Cada celda pone su margen, para que su color la llene entera.
+            .p_0()
             .sort(sort);
         match column.map(|column| column.logical_type) {
             Some(LogicalType::Integer | LogicalType::Decimal | LogicalType::Float) => {
@@ -370,6 +372,27 @@ impl TableDelegate for Grid {
             }
             _ => shown,
         }
+    }
+
+    fn render_th(
+        &mut self,
+        index: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .px_2()
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.column(index, cx).name),
+            )
     }
 
     fn render_tr(
@@ -414,9 +437,15 @@ impl TableDelegate for Grid {
         let written = id.is_some_and(|row| self.written(row, column).is_some());
         let theme = cx.theme();
         div()
+            .size_full()
+            .px_2()
+            .py_1()
             .truncate()
             .when(written, |cell| cell.bg(theme.warning.opacity(0.3)))
-            .when(!real, |cell| cell.text_color(theme.muted_foreground))
+            .when(!real, |cell| {
+                cell.italic()
+                    .text_color(theme.muted_foreground.opacity(0.8))
+            })
             .child(text)
     }
 
