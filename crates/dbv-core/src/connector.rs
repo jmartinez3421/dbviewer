@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, fmt, path::PathBuf, pin::Pin, sync::Arc, time::
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    capabilities::Capabilities,
+    capabilities::{Capabilities, Syntax},
     error::DbError,
     page::Page,
     value::{Column, LogicalType},
@@ -31,6 +31,9 @@ pub type DbResult<T> = Result<T, DbError>;
 pub trait Connector: Send + Sync {
     /// Identificador estable, como `postgres`.
     fn id(&self) -> &'static str;
+
+    /// Cómo se escriben sus scripts.
+    fn syntax(&self) -> Syntax;
 
     /// Consulta que lee todas las filas de un objeto, dado por su ruta completa.
     fn preview(&self, object: &[String]) -> String;

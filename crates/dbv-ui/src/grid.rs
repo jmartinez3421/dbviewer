@@ -20,6 +20,8 @@ use gpui_kit::{
 
 pub struct Grid {
     tab: Rc<Tab>,
+    /// Posición del resultado que se muestra.
+    index: usize,
     result: Option<Arc<ResultSet>>,
     rows: usize,
 }
@@ -28,6 +30,7 @@ impl Grid {
     pub fn new(tab: Rc<Tab>) -> Self {
         Self {
             tab,
+            index: 0,
             result: None,
             rows: 0,
         }
@@ -37,9 +40,10 @@ impl Grid {
         self.rows
     }
 
-    /// Adopta el primer resultado. Devuelve `true` si es otro distinto.
-    pub fn sync(&mut self, snapshot: &Snapshot, visible: Range<usize>) -> bool {
-        let result = snapshot.results.first();
+    /// Adopta el resultado `index`. Devuelve `true` si es otro distinto.
+    pub fn sync(&mut self, snapshot: &Snapshot, index: usize, visible: Range<usize>) -> bool {
+        let result = snapshot.results.get(index);
+        self.index = index;
         let same = match (&self.result, result) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
@@ -52,7 +56,7 @@ impl Grid {
             self.rows = window.total_rows as usize;
             // Lo visible puede haber pasado a disco mientras llegaban más filas.
             if same && !window.missing.is_empty() {
-                self.tab.show(0, rows(&visible));
+                self.tab.show(self.index, rows(&visible));
             }
         }
         !same
@@ -126,7 +130,7 @@ impl TableDelegate for Grid {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) {
-        self.tab.show(0, rows(&visible));
+        self.tab.show(self.index, rows(&visible));
     }
 
     fn render_empty(

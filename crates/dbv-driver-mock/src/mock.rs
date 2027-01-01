@@ -4,7 +4,7 @@ use std::{
 };
 
 use dbv_core::{
-    capabilities::{Cancellation, Capabilities, Level, Transactions},
+    capabilities::{Cancellation, Capabilities, Level, Syntax, Transactions},
     connector::{
         BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Cursor, DbResult, Demand,
         ExecutionId, Field, Key, KeyKind, Listing, Object, ObjectKind, Request, ResultStream,
@@ -106,6 +106,10 @@ impl MockConnector {
 impl Connector for MockConnector {
     fn id(&self) -> &'static str {
         "mock"
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::default()
     }
 
     fn preview(&self, _: &[String]) -> String {

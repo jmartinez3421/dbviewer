@@ -11,6 +11,7 @@ use std::{
 };
 
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request, Session,
         SessionState, StreamEvent, Target,
@@ -78,12 +79,15 @@ pub struct Snapshot {
     pub phase: Phase,
     pub results: Vec<Arc<ResultSet>>,
     pub notices: Vec<String>,
+    /// Sentencia en curso o, al terminar, la última que se ejecutó. Empieza en cero.
+    pub statement: usize,
     /// `None` si nunca se llegó a conectar.
     pub session: Option<SessionState>,
 }
 
 /// Al descartarla se abandona la consulta y se cierra la sesión.
 pub struct Tab {
+    syntax: Syntax,
     jobs: mpsc::UnboundedSender<Job>,
     current: Mutex<Run>,
     visible: watch::Sender<Visible>,
@@ -107,7 +111,7 @@ struct Run {
 
 struct Job {
     run: Run,
-    text: String,
+    statements: Vec<String>,
 }
 
 impl Tab {
@@ -130,10 +134,12 @@ impl Tab {
             phase: Phase::Idle,
             results: Vec::new(),
             notices: Vec::new(),
+            statement: 0,
             session: None,
         });
         let visible = watch::Sender::new(Visible::default());
         runtime.spawn(bring_visible(visible.subscribe(), snapshot.clone()));
+        let syntax = connector.syntax();
         let worker = Worker {
             connector,
             target,
@@ -144,6 +150,7 @@ impl Tab {
         };
         runtime.spawn(worker.work(queue));
         Self {
+            syntax,
             jobs,
             current: Mutex::new(run),
             visible,
@@ -151,9 +158,21 @@ impl Tab {
         }
     }
 
+    /// Cómo se escriben los scripts de este motor.
+    pub fn syntax(&self) -> &Syntax {
+        &self.syntax
+    }
+
     /// Ejecuta una sentencia y descarta los resultados anteriores. Devuelve
     /// `false`, sin hacer nada, si hay otra en marcha.
     pub fn run(&self, text: &str) -> bool {
+        self.run_script(vec![text.to_owned()])
+    }
+
+    /// Ejecuta varias sentencias en orden y se detiene en la primera que falla. Los
+    /// resultados se leen enteros antes de seguir, salvo el de la última, que se lee
+    /// a medida que se muestra.
+    pub fn run_script(&self, statements: Vec<String>) -> bool {
         let mut current = self.current();
         let previous = self.snapshot();
         if !previous.phase.is_runnable() {
@@ -176,11 +195,12 @@ impl Tab {
             },
             results: Vec::new(),
             notices: Vec::new(),
+            statement: 0,
             session: previous.session,
         });
         let job = Job {
             run: current.clone(),
-            text: text.to_owned(),
+            statements,
         };
         self.jobs.send(job).is_ok()
     }
@@ -358,8 +378,43 @@ impl Worker {
     }
 
     async fn read(&self, session: &mut dyn Session, job: &Job) -> Outcome {
+        let mut results = 0;
+        let (mut total, mut elapsed) = (None, Duration::ZERO);
+        for (index, text) in job.statements.iter().enumerate() {
+            // Una cancelación pudo llegar tarde para la sentencia anterior.
+            if job.run.cancel.is_cancelled() {
+                return Outcome::Cancelled;
+            }
+            self.update(&job.run, |snapshot| snapshot.statement = index);
+            let last = index + 1 == job.statements.len();
+            match self
+                .read_statement(session, job, text, &mut results, last)
+                .await
+            {
+                Outcome::Done { affected, duration } => {
+                    total = affected.map(|n| n + total.unwrap_or(0)).or(total);
+                    elapsed += duration;
+                }
+                outcome => return outcome,
+            }
+        }
+        Outcome::Done {
+            affected: total,
+            duration: elapsed,
+        }
+    }
+
+    async fn read_statement(
+        &self,
+        session: &mut dyn Session,
+        job: &Job,
+        text: &str,
+        results: &mut usize,
+        last: bool,
+    ) -> Outcome {
         let mut current: Option<Arc<ResultSet>> = None;
-        let outcome = self.receive(session, job, &mut current).await;
+        let receiving = self.receive(session, &job.run, text, results, &mut current, last);
+        let outcome = receiving.await;
         if let Some(set) = current {
             set.set_status(match &outcome {
                 Outcome::Done { .. } => Status::Complete,
@@ -371,31 +426,33 @@ impl Worker {
         outcome
     }
 
-    /// Lee todo lo que se vaya pidiendo. Al salir, `current` es el resultado que
-    /// quedó a medias, si lo hay.
+    /// Lee todo o, si es la última sentencia, lo que se vaya pidiendo. Al salir,
+    /// `current` es el resultado que quedó a medias, si lo hay.
     async fn receive(
         &self,
         session: &mut dyn Session,
-        job: &Job,
+        run: &Run,
+        text: &str,
+        results: &mut usize,
         current: &mut Option<Arc<ResultSet>>,
+        last: bool,
     ) -> Outcome {
         let request = Request {
-            execution: job.run.execution,
-            text: job.text.clone(),
+            execution: run.execution,
+            text: text.to_owned(),
         };
         let mut stream = match session.execute(request).await {
             Ok(stream) => stream,
             Err(error) => return failure(error),
         };
         let mut done = None;
-        let mut results = 0;
         loop {
             match stream.next(Demand::default()).await {
                 Ok(StreamEvent::SetStart { columns }) => {
                     let set = self.store.create(columns);
                     *current = Some(set.clone());
-                    results += 1;
-                    self.update(&job.run, |snapshot| snapshot.results.push(set));
+                    *results += 1;
+                    self.update(run, |snapshot| snapshot.results.push(set));
                 }
                 Ok(StreamEvent::Page(page)) => {
                     let Some(set) = current.clone() else {
@@ -405,16 +462,17 @@ impl Worker {
                     if let Err(error) = append(set.clone(), page).await {
                         return Outcome::Stopped(error.to_string());
                     }
-                    self.update(&job.run, |_| ());
-                    self.wait_for_demand(&job.run, &set, results - 1, rows)
-                        .await;
+                    self.update(run, |_| ());
+                    if last {
+                        self.wait_for_demand(run, &set, *results - 1, rows).await;
+                    }
                 }
                 Ok(StreamEvent::SetEnd { .. }) => {
                     if let Some(set) = current.take() {
                         set.set_status(Status::Complete);
                     }
                 }
-                Ok(StreamEvent::Notice(notice)) => self.update(&job.run, |snapshot| {
+                Ok(StreamEvent::Notice(notice)) => self.update(run, |snapshot| {
                     add_notice(snapshot, notice);
                 }),
                 Ok(StreamEvent::Done { affected, duration }) => {

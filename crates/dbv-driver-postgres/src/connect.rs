@@ -1,6 +1,7 @@
 use std::io;
 
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
@@ -27,6 +28,10 @@ pub struct PostgresConnector;
 impl Connector for PostgresConnector {
     fn id(&self) -> &'static str {
         "postgres"
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::POSTGRES
     }
 
     fn preview(&self, object: &[String]) -> String {

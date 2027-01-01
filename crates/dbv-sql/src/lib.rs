@@ -1,2 +1,3 @@
 //! Análisis, división, autocompletado y formateo de SQL.
-use dbv_core as _;
+
+pub mod split;
