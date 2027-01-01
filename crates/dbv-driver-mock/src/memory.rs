@@ -1,7 +1,7 @@
 //! Conexiones y secretos en memoria, para probar sin disco ni llavero.
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +10,7 @@ use std::{
 
 use dbv_core::{
     connector::Secret,
-    profile::{Profile, ProfileId, ProfileStore, SecretStore, StorageError},
+    profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -42,7 +42,7 @@ impl ProfileStore for MemoryProfiles {
 
 #[derive(Default)]
 pub struct MemorySecrets {
-    secrets: Mutex<BTreeMap<String, Secret>>,
+    secrets: Mutex<HashMap<(ProfileId, SecretKind), Secret>>,
     locked: AtomicBool,
 }
 
@@ -69,20 +69,20 @@ impl MemorySecrets {
 }
 
 impl SecretStore for MemorySecrets {
-    fn get(&self, id: &ProfileId) -> Result<Option<Secret>, StorageError> {
+    fn get(&self, id: &ProfileId, kind: SecretKind) -> Result<Option<Secret>, StorageError> {
         self.check()?;
-        Ok(lock(&self.secrets).get(&id.0).cloned())
+        Ok(lock(&self.secrets).get(&(id.clone(), kind)).cloned())
     }
 
-    fn set(&self, id: &ProfileId, secret: &Secret) -> Result<(), StorageError> {
+    fn set(&self, id: &ProfileId, kind: SecretKind, secret: &Secret) -> Result<(), StorageError> {
         self.check()?;
-        lock(&self.secrets).insert(id.0.clone(), secret.clone());
+        lock(&self.secrets).insert((id.clone(), kind), secret.clone());
         Ok(())
     }
 
-    fn delete(&self, id: &ProfileId) -> Result<(), StorageError> {
+    fn delete(&self, id: &ProfileId, kind: SecretKind) -> Result<(), StorageError> {
         self.check()?;
-        lock(&self.secrets).remove(&id.0);
+        lock(&self.secrets).remove(&(id.clone(), kind));
         Ok(())
     }
 }

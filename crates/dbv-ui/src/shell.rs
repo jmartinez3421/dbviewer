@@ -1,9 +1,9 @@
 //! Ventana principal: la lista de conexiones y lo que se abre desde ella.
 
-use dbv_app::connections::{Connections, Opened, Source};
+use dbv_app::connections::{Connections, Opened, Passwords, Source};
 use dbv_core::{
     connector::Secret,
-    profile::{Profile, StorageError},
+    profile::{Profile, SecretKind, StorageError},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -13,7 +13,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    form::{ConnectionForm, FormEvent},
+    form::{ConnectionForm, FormEvent, field},
     workbench::{Left, Workbench},
 };
 
@@ -33,9 +33,11 @@ enum Screen {
     },
     Password {
         profile: Box<Profile>,
-        input: Entity<InputState>,
+        password: Entity<InputState>,
+        /// Del servidor SSH o de su clave, si hace falta.
+        tunnel: Option<Entity<InputState>>,
         reason: Option<String>,
-        _events: Subscription,
+        _events: Vec<Subscription>,
     },
     Workbench {
         workbench: Entity<Workbench>,
@@ -122,12 +124,12 @@ impl Shell {
     fn open(
         &mut self,
         profile: Profile,
-        password: Option<Secret>,
+        passwords: Passwords,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.notice = None;
-        let opened = self.connections.open(profile.clone(), password);
+        let opened = self.connections.open(profile.clone(), passwords);
         self.working = Some(cx.spawn_in(window, async move |shell, cx| {
             let opened = opened.await;
             let _ = shell.update_in(cx, |shell, window, cx| {
@@ -174,25 +176,44 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
-        input.update(cx, |input, cx| input.focus(window, cx));
-        let events = cx.subscribe_in(&input, window, |shell, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                shell.submit_password(window, cx);
-            }
-        });
+        let mut events = Vec::new();
+        let mut input = || {
+            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+            events.push(
+                cx.subscribe_in(&input, window, |shell, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        shell.submit_password(window, cx);
+                    }
+                }),
+            );
+            input
+        };
+        let password = input();
+        let tunnel = profile.needs().contains(&SecretKind::Tunnel).then(input);
+        password.update(cx, |input, cx| input.focus(window, cx));
         self.screen = Screen::Password {
             profile: Box::new(profile),
-            input,
+            password,
+            tunnel,
             reason,
             _events: events,
         };
     }
 
     fn submit_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Screen::Password { profile, input, .. } = &self.screen {
-            let password = Secret::new(input.read(cx).value().to_string());
-            self.open(Profile::clone(profile), Some(password), window, cx);
+        if let Screen::Password {
+            profile,
+            password,
+            tunnel,
+            ..
+        } = &self.screen
+        {
+            let read = |input: &Entity<InputState>| Secret::new(input.read(cx).value().to_string());
+            let passwords = Passwords {
+                database: Some(read(password)),
+                tunnel: tunnel.as_ref().map(read),
+            };
+            self.open(Profile::clone(profile), passwords, window, cx);
         }
     }
 
@@ -232,6 +253,10 @@ impl Shell {
                     database => {
                         format!("{}@{}:{}/{database}", target.user, target.host, target.port)
                     }
+                };
+                let address = match &target.tunnel {
+                    Some(tunnel) => format!("{address} por {}", tunnel.host),
+                    None => address,
                 };
                 let name = SharedString::from(profile.name.clone());
                 let label = SharedString::from(format!("{name}, {address}"));
@@ -287,7 +312,7 @@ impl Shell {
                 Button::new(("open", index))
                     .label("Abrir")
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.open(opened.clone(), None, window, cx);
+                        shell.open(opened.clone(), Passwords::default(), window, cx);
                     })),
             )
             .child(
@@ -318,7 +343,8 @@ impl Render for Shell {
             Screen::Form { form, .. } => form.clone().into_any_element(),
             Screen::Password {
                 profile,
-                input,
+                password,
+                tunnel,
                 reason,
                 ..
             } => {
@@ -334,12 +360,11 @@ impl Render for Shell {
                     .gap_4()
                     .child(div().text_xl().child(title))
                     .children(reason.clone().map(|reason| div().text_sm().child(reason)))
-                    .child(
-                        Input::new(input)
-                            .id("password")
-                            .aria_label("Contraseña")
-                            .mask_toggle(),
-                    )
+                    .child(field("password", "Contraseña", password))
+                    .children(tunnel.as_ref().map(|input| {
+                        let label = "Contraseña de SSH (vacía si la clave no tiene)";
+                        field("ssh-secret", label, input)
+                    }))
                     .child(
                         div()
                             .flex()

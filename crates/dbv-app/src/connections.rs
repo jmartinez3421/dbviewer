@@ -11,7 +11,9 @@ use dbv_core::{
         TestReport,
     },
     error::{DbError, ErrorKind},
-    profile::{PasswordMode, Profile, ProfileId, ProfileStore, SecretStore, StorageError},
+    profile::{
+        PasswordMode, Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError,
+    },
     results::ResultStore,
 };
 use tokio::{runtime::Handle, time::timeout};
@@ -30,9 +32,38 @@ pub struct Connections {
     results: Arc<ResultStore>,
 }
 
+/// Secretos escritos por el usuario. `None` es que no escribió ese.
+#[derive(Debug, Clone, Default)]
+pub struct Passwords {
+    pub database: Option<Secret>,
+    pub tunnel: Option<Secret>,
+}
+
+impl Passwords {
+    fn get(&self, kind: SecretKind) -> Option<&Secret> {
+        match kind {
+            SecretKind::Database => self.database.as_ref(),
+            SecretKind::Tunnel => self.tunnel.as_ref(),
+        }
+    }
+
+    /// Busca con `missing` los que no se escribieron.
+    fn complete<E>(
+        self,
+        missing: impl Fn(SecretKind) -> Result<Secret, E>,
+    ) -> Result<Credentials, E> {
+        let or = |secret: Option<Secret>, kind| secret.map_or_else(|| missing(kind), Ok);
+        Ok(Credentials {
+            password: or(self.database, SecretKind::Database)?,
+            tunnel: or(self.tunnel, SecretKind::Tunnel)?,
+        })
+    }
+}
+
 pub enum Opened {
     Ready(Box<Source>),
-    /// Hay que pedirla. Si debía estar guardada, explica por qué no se pudo usar.
+    /// Hay que pedir los secretos. Si debían estar guardados, explica por qué no se
+    /// pudieron usar.
     NeedsPassword(Option<String>),
 }
 
@@ -100,30 +131,27 @@ impl Connections {
         self.blocking(|this| this.profiles.list())
     }
 
-    /// Guarda la conexión y su contraseña. `None` conserva la que hubiera.
+    /// Guarda la conexión y sus secretos. Los que falten conservan el valor que
+    /// hubiera.
     pub fn save(
         &self,
         profile: Profile,
-        password: Option<Secret>,
+        passwords: Passwords,
     ) -> BoxFuture<'static, Result<(), StorageError>> {
         self.blocking(move |this| {
             let id = &profile.id;
             let previous = this.previous(id)?;
-            let keep = profile.password == PasswordMode::Saved;
-            if let Some(password) = password.filter(|_| keep) {
-                this.secrets.set(id, &password)?;
-            }
-            if let Err(error) = this.profiles.save(&profile) {
+            let result = this.save_secrets(&profile, &passwords);
+            if let Err(error) = result.and_then(|()| this.profiles.save(&profile)) {
                 if previous.is_none() {
                     // Que no quede un secreto sin conexión. Ya hay un error que contar.
-                    let _ = this.secrets.delete(id);
+                    let _ = this.forget(id, profile.saved());
                 }
                 return Err(error);
             }
-            match previous {
-                Some(previous) if !keep => this.forget_secret(&previous),
-                _ => Ok(()),
-            }
+            let saved = previous.as_ref().map_or(&[][..], Profile::saved);
+            let unused = saved.iter().filter(|kind| !profile.saved().contains(kind));
+            this.forget(id, unused)
         })
     }
 
@@ -131,26 +159,29 @@ impl Connections {
         self.blocking(move |this| {
             let previous = this.previous(&id)?;
             this.profiles.delete(&id)?;
-            previous.map_or(Ok(()), |previous| this.forget_secret(&previous))
+            previous.map_or(Ok(()), |previous| this.forget(&id, previous.saved()))
         })
     }
 
-    /// Prueba una conexión sin guardarla. Sin `password` usa la guardada.
+    /// Prueba una conexión sin guardarla. Los secretos que falten se buscan entre
+    /// los guardados.
     pub fn test(
         &self,
         profile: Profile,
-        password: Option<Secret>,
+        passwords: Passwords,
     ) -> BoxFuture<'static, Result<TestReport, StorageError>> {
         let connector = self.connector(&profile.engine);
-        let saved = password.is_none() && profile.password == PasswordMode::Saved;
         let id = profile.id.clone();
-        let secret = self.blocking(move |this| match saved {
-            true => this.secrets.get(&id),
-            false => Ok(password),
+        let saved = profile.saved();
+        let credentials = self.blocking(move |this| {
+            passwords.complete(|kind| match saved.contains(&kind) {
+                true => Ok(this.secrets.get(&id, kind)?.unwrap_or_default()),
+                false => Ok(Secret::default()),
+            })
         });
         self.spawn(async move {
             let connector = connector?;
-            let credentials = credentials(secret.await?.unwrap_or_default());
+            let credentials = credentials.await?;
             let report = connector.test(&profile.target, &credentials);
             let report = timeout(CONNECT_TIMEOUT, report).await;
             Ok(report.unwrap_or_else(|_| TestReport {
@@ -163,29 +194,34 @@ impl Connections {
     pub fn open(
         &self,
         profile: Profile,
-        password: Option<Secret>,
+        passwords: Passwords,
     ) -> BoxFuture<'static, Result<Opened, StorageError>> {
         self.blocking(move |this| {
             let connector = this.connector(&profile.engine)?;
-            let password = match (password, profile.password) {
-                (Some(password), _) => password,
-                (None, PasswordMode::Ask) => return Ok(Opened::NeedsPassword(None)),
-                (None, PasswordMode::Saved) => match this.secrets.get(&profile.id) {
-                    Ok(Some(password)) => password,
-                    Ok(None) => {
-                        let reason = "La contraseña ya no está en el llavero.";
-                        return Ok(Opened::NeedsPassword(Some(reason.into())));
-                    }
-                    Err(error) => return Ok(Opened::NeedsPassword(Some(error.0))),
-                },
-            };
-            Ok(Opened::Ready(Box::new(Source {
-                runtime: this.runtime.clone(),
-                connector,
-                target: profile.target,
-                credentials: credentials(password),
-                results: this.results.clone(),
-            })))
+            // El error es el motivo para pedirlas.
+            let credentials = passwords.complete(|kind| {
+                if !profile.needs().contains(&kind) {
+                    return Ok(Secret::default());
+                }
+                if profile.password == PasswordMode::Ask {
+                    return Err(None);
+                }
+                match this.secrets.get(&profile.id, kind) {
+                    Ok(Some(secret)) => Ok(secret),
+                    Ok(None) => Err(Some("La contraseña ya no está en el llavero.".into())),
+                    Err(error) => Err(Some(error.0)),
+                }
+            });
+            Ok(match credentials {
+                Err(reason) => Opened::NeedsPassword(reason),
+                Ok(credentials) => Opened::Ready(Box::new(Source {
+                    runtime: this.runtime.clone(),
+                    connector,
+                    target: profile.target,
+                    credentials,
+                    results: this.results.clone(),
+                })),
+            })
         })
     }
 
@@ -201,13 +237,25 @@ impl Connections {
         Ok(profiles.into_iter().find(|profile| profile.id == *id))
     }
 
-    fn forget_secret(&self, previous: &Profile) -> Result<(), StorageError> {
-        if previous.password == PasswordMode::Ask {
-            return Ok(());
+    fn save_secrets(&self, profile: &Profile, passwords: &Passwords) -> Result<(), StorageError> {
+        for kind in profile.saved() {
+            if let Some(secret) = passwords.get(*kind) {
+                self.secrets.set(&profile.id, *kind, secret)?;
+            }
         }
-        self.secrets
-            .delete(&previous.id)
-            .map_err(|error| StorageError(format!("La contraseña sigue en el llavero. {error}")))
+        Ok(())
+    }
+
+    fn forget<'a>(
+        &self,
+        id: &ProfileId,
+        kinds: impl IntoIterator<Item = &'a SecretKind>,
+    ) -> Result<(), StorageError> {
+        kinds.into_iter().try_for_each(|kind| {
+            self.secrets.delete(id, *kind).map_err(|error| {
+                StorageError(format!("La contraseña sigue en el llavero. {error}"))
+            })
+        })
     }
 
     fn blocking<T: Send + 'static>(
@@ -225,13 +273,6 @@ impl Connections {
     ) -> BoxFuture<'static, T> {
         let task = self.runtime.spawn(work);
         Box::pin(async move { task.await.expect("la tarea no se cancela") })
-    }
-}
-
-fn credentials(password: Secret) -> Credentials {
-    Credentials {
-        password,
-        tunnel: Secret::default(),
     }
 }
 
