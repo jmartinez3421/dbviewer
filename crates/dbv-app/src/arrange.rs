@@ -136,7 +136,7 @@ impl Key {
     fn new(value: ValueRef<'_>) -> Self {
         let text = |text: &str| Self::Text(text.to_lowercase(), text.to_owned());
         match value {
-            ValueRef::Null | ValueRef::Other(Value::Null) => Self::Null,
+            ValueRef::Null | ValueRef::Missing | ValueRef::Other(Value::Null) => Self::Null,
             ValueRef::Bool(v) => Self::Bool(v),
             ValueRef::Int(v) => Self::Number(Number::Exact(v.into())),
             ValueRef::UInt(v) => Self::Number(Number::Exact(v.into())),

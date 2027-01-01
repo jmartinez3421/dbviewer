@@ -1848,6 +1848,7 @@ version = "0.0.0"
 dependencies = [
  "dbv-core",
  "dbv-driver-mock",
+ "dbv-mql",
  "dbv-sql",
  "getrandom 0.4.4",
  "serde",

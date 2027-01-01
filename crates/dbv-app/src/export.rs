@@ -212,6 +212,7 @@ impl<W: Write> Writer<W> {
             self.out.write_all(separator)?;
         }
         self.first = false;
+        let mut first = true;
         for column in 0..self.names.len() {
             let Some(Cell::Loaded(value)) = window.get(row, column) else {
                 return Err(io::Error::other("falta una página del resultado"));
@@ -219,7 +220,10 @@ impl<W: Write> Writer<W> {
             if matches!(value, ValueRef::Other(Value::Large { .. })) {
                 self.shortened = true;
             }
-            if column > 0 {
+            if self.format == Format::Json && value == ValueRef::Missing {
+                continue;
+            }
+            if !std::mem::replace(&mut first, false) {
                 self.out.write_all(b",")?;
             }
             match self.format {
@@ -259,7 +263,7 @@ fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// Texto entero de un valor, sin perder precisión. `None` es un nulo.
 pub fn full_text(value: ValueRef<'_>) -> Option<String> {
     Some(match value {
-        ValueRef::Null | ValueRef::Other(Value::Null) => return None,
+        ValueRef::Null | ValueRef::Missing | ValueRef::Other(Value::Null) => return None,
         ValueRef::Bool(v) => v.to_string(),
         ValueRef::Int(v) => v.to_string(),
         ValueRef::UInt(v) => v.to_string(),
@@ -301,7 +305,7 @@ fn text(text: impl AsRef<str>) -> String {
 
 fn json(value: ValueRef<'_>) -> String {
     match value {
-        ValueRef::Null => "null".into(),
+        ValueRef::Null | ValueRef::Missing => "null".into(),
         ValueRef::Bool(v) => v.to_string(),
         ValueRef::Int(v) => v.to_string(),
         ValueRef::UInt(v) => v.to_string(),
@@ -324,7 +328,7 @@ fn decimal(value: &str) -> String {
 
 fn nested(value: &Value) -> String {
     match value {
-        Value::Null => "null".into(),
+        Value::Null | Value::Missing => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::UInt(v) => v.to_string(),

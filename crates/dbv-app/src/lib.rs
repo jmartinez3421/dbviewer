@@ -11,5 +11,6 @@ pub mod explorer;
 pub mod export;
 pub mod history;
 mod journal;
+mod mongo;
 pub mod panes;
 pub mod tab;
