@@ -35,3 +35,44 @@ pub enum Level {
     Catalog,
     Schema,
 }
+
+/// Reglas para leer un script y separar sus sentencias.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Syntax {
+    /// `$$ … $$`, y textos `e'…'` con escapes.
+    pub dollar_quotes: bool,
+    /// Los comentarios `/* … */` pueden contener otros.
+    pub nested_comments: bool,
+    /// `#` empieza un comentario, `--` necesita un espacio detrás y `/*! … */` se ejecuta.
+    pub hash_comments: bool,
+    /// Nombres entre acentos graves.
+    pub backticks: bool,
+    /// La barra inversa escapa dentro de cualquier texto.
+    pub backslash_escapes: bool,
+    /// Los cuerpos `begin … end` se escriben sin comillas.
+    pub compound_bodies: bool,
+    /// La orden `delimiter` cambia el separador.
+    pub delimiter_command: bool,
+}
+
+impl Syntax {
+    pub const POSTGRES: Self = Self {
+        dollar_quotes: true,
+        nested_comments: true,
+        hash_comments: false,
+        backticks: false,
+        backslash_escapes: false,
+        compound_bodies: false,
+        delimiter_command: false,
+    };
+
+    pub const MYSQL: Self = Self {
+        dollar_quotes: false,
+        nested_comments: false,
+        hash_comments: true,
+        backticks: true,
+        backslash_escapes: true,
+        compound_bodies: true,
+        delimiter_command: true,
+    };
+}

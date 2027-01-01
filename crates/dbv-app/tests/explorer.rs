@@ -9,6 +9,7 @@ use std::{
 };
 
 use dbv_app::explorer::{Content, Explorer, Row};
+use dbv_core::capabilities::Syntax;
 use dbv_core::connector::{
     BoxFuture, Connector, Credentials, DbResult, Session, Stage, Target, TestReport,
 };
@@ -25,6 +26,10 @@ struct Counting {
 impl Connector for Counting {
     fn id(&self) -> &'static str {
         self.inner.id()
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::default()
     }
 
     fn preview(&self, object: &[String]) -> String {

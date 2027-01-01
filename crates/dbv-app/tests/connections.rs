@@ -7,6 +7,7 @@ use dbv_app::{
     tab::{Outcome, Phase},
 };
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
         TestReport, Tunnel, TunnelAuth,
@@ -38,6 +39,10 @@ fn rejected() -> DbError {
 impl Connector for Strict {
     fn id(&self) -> &'static str {
         "strict"
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::default()
     }
 
     fn preview(&self, object: &[String]) -> String {

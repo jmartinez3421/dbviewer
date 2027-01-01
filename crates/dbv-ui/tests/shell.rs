@@ -7,6 +7,7 @@ use std::sync::Arc;
 use common::Fixture;
 use dbv_app::connections::Connections;
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport, TunnelAuth,
@@ -36,6 +37,10 @@ fn rejected() -> DbError {
 impl Connector for FakePostgres {
     fn id(&self) -> &'static str {
         "postgres"
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::default()
     }
 
     fn preview(&self, object: &[String]) -> String {

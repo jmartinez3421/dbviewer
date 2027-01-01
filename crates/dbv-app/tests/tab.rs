@@ -10,6 +10,7 @@ use std::{
 
 use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
@@ -32,6 +33,10 @@ struct Counting {
 impl Connector for Counting {
     fn id(&self) -> &'static str {
         self.inner.id()
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::default()
     }
 
     fn preview(&self, object: &[String]) -> String {
@@ -113,6 +118,11 @@ fn open() -> Fixture {
 impl Fixture {
     fn run(&self, text: &str) {
         assert!(self.tab.run(text));
+    }
+
+    fn run_script(&self, statements: &[&str]) {
+        let statements = statements.iter().map(|text| (*text).to_owned());
+        assert!(self.tab.run_script(statements.collect()));
     }
 
     fn opened(&self) -> usize {
@@ -355,4 +365,48 @@ async fn closing_the_tab_ends_its_work() {
         };
         timeout(Duration::from_secs(1), released).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_script_runs_in_order_and_keeps_every_result() {
+    let f = open();
+    f.run_script(&["write", "rows 5000", "write", "rows 100000"]);
+    let snapshot = f.paused().await;
+    assert_eq!(snapshot.statement, 3);
+    // El resultado intermedio se leyó entero, aunque nadie lo mirara.
+    assert_eq!(snapshot.results[0].view(0..1).total_rows, 5_000);
+    assert_eq!(snapshot.results[0].view(0..1).status, Status::Complete);
+
+    f.tab.show(1, 0..100_000);
+    let (snapshot, outcome) = f.finished().await;
+    assert_eq!(snapshot.results.len(), 2);
+    assert!(matches!(
+        outcome,
+        Outcome::Done {
+            affected: Some(2),
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_script_stops_at_the_first_failure() {
+    let f = open();
+    f.run_script(&["rows 1", "nada", "rows 2"]);
+    let (snapshot, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::Syntax));
+    assert_eq!((snapshot.statement, snapshot.results.len()), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_script_skips_the_rest() {
+    let f = open();
+    f.run_script(&["sleep 600000", "rows 1"]);
+    f.until(|s| s.phase == Phase::Running).await;
+    f.tab.cancel();
+    let (snapshot, outcome) = f.finished().await;
+    assert_eq!(outcome, Outcome::Cancelled);
+    assert!(snapshot.results.is_empty());
+    f.run("rows 1");
+    assert!(matches!(f.finished().await.1, Outcome::Done { .. }));
 }

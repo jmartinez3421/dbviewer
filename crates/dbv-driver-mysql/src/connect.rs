@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport,
@@ -22,6 +23,10 @@ pub struct MySqlConnector;
 impl Connector for MySqlConnector {
     fn id(&self) -> &'static str {
         "mysql"
+    }
+
+    fn syntax(&self) -> Syntax {
+        Syntax::MYSQL
     }
 
     fn preview(&self, object: &[String]) -> String {

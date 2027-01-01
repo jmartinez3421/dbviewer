@@ -1,16 +1,17 @@
 //! Editor, botones, tabla de resultados y estado de una pestaña.
 
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
 use dbv_core::connector::SessionState;
+use dbv_sql::split;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Task, Window, actions,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState},
         resizable::{resizable_panel, v_resizable},
@@ -23,7 +24,7 @@ use gpui_kit::{
 
 use crate::grid::Grid;
 
-actions!(query, [Run]);
+actions!(query, [Run, RunAll]);
 
 const CONTEXT: &str = "Query";
 
@@ -34,18 +35,51 @@ pub const RUN_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-enter"
 };
 
+/// Atajo para ejecutar todo el script.
+pub const RUN_ALL_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-enter"
+} else {
+    "ctrl-shift-enter"
+};
+
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(RUN_KEYS, Run, Some(CONTEXT)),
         // El editor también usa este atajo cuando tiene el foco.
         KeyBinding::new(RUN_KEYS, Run, Some("Query > Input")),
+        KeyBinding::new(RUN_ALL_KEYS, RunAll, Some(CONTEXT)),
+        KeyBinding::new(RUN_ALL_KEYS, RunAll, Some("Query > Input")),
     ]);
+}
+
+/// Texto ejecutado, para situar un error aunque el editor ya haya cambiado.
+#[derive(Default)]
+struct Script {
+    text: SharedString,
+    statements: Vec<Range<usize>>,
+}
+
+impl Script {
+    /// Línea de una posición dentro de una sentencia. En un texto de una sola línea
+    /// no aporta nada.
+    fn line(&self, statement: usize, position: Option<usize>) -> Option<usize> {
+        let start = self.statements.get(statement)?.start;
+        // Sin posición solo sirve para saber qué sentencia falló.
+        if position.is_none() && self.statements.len() < 2 || !self.text.contains('\n') {
+            return None;
+        }
+        let before = self.text.as_bytes().get(..start + position.unwrap_or(0))?;
+        Some(before.iter().filter(|byte| **byte == b'\n').count() + 1)
+    }
 }
 
 pub struct QueryView {
     tab: Rc<Tab>,
     snapshot: Snapshot,
+    script: Script,
+    /// Posición del resultado que se muestra.
+    shown: usize,
     /// Filas que muestra la tabla. El resultado puede haber recibido ya más.
     rows: usize,
     editor: Entity<EditorState>,
@@ -71,6 +105,8 @@ impl QueryView {
         });
         Self {
             snapshot: tab.snapshot(),
+            script: Script::default(),
+            shown: 0,
             rows: 0,
             tab,
             editor,
@@ -91,7 +127,10 @@ impl QueryView {
         self.snapshot = self.tab.snapshot();
         self.rows = self.table.update(cx, |table, cx| {
             let visible = table.visible_range().rows().clone();
-            if table.delegate_mut().sync(&self.snapshot, visible) {
+            if table
+                .delegate_mut()
+                .sync(&self.snapshot, self.shown, visible)
+            {
                 table.clear_selection(cx);
                 table.refresh(cx);
                 if !self.snapshot.results.is_empty() {
@@ -104,11 +143,45 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Ejecuta lo seleccionado o, si no hay nada, la sentencia del cursor.
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let (text, selected) = (editor.value(), editor.selected_range());
+        let statements = match text.get(selected.clone()) {
+            Some(part) if !part.trim().is_empty() => split::statements(part, self.tab.syntax())
+                .into_iter()
+                .map(|range| range.start + selected.start..range.end + selected.start)
+                .collect(),
+            _ => {
+                let all = split::statements(&text, self.tab.syntax());
+                let chosen = split::at(&all, editor.cursor());
+                chosen.map(|index| all[index].clone()).into_iter().collect()
+            }
+        };
+        self.start(Script { text, statements }, cx);
+    }
+
+    fn run_all(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
-        if !text.trim().is_empty() && self.tab.run(&text) {
+        let statements = split::statements(&text, self.tab.syntax());
+        self.start(Script { text, statements }, cx);
+    }
+
+    fn start(&mut self, script: Script, cx: &mut Context<Self>) {
+        let statements = script.statements.iter();
+        let statements: Vec<_> = statements
+            .map(|range| script.text[range.clone()].to_owned())
+            .collect();
+        if !statements.is_empty() && self.tab.run_script(statements) {
+            self.script = script;
+            self.shown = 0;
             self.sync(cx);
         }
+    }
+
+    fn show(&mut self, result: usize, cx: &mut Context<Self>) {
+        self.shown = result;
+        self.sync(cx);
     }
 
     /// Hay una transacción que se revertiría al cerrar.
@@ -125,15 +198,28 @@ impl QueryView {
     }
 
     fn status(&self) -> String {
-        let has_rows = !self.snapshot.results.is_empty();
+        let statements = self.script.statements.len();
+        let current = self.snapshot.statement;
+        let has_rows = self.snapshot.results.get(self.shown).is_some();
         let rows = has_rows.then(|| count(self.rows as u64, "fila", "filas"));
         let received = rows.clone().unwrap_or_default();
         match &self.snapshot.phase {
             Phase::Idle => "Sin ejecutar".into(),
             Phase::Connecting => "Conectando…".into(),
+            Phase::Running if statements > 1 => {
+                let running = format!("Ejecutando la sentencia {} de {statements}…", current + 1);
+                join(&running, &received)
+            }
             Phase::Running => join("Ejecutando…", &received),
+            Phase::Paused if self.shown + 1 < self.snapshot.results.len() => {
+                format!("{received}. El último resultado tiene más.")
+            }
             Phase::Paused => format!("{received}, hay más"),
             Phase::Cancelling => "Cancelando…".into(),
+            Phase::Finished(Outcome::Done { duration, .. }) if statements > 1 => {
+                let ms = duration.as_millis();
+                join(&format!("{statements} sentencias en {ms} ms."), &received)
+            }
             Phase::Finished(Outcome::Done { affected, duration }) => {
                 let result =
                     rows.or_else(|| affected.map(|n| count(n, "fila afectada", "filas afectadas")));
@@ -142,7 +228,13 @@ impl QueryView {
             }
             Phase::Finished(Outcome::Cancelled) => join("Consulta cancelada.", &received),
             Phase::Finished(Outcome::Stopped(reason)) => join(reason, &received),
-            Phase::Finished(Outcome::Failed(error)) => join(&error.to_string(), &received),
+            Phase::Finished(Outcome::Failed(error)) => {
+                let message = match self.script.line(current, error.position) {
+                    Some(line) => format!("Línea {line}: {error}"),
+                    None => error.to_string(),
+                };
+                join(&message, &received)
+            }
         }
     }
 }
@@ -153,6 +245,31 @@ fn join(message: &str, rows: &str) -> String {
 
 fn count(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl QueryView {
+    /// Un botón por resultado, si hay varios.
+    fn render_results(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let count = self.snapshot.results.len();
+        (count > 1).then(|| {
+            div()
+                .id("results")
+                .flex()
+                .flex_shrink_0()
+                .gap_1()
+                .px_2()
+                .pb_2()
+                .overflow_x_scroll()
+                .children((0..count).map(|index| {
+                    Button::new(("result", index))
+                        .small()
+                        .ghost()
+                        .selected(index == self.shown)
+                        .label(format!("Resultado {}", index + 1))
+                        .on_click(cx.listener(move |view, _, _, cx| view.show(index, cx)))
+                }))
+        })
+    }
 }
 
 impl Render for QueryView {
@@ -166,6 +283,7 @@ impl Render for QueryView {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
+            .on_action(cx.listener(|view, _: &RunAll, _, cx| view.run_all(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -201,6 +319,14 @@ impl Render for QueryView {
                                                     ),
                                             )
                                             .child(
+                                                Button::new("run-all")
+                                                    .label("Ejecutar todo")
+                                                    .disabled(!runnable)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.run_all(cx)
+                                                    })),
+                                            )
+                                            .child(
                                                 Button::new("cancel")
                                                     .label("Cancelar")
                                                     .disabled(!cancellable)
@@ -209,6 +335,7 @@ impl Render for QueryView {
                                                     })),
                                             ),
                                     )
+                                    .children(self.render_results(cx))
                                     .child(
                                         div()
                                             .flex_1()
