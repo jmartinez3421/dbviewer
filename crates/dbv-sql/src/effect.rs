@@ -63,6 +63,13 @@ fn transaction(text: &str, syntax: &Syntax) -> Kind {
     }
 }
 
+/// Crea, cambia o borra tablas: lo que se sabía de ellas ya no vale.
+pub fn restructures(text: &str, syntax: &Syntax) -> bool {
+    let text = text.to_ascii_lowercase();
+    let first = words(&text, syntax).next();
+    first.is_some_and(|word| matches!(word, "create" | "alter" | "drop" | "rename"))
+}
+
 /// Algo que puede destruir muchos datos de una vez.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Danger {
