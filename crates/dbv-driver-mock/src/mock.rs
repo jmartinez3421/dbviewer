@@ -37,6 +37,7 @@ pub enum Profile {
 /// | `sleep MS` | Tarda MS milisegundos y termina sin filas |
 /// | `stuck` | No responde nunca, ni siquiera al cancelar |
 /// | `write` | Afecta a una fila |
+/// | `begin` | Abre una transacción, si el perfil las admite |
 /// | `die` | Corta la conexión |
 ///
 /// Cualquier otra cosa es un error de sintaxis.
@@ -236,6 +237,9 @@ impl Session for MockSession {
                 error.position = Some(0);
                 return Err(error);
             };
+            if matches!(command, Command::Begin) {
+                self.state = self.next_state(&Transaction::Begin)?;
+            }
             let cancelled = CancellationToken::new();
             *self.active.lock() = Some((request.execution, cancelled.clone()));
             let stream: Box<dyn ResultStream + 'a> = Box::new(MockStream {
@@ -245,6 +249,7 @@ impl Session for MockSession {
                     Command::Rows { total, extra } => Step::Start { total, extra },
                     Command::Sleep(time) => Step::Sleep(tokio::time::Instant::now() + time),
                     Command::Stuck => Step::Stuck,
+                    Command::Begin => Step::Done { affected: None },
                     Command::Write => Step::Done { affected: Some(1) },
                     Command::Die => Step::Die,
                 },
@@ -347,6 +352,7 @@ enum Command {
     Sleep(Duration),
     Stuck,
     Write,
+    Begin,
     Die,
 }
 
@@ -361,6 +367,7 @@ impl Command {
             },
             ["sleep", ms] => ms.parse().ok().map(Duration::from_millis).map(Self::Sleep),
             ["stuck"] => Some(Self::Stuck),
+            ["begin"] => Some(Self::Begin),
             ["write"] => Some(Self::Write),
             ["die"] => Some(Self::Die),
             _ => None,

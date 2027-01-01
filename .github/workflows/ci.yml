@@ -45,3 +45,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Las pruebas que usan el llavero real.
+      - run: cargo test -p dbv-storage --locked -- --ignored

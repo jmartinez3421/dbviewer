@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en la fase 0: todavía no es una aplicación utilizable.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en la primera parte del MVP: guarda conexiones a PostgreSQL y MySQL, y ejecuta consultas.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -14,15 +14,22 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en la fase 0
 
 | Comando | Qué hace |
 | --- | --- |
-| `cargo run -p dbv-ui` | Abre la aplicación con un motor simulado, que entiende órdenes como `rows 1000000` |
-| `cargo run -p dbv-ui -- postgres://usuario@servidor/base` | La abre contra un servidor real, también con `mysql://` |
+| `cargo run --release -p dbv-ui` | Abre la aplicación |
+| `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://` |
+| `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |
 | `cargo run --release -p dbv-ui --example measure` | Mide la aplicación completa; tarda alrededor de un minuto |
 | `cargo run --release -p spike-grid` | Abre la prueba de la tabla con un millón de filas |
 | `cargo run --release -p spike-grid -- --bench` | Mide esa tabla; tarda alrededor de un minuto |
 
-La contraseña se lee de la variable `DBV_PASSWORD`. Para un servidor local sin certificado, añade `?tls=disable` a la dirección.
+Al abrir una consulta con su dirección, la contraseña se lee de la variable `DBV_PASSWORD`. Para un servidor local sin certificado, añade `?tls=disable` a la dirección.
+
+## Datos guardados
+
+- Las conexiones están en `~/Library/Application Support/DBViewer/dbviewer.sqlite`, con una copia al lado. No contienen contraseñas.
+- Las contraseñas están en el llavero de macOS, con el nombre «DBViewer». Mientras la aplicación no esté firmada, el sistema puede volver a pedir permiso después de compilarla.
+- Fuera de macOS las contraseñas no se guardan: hay que desmarcar la casilla y se piden al abrir.
 
 ## Estructura
 
