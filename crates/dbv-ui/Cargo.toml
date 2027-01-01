@@ -13,6 +13,7 @@ workspace = true
 dbv-app.workspace = true
 dbv-core.workspace = true
 dbv-driver-mock.workspace = true
+dbv-driver-mongodb.workspace = true
 dbv-driver-mysql.workspace = true
 dbv-driver-postgres.workspace = true
 dbv-sql.workspace = true

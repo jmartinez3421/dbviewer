@@ -42,7 +42,11 @@ impl ChangeSql for PgChanges {
     fn keeps(&self, column: &TableColumn, value: &Value, key: bool) -> Option<String> {
         let name = quote(&column.name);
         Some(match value {
-            Value::Null | Value::List(_) | Value::Document(_) | Value::Large { .. } => return None,
+            Value::Null
+            | Value::Missing
+            | Value::List(_)
+            | Value::Document(_)
+            | Value::Large { .. } => return None,
             Value::Bool(value) => format!("{name} = {value}"),
             Value::Int(value) => format!("{name} = {value}"),
             Value::UInt(value) => format!("{name} = {value}"),

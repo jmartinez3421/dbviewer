@@ -1968,6 +1968,7 @@ dependencies = [
  "dbv-app",
  "dbv-core",
  "dbv-driver-mock",
+ "dbv-driver-mongodb",
  "dbv-driver-mysql",
  "dbv-driver-postgres",
  "dbv-sql",

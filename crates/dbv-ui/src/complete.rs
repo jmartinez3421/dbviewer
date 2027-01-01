@@ -3,6 +3,7 @@
 use std::{ops::Range, rc::Rc};
 
 use dbv_app::complete::{Completer, Kind, Suggestion};
+use dbv_core::capabilities::Language;
 use dbv_sql::functions::call;
 use gpui_kit::{
     App, Result, Task, Window,
@@ -29,7 +30,7 @@ pub(crate) fn range(text: &Rope, range: &Range<usize>) -> lsp_types::Range {
 pub(crate) fn highlighter() -> Rc<CompletionHighlighter> {
     Rc::new(|query, item| {
         let typed = item.filter_text.as_deref().unwrap_or(query);
-        let typed = typed.trim_matches(['"', '`']);
+        let typed = typed.trim_matches(['"', '`', '\'']);
         match highlight_contains(typed, item) {
             found if found.is_empty() => highlight_characters(typed, item),
             found => found,
@@ -92,8 +93,13 @@ impl CompletionProvider for Suggest {
     /// Al escribir un nombre, un punto o unas comillas, pero no al pegar un texto.
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         let mut chars = new_text.chars();
-        let quote = if self.0.syntax().backticks { '`' } else { '"' };
-        let names = |c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == quote;
+        let syntax = self.0.syntax();
+        let quotes: &[char] = match syntax.language {
+            Language::MongoDb => &['"', '\'', '$'],
+            Language::Sql if syntax.backticks => &['`'],
+            Language::Sql => &['"'],
+        };
+        let names = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.') || quotes.contains(&c);
         matches!((chars.next(), chars.next()), (Some(c), None) if names(c))
     }
 }

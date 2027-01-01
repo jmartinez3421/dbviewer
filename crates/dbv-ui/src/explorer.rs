@@ -6,7 +6,10 @@ use dbv_app::{
     complete::Completer,
     explorer::{Content, Explorer, Path, Row},
 };
-use dbv_core::connector::{DbResult, KeyKind, ObjectKind};
+use dbv_core::{
+    capabilities::Language,
+    connector::{DbResult, KeyKind, ObjectKind},
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
@@ -43,6 +46,8 @@ pub enum ExplorerEvent {
 pub struct ExplorerView {
     explorer: Explorer,
     rows: Vec<Row>,
+    /// Los campos no están declarados: se deducen de lo que hay.
+    inferred: bool,
     filter: Entity<InputState>,
     /// DDL que se está leyendo. Pedir otro lo sustituye.
     defining: Option<Task<()>>,
@@ -76,6 +81,7 @@ impl ExplorerView {
         });
         Self {
             rows: explorer.rows(),
+            inferred: explorer.completer().syntax().language == Language::MongoDb,
             explorer,
             filter,
             defining: None,
@@ -155,22 +161,19 @@ impl ExplorerView {
                     .child(Icon::new(arrow).xsmall().text_color(muted))
                     .child(Icon::new(icon(kind)).xsmall().text_color(color(kind, cx)))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .when(
-                        matches!(kind, ObjectKind::Table | ObjectKind::View),
-                        |line| {
-                            line.child(
-                                hidden(Button::new(("definition", index)))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Code)
-                                    .tooltip("Ver el DDL")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.define(definition.clone(), cx);
-                                    })),
-                            )
-                        },
-                    )
+                    .when(!kind.is_container(), |line| {
+                        line.child(
+                            hidden(Button::new(("definition", index)))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Code)
+                                .tooltip("Ver el DDL")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.define(definition.clone(), cx);
+                                })),
+                        )
+                    })
                     .when(!kind.is_container(), |line| {
                         line.child(
                             hidden(Button::new(("data", index)))
@@ -196,6 +199,11 @@ impl ExplorerView {
                         .text_color(muted)
                         .child(native_type.clone()),
                 )
+                .when(self.inferred, |line| {
+                    line.tooltip(|window, cx| {
+                        Tooltip::new("Deducido de una muestra de documentos").build(window, cx)
+                    })
+                })
                 .into_any_element(),
             Content::Key {
                 name,

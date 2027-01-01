@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use dbv_core::connector::{Connector, Credentials, Secret, Target};
+use dbv_driver_mongodb::{MongoConnector, uri};
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use percent_encoding::percent_decode_str;
@@ -16,10 +17,26 @@ pub struct Connection {
 
 /// Interpreta `motor://usuario@servidor:puerto/base?opción=valor`.
 pub fn parse(address: &str, password: &str) -> Result<Connection, String> {
+    // Los argumentos quedan en el historial y los ven otros procesos.
+    const EXPOSED: &str = "Indica la contraseña en la variable DBV_PASSWORD.";
+    let credentials = Credentials {
+        password: Secret::new(password),
+        tunnel: Secret::default(),
+    };
+    if uri::is_uri(address) {
+        let (target, written) = uri::parse(address)?;
+        return match written {
+            Some(_) => Err(EXPOSED.into()),
+            None => Ok(Connection {
+                connector: Arc::new(MongoConnector),
+                target,
+                credentials,
+            }),
+        };
+    }
     let url = Url::parse(address).map_err(|error| format!("Dirección no válida: {error}"))?;
     if url.password().is_some() {
-        // Los argumentos quedan en el historial y los ven otros procesos.
-        return Err("Indica la contraseña en la variable DBV_PASSWORD.".into());
+        return Err(EXPOSED.into());
     }
     let (connector, port): (Arc<dyn Connector>, u16) = match url.scheme() {
         "postgres" | "postgresql" => (Arc::new(PostgresConnector), 5432),
@@ -45,10 +62,7 @@ pub fn parse(address: &str, password: &str) -> Result<Connection, String> {
             tunnel: None,
             options: url.query_pairs().into_owned().collect(),
         },
-        credentials: Credentials {
-            password: Secret::new(password),
-            tunnel: Secret::default(),
-        },
+        credentials,
     })
 }
 

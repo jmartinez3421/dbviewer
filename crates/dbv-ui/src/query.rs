@@ -10,7 +10,7 @@ use dbv_app::{
     tab::{End, Outcome, Phase, ReadAll, Snapshot, Tab},
 };
 use dbv_core::{
-    capabilities::Syntax,
+    capabilities::{Language, Syntax},
     connector::SessionState,
     export::Output,
     results::{Cell as Read, Status},
@@ -967,11 +967,19 @@ fn describe(exporting: &Exporting) -> String {
 /// Lo que el script haría de peligroso, con la línea de cada sentencia.
 fn warn_production(script: &Script, syntax: &Syntax) -> Option<String> {
     let found = script.texts().enumerate().filter_map(|(index, text)| {
-        let what = match danger(text, syntax)? {
-            Danger::UpdatesAll => "un UPDATE sin WHERE cambia todas las filas",
-            Danger::DeletesAll => "un DELETE sin WHERE borra todas las filas",
-            Danger::Drops => "un DROP no se puede deshacer una vez confirmado",
-            Danger::Truncates => "un TRUNCATE vacía la tabla",
+        let what = match (danger(text, syntax)?, syntax.language) {
+            (Danger::UpdatesAll, Language::Sql) => "un UPDATE sin WHERE cambia todas las filas",
+            (Danger::DeletesAll, Language::Sql) => "un DELETE sin WHERE borra todas las filas",
+            (Danger::Drops, Language::Sql) => "un DROP no se puede deshacer una vez confirmado",
+            (Danger::UpdatesAll, Language::MongoDb) => {
+                "con el filtro vacío cambia todos los documentos"
+            }
+            (Danger::DeletesAll, Language::MongoDb) => {
+                "con el filtro vacío borra todos los documentos"
+            }
+            (Danger::Drops, Language::MongoDb) => "lo que se borra así no se puede recuperar",
+            (Danger::Truncates, _) => "un TRUNCATE vacía la tabla",
+            (Danger::Replaces, _) => "sustituye la colección de destino si ya existe",
         };
         Some(match script.line(index, None) {
             Some(line) => format!("línea {line}, {what}"),
@@ -985,6 +993,14 @@ fn warn_production(script: &Script, syntax: &Syntax) -> Option<String> {
         more => format!("; y {more} más"),
     };
     (!found.is_empty()).then(|| format!("Es una conexión de producción: {shown}{more}."))
+}
+
+/// Lo que trae escrito la primera pestaña de una conexión.
+pub fn starter(syntax: &Syntax) -> &'static str {
+    match syntax.language {
+        Language::Sql => "select 1",
+        Language::MongoDb => "show collections",
+    }
 }
 
 /// Posición de `new` que tiene delante los mismos caracteres, sin contar espacios.

@@ -29,7 +29,7 @@ use crate::{
     explorer::{ExplorerEvent, ExplorerView},
     history::{Chosen, HistoryView},
     panes::Pane,
-    query::{EditorEvent, QueryView},
+    query::{self, EditorEvent, QueryView},
     style::{self, Tone},
     themes,
 };
@@ -153,7 +153,9 @@ impl Workbench {
             Err(error) => (Vec::new(), 0, Some(SharedString::from(error.0.clone()))),
         };
         if restored.is_empty() {
-            bench.add("Consulta", "select 1", window, cx);
+            let completer = bench.explorer.read(cx).completer();
+            let text = query::starter(completer.syntax());
+            bench.add("Consulta", text, window, cx);
         }
         for tab in restored {
             bench.restore(tab, window, cx);

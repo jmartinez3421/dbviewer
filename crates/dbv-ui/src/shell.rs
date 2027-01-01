@@ -2,7 +2,7 @@
 
 use dbv_app::connections::{Connections, Opened, Passwords, Source};
 use dbv_core::{
-    connector::Secret,
+    connector::{Secret, Target},
     profile::{Profile, SecretKind, StorageError},
 };
 use gpui_kit::{
@@ -305,15 +305,7 @@ impl Shell {
                     })
                     .children(self.profiles.iter().enumerate().map(|(index, profile)| {
                         let target = &profile.target;
-                        let address = match target.database.as_str() {
-                            "" => format!("{}@{}:{}", target.user, target.host, target.port),
-                            database => {
-                                format!(
-                                    "{}@{}:{}/{database}",
-                                    target.user, target.host, target.port
-                                )
-                            }
-                        };
+                        let address = address(target);
                         let address = match &target.tunnel {
                             Some(tunnel) => format!("{address} por {}", tunnel.host),
                             None => address,
@@ -428,6 +420,23 @@ impl Shell {
     }
 }
 
+/// `usuario@servidor:puerto/base`, sin lo que no tenga.
+fn address(target: &Target) -> String {
+    let mut address = match target.user.as_str() {
+        "" => target.host.clone(),
+        user => format!("{user}@{}", target.host),
+    };
+    // Con varios servidores cada uno lleva su puerto, y por DNS no se escribe.
+    let srv = target.options.get("srv").is_some_and(|srv| srv == "true");
+    if !srv && !target.host.contains(',') {
+        address.push_str(&format!(":{}", target.port));
+    }
+    if !target.database.is_empty() {
+        address.push_str(&format!("/{}", target.database));
+    }
+    address
+}
+
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.screen {
@@ -440,10 +449,10 @@ impl Render for Shell {
                 reason,
                 ..
             } => {
-                let title = format!(
-                    "Contraseña de {} en «{}»",
-                    profile.target.user, profile.name
-                );
+                let title = match profile.target.user.as_str() {
+                    "" => format!("Contraseña de «{}»", profile.name),
+                    user => format!("Contraseña de {user} en «{}»", profile.name),
+                };
                 div()
                     .w_full()
                     .max_w(px(480.))
