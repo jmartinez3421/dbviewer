@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "spikes/*", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+dbv-app = { path = "crates/dbv-app" }
+dbv-core = { path = "crates/dbv-core" }
+dbv-driver-mock = { path = "crates/dbv-driver-mock" }
+dbv-driver-mysql = { path = "crates/dbv-driver-mysql" }
+dbv-driver-postgres = { path = "crates/dbv-driver-postgres" }
+dbv-sql = { path = "crates/dbv-sql" }
+dbv-storage = { path = "crates/dbv-storage" }
+dbv-transport = { path = "crates/dbv-transport" }
+
+# GPUI Kit fija la versión exacta de GPUI. Actualizar siempre en un cambio aparte.
+gpui-kit = "=1.2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

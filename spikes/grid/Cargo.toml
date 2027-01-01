@@ -1,0 +1,13 @@
+[package]
+name = "spike-grid"
+description = "Prueba desechable: fluidez de la tabla de GPUI Kit con un millón de filas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui-kit = { workspace = true, features = ["profiler"] }

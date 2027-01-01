@@ -1,0 +1,21 @@
+[package]
+name = "dbv-ui"
+description = "Interfaz GPUI y raíz de composición."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dbv-app.workspace = true
+dbv-core.workspace = true
+dbv-driver-mock.workspace = true
+dbv-driver-mysql.workspace = true
+dbv-driver-postgres.workspace = true
+dbv-sql.workspace = true
+dbv-storage.workspace = true
+dbv-transport.workspace = true
+gpui-kit.workspace = true

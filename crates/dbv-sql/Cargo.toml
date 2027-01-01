@@ -1,0 +1,13 @@
+[package]
+name = "dbv-sql"
+description = "Análisis, división, autocompletado y formateo de SQL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dbv-core.workspace = true
