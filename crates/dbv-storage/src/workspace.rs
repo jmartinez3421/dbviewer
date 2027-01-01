@@ -11,11 +11,21 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dbv_core::profile::{Profile, ProfileId, ProfileStore, StorageError};
+use dbv_core::{
+    history::{Ending, HistoryStore, Past},
+    profile::{Profile, ProfileId, ProfileStore, StorageError},
+};
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+/// Consultas que se conservan entre todas las conexiones.
+const MAX_HISTORY: u32 = 10_000;
+const MAX_HISTORY_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// Cada cuánto renuevan la copia los cambios que no son del usuario.
+const BACKUP_EVERY: Duration = Duration::from_secs(3600);
 
 pub struct Workspace {
     db: Mutex<Connection>,
@@ -96,9 +106,9 @@ impl Workspace {
 
     /// Aplica un cambio y renueva la copia. El cambio ya está guardado aunque la
     /// copia falle; la siguiente lo volverá a intentar.
-    fn change(
+    fn change<T>(
         &self,
-        change: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
+        change: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<(), StorageError> {
         let db = self.db();
         change(&db).map_err(failure)?;
@@ -106,6 +116,23 @@ impl Workspace {
             let _ = copy(&db, backup);
         }
         Ok(())
+    }
+
+    /// Como [`change`](Self::change), pero la copia solo se renueva de vez en cuando:
+    /// estos cambios son muy frecuentes.
+    fn record<T>(
+        &self,
+        record: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StorageError> {
+        let db = self.db();
+        let recorded = record(&db).map_err(history_failure)?;
+        if let Some(backup) = &self.backup {
+            let written = fs::metadata(backup).and_then(|file| file.modified());
+            if !written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < BACKUP_EVERY)) {
+                let _ = copy(&db, backup);
+            }
+        }
+        Ok(recorded)
     }
 }
 
@@ -115,6 +142,8 @@ fn open_file(path: &Path, backup: &Path) -> Result<Connection, Problem> {
     }
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
+    // Lo que se borra del historial no debe quedar en el archivo.
+    db.pragma_update(None, "secure_delete", true)?;
     check(&db)?;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > VERSION {
@@ -149,6 +178,19 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
                 name TEXT NOT NULL,
                 data TEXT NOT NULL
             ) STRICT",
+        )?;
+    }
+    if from < 2 {
+        transaction.execute_batch(
+            "CREATE TABLE history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile TEXT NOT NULL,
+                text TEXT NOT NULL,
+                started INTEGER NOT NULL,
+                ending TEXT,
+                duration INTEGER
+            ) STRICT;
+            CREATE INDEX history_by_profile ON history (profile, id)",
         )?;
     }
     transaction.pragma_update(None, "user_version", VERSION)?;
@@ -217,7 +259,102 @@ impl ProfileStore for Workspace {
     }
 
     fn delete(&self, id: &ProfileId) -> Result<(), StorageError> {
-        self.change(|db| db.execute("DELETE FROM profile WHERE id = ?1", [&id.0]))
+        self.change(|db| {
+            let transaction = db.unchecked_transaction()?;
+            transaction.execute("DELETE FROM history WHERE profile = ?1", [&id.0])?;
+            transaction.execute("DELETE FROM profile WHERE id = ?1", [&id.0])?;
+            transaction.commit()
+        })
+    }
+}
+
+fn history_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!("No se pudo guardar o leer el historial: {error}"))
+}
+
+fn millis(time: Duration) -> i64 {
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+}
+
+impl HistoryStore for Workspace {
+    fn start(&self, id: &ProfileId, text: &str, at: SystemTime) -> Result<i64, StorageError> {
+        let at = at.duration_since(SystemTime::UNIX_EPOCH);
+        let at = at.unwrap_or_default();
+        self.record(|db| {
+            let transaction = db.unchecked_transaction()?;
+            transaction.execute(
+                "INSERT INTO history (profile, text, started) VALUES (?1, ?2, ?3)",
+                params![id.0, text, millis(at)],
+            )?;
+            let entry = transaction.last_insert_rowid();
+            transaction.execute(
+                "DELETE FROM history WHERE started < ?1 OR id <=
+                 (SELECT id FROM history ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![millis(at.saturating_sub(MAX_HISTORY_AGE)), MAX_HISTORY],
+            )?;
+            transaction.commit()?;
+            Ok(entry)
+        })
+    }
+
+    fn finish(&self, entry: i64, ending: Ending, duration: Duration) -> Result<(), StorageError> {
+        let ending = match ending {
+            Ending::Done => "done",
+            Ending::Failed => "failed",
+            Ending::Cancelled => "cancelled",
+        };
+        self.record(|db| {
+            db.execute(
+                "UPDATE history SET ending = ?2, duration = ?3 WHERE id = ?1",
+                params![entry, ending, millis(duration)],
+            )
+        })?;
+        Ok(())
+    }
+
+    fn search(
+        &self,
+        id: &ProfileId,
+        filter: &str,
+        limit: usize,
+    ) -> Result<Vec<Past>, StorageError> {
+        let db = self.db();
+        let pattern = filter
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        // Con `max`, SQLite toma las demás columnas de esa misma fila.
+        let mut statement = db
+            .prepare(
+                "SELECT max(id) AS last, text, started, ending, duration FROM history
+                 WHERE profile = ?1 AND text LIKE '%' || ?2 || '%' ESCAPE '\\'
+                 GROUP BY text ORDER BY last DESC LIMIT ?3",
+            )
+            .map_err(history_failure)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = statement
+            .query_map(params![id.0, pattern, limit], |row| {
+                let time = |millis: i64| Duration::from_millis(millis.try_into().unwrap_or(0));
+                let ending = match row.get::<_, Option<String>>(3)?.as_deref() {
+                    Some("done") => Some(Ending::Done),
+                    Some("failed") => Some(Ending::Failed),
+                    Some("cancelled") => Some(Ending::Cancelled),
+                    _ => None,
+                };
+                let duration = time(row.get::<_, Option<i64>>(4)?.unwrap_or(0));
+                Ok(Past {
+                    text: row.get(1)?,
+                    started: SystemTime::UNIX_EPOCH + time(row.get(2)?),
+                    ending: ending.map(|ending| (ending, duration)),
+                })
+            })
+            .map_err(history_failure)?;
+        rows.collect::<Result<_, _>>().map_err(history_failure)
+    }
+
+    /// También desaparecen de la copia.
+    fn clear(&self, id: &ProfileId) -> Result<(), StorageError> {
+        self.change(|db| db.execute("DELETE FROM history WHERE profile = ?1", [&id.0]))
     }
 }
 
@@ -239,6 +376,7 @@ mod tests {
                 ..Target::default()
             },
             password: PasswordMode::Saved,
+            history: true,
         }
     }
 
@@ -331,5 +469,96 @@ mod tests {
         assert!(warning.unwrap().contains("no se guardarán"));
         workspace.save(&profile("1", "uno")).unwrap();
         assert_eq!(names(&workspace), ["uno"]);
+    }
+
+    fn texts(workspace: &Workspace, id: &str, filter: &str) -> Vec<String> {
+        let found = workspace.search(&ProfileId(id.into()), filter, 100);
+        found.unwrap().into_iter().map(|past| past.text).collect()
+    }
+
+    #[test]
+    fn the_history_is_searched_without_repeating() {
+        let workspace = Workspace::in_memory();
+        let (one, two) = (ProfileId("1".into()), ProfileId("2".into()));
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let first = workspace.start(&one, "select 'a_b'", now).unwrap();
+        let wait = Duration::from_millis(12);
+        workspace.finish(first, Ending::Failed, wait).unwrap();
+        workspace.start(&one, "SELECT 'acb'", now).unwrap();
+        workspace.start(&two, "select 2", now).unwrap();
+        let again = workspace.start(&one, "select 'a_b'", now).unwrap();
+        workspace.finish(again, Ending::Done, wait).unwrap();
+
+        assert_eq!(texts(&workspace, "1", ""), ["select 'a_b'", "SELECT 'acb'"]);
+        assert_eq!(texts(&workspace, "1", "A_B"), ["select 'a_b'"]);
+        let found = workspace.search(&one, "", 1).unwrap();
+        let expected = Past {
+            text: "select 'a_b'".into(),
+            started: now,
+            ending: Some((Ending::Done, wait)),
+        };
+        assert_eq!(found, [expected]);
+        workspace.delete(&one).unwrap();
+        assert!(texts(&workspace, "1", "").is_empty());
+        assert_eq!(texts(&workspace, "2", ""), ["select 2"]);
+    }
+
+    #[test]
+    fn old_history_is_forgotten() {
+        let workspace = Workspace::in_memory();
+        let id = ProfileId("1".into());
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let old = now - MAX_HISTORY_AGE - Duration::from_secs(1);
+        workspace.start(&id, "vieja", old).unwrap();
+        let insert = "WITH RECURSIVE n(n) AS (VALUES (0) UNION ALL SELECT n + 1 FROM n LIMIT ?1)
+             INSERT INTO history (profile, text, started) SELECT '1', 'nueva ' || n, ?2 FROM n";
+        let inserted = params![MAX_HISTORY, millis(Duration::from_secs(1_800_000_000))];
+        workspace.db().execute(insert, inserted).unwrap();
+        workspace.start(&id, "última", now).unwrap();
+        assert!(texts(&workspace, "1", "vieja").is_empty());
+        let count = |workspace: &Workspace| {
+            let all = workspace.search(&id, "", usize::MAX).unwrap();
+            (all.len(), all.last().unwrap().text.clone())
+        };
+        assert_eq!(count(&workspace), (MAX_HISTORY as usize, "nueva 1".into()));
+    }
+
+    #[test]
+    fn cleared_history_leaves_no_trace_on_disk() {
+        let (_directory, path) = saved();
+        let workspace = open(&path);
+        let id = ProfileId("1".into());
+        let text = "select 'muy reservado'";
+        workspace.start(&id, text, SystemTime::now()).unwrap();
+        workspace.save(&profile("1", "uno")).unwrap();
+        let files = [path.clone(), with_suffix(&path, ".copia")];
+        let found = |file| {
+            let bytes = fs::read(file).unwrap();
+            bytes.windows(9).any(|part| part == b"reservado")
+        };
+        assert!(files.iter().all(found));
+        workspace.clear(&id).unwrap();
+        assert!(!files.iter().any(found));
+    }
+
+    #[test]
+    fn a_file_from_the_first_version_is_updated() {
+        let (_directory, path) = saved();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE history; PRAGMA user_version = 1")
+            .unwrap();
+        // Como lo escribía aquella versión.
+        db.execute(
+            "UPDATE profile SET data = json_remove(data, '$.history')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let workspace = open(&path);
+        assert_eq!(workspace.list().unwrap(), [profile("1", "uno")]);
+        workspace
+            .start(&ProfileId("1".into()), "select 1", SystemTime::now())
+            .unwrap();
+        assert_eq!(texts(&workspace, "1", ""), ["select 1"]);
     }
 }

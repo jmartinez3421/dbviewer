@@ -57,11 +57,13 @@ fn workspace() -> (Workspace, Option<String>) {
 
 fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     let (workspace, warning) = workspace();
+    let workspace = Arc::new(workspace);
     let connections = Connections::new(
         runtime.clone(),
         vec![Arc::new(PostgresConnector), Arc::new(MySqlConnector)],
-        Arc::new(workspace),
+        workspace.clone(),
         Arc::new(SystemSecrets::new()),
+        workspace,
         results,
     );
     gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {

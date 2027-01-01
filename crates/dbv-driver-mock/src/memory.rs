@@ -1,4 +1,4 @@
-//! Conexiones y secretos en memoria, para probar sin disco ni llavero.
+//! Conexiones, secretos e historial en memoria, para probar sin disco ni llavero.
 
 use std::{
     collections::HashMap,
@@ -6,10 +6,12 @@ use std::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 use dbv_core::{
     connector::Secret,
+    history::{Ending, HistoryStore, Past},
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
 };
 
@@ -83,6 +85,47 @@ impl SecretStore for MemorySecrets {
     fn delete(&self, id: &ProfileId, kind: SecretKind) -> Result<(), StorageError> {
         self.check()?;
         lock(&self.secrets).remove(&(id.clone(), kind));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryHistory(Mutex<Vec<(ProfileId, Past)>>);
+
+impl HistoryStore for MemoryHistory {
+    fn start(&self, id: &ProfileId, text: &str, at: SystemTime) -> Result<i64, StorageError> {
+        let mut entries = lock(&self.0);
+        let past = Past {
+            text: text.to_owned(),
+            started: at,
+            ending: None,
+        };
+        entries.push((id.clone(), past));
+        Ok(entries.len() as i64 - 1)
+    }
+
+    fn finish(&self, entry: i64, ending: Ending, duration: Duration) -> Result<(), StorageError> {
+        if let Some((_, past)) = lock(&self.0).get_mut(entry as usize) {
+            past.ending = Some((ending, duration));
+        }
+        Ok(())
+    }
+
+    /// No quita las repetidas.
+    fn search(
+        &self,
+        id: &ProfileId,
+        filter: &str,
+        limit: usize,
+    ) -> Result<Vec<Past>, StorageError> {
+        let entries = lock(&self.0);
+        let own = entries.iter().rev().filter(|(owner, _)| owner == id);
+        let found = own.filter(|(_, past)| past.text.contains(filter));
+        Ok(found.take(limit).map(|(_, past)| past.clone()).collect())
+    }
+
+    fn clear(&self, id: &ProfileId) -> Result<(), StorageError> {
+        lock(&self.0).retain(|(owner, _)| owner != id);
         Ok(())
     }
 }

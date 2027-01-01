@@ -70,6 +70,8 @@ impl Shell {
         shell
     }
 
+    /// Vuelve a leer las conexiones y las muestra. Hasta entonces no cambia la
+    /// pantalla: en la lista anterior se podría abrir una conexión ya modificada.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let list = self.connections.list();
         self.working = Some(cx.spawn(async move |shell, cx| {
@@ -79,25 +81,22 @@ impl Shell {
                     Ok(profiles) => shell.profiles = profiles,
                     Err(error) => shell.notice = Some(error.0),
                 }
+                shell.screen = Screen::List;
+                shell.deleting = None;
                 cx.notify();
             });
         }));
-    }
-
-    fn show_list(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::List;
-        self.deleting = None;
-        self.reload(cx);
-        cx.notify();
     }
 
     fn edit(&mut self, profile: Option<Profile>, window: &mut Window, cx: &mut Context<Self>) {
         let connections = self.connections.clone();
         let form = cx.new(|cx| ConnectionForm::new(connections, profile, window, cx));
         let events = cx.subscribe(&form, |shell, _, event, cx| match event {
-            FormEvent::Saved | FormEvent::Closed => shell.show_list(cx),
+            FormEvent::Saved | FormEvent::Closed => shell.reload(cx),
         });
         self.notice = None;
+        // Si la lista aún se está leyendo, no debe tapar el formulario al llegar.
+        self.working = None;
         self.screen = Screen::Form {
             form,
             _events: events,
@@ -162,7 +161,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let workbench = cx.new(|cx| Workbench::new(name, source, window, cx));
-        let events = cx.subscribe(&workbench, |shell, _, _: &Left, cx| shell.show_list(cx));
+        let events = cx.subscribe(&workbench, |shell, _, _: &Left, cx| shell.reload(cx));
         self.screen = Screen::Workbench {
             workbench,
             _events: events,
@@ -377,7 +376,7 @@ impl Render for Shell {
                             .child(
                                 Button::new("back")
                                     .label("Cancelar")
-                                    .on_click(cx.listener(|shell, _, _, cx| shell.show_list(cx))),
+                                    .on_click(cx.listener(|shell, _, _, cx| shell.reload(cx))),
                             ),
                     )
                     .into_any_element()
