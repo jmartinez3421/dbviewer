@@ -26,6 +26,7 @@ use crate::{
     icons::LOGO,
     style::{self, Tone},
     themes,
+    update::{RestartRequested, Updater},
     workbench::{Left, Workbench, production},
 };
 
@@ -84,6 +85,7 @@ pub struct Shell {
     notice: Option<String>,
     /// Operación en curso. Una nueva la sustituye y su resultado se ignora.
     working: Option<Task<()>>,
+    updater: Option<Entity<Updater>>,
 }
 
 impl Shell {
@@ -95,9 +97,25 @@ impl Shell {
             deleting: None,
             notice,
             working: None,
+            updater: None,
         };
         shell.reload(cx);
         shell
+    }
+
+    /// Enseña en la ventana los avisos de versiones nuevas.
+    pub fn show_updates(&mut self, updater: Entity<Updater>, cx: &mut Context<Self>) {
+        cx.subscribe(&updater, |shell, updater, _: &RestartRequested, cx| {
+            let may_close = shell.may_close(cx);
+            updater.update(cx, |updater, cx| match may_close {
+                true => updater.restart(cx),
+                // Falta lo que responda a la pregunta que acaba de salir.
+                false => updater.reopen_after_exit(true),
+            });
+        })
+        .detach();
+        self.updater = Some(updater);
+        cx.notify();
     }
 
     /// Vuelve a leer las conexiones y las muestra. Hasta entonces no cambia la
@@ -119,6 +137,9 @@ impl Shell {
     }
 
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(updater) = &self.updater {
+            updater.update(cx, |updater, _| updater.reopen_after_exit(false));
+        }
         match &self.screen {
             Screen::Workbench { workbench, .. } => {
                 workbench.update(cx, |workbench, cx| workbench.may_close(cx))
@@ -517,5 +538,6 @@ impl Render for Shell {
                     .map(|notice| style::notice("notice", Tone::Danger, notice, cx)),
             )
             .child(div().flex_1().min_h_0().child(content))
+            .children(self.updater.clone())
     }
 }

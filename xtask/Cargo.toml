@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 cargo_metadata = "0.23"
+dbv-update.workspace = true

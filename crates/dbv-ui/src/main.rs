@@ -1,6 +1,8 @@
 //! Raíz de composición.
 //!
 //! - `dbv-ui` abre la lista de conexiones guardadas.
+//! - `dbv-ui --version` dice la versión y termina: así comprueba una actualización que
+//!   la nueva funciona.
 //! - `dbv-ui motor://usuario@servidor:puerto/base` abre una consulta sin guardar
 //!   nada, con la contraseña en `DBV_PASSWORD`.
 //! - `dbv-ui mock` abre una consulta con el motor simulado.
@@ -25,7 +27,9 @@ use dbv_ui::{
     icons::Icons,
     query::{self, QueryView},
     shell::{self, Quit, Shell},
-    style, themes, workbench,
+    style, themes,
+    update::{self, CheckForUpdates, Updater},
+    workbench,
 };
 use directories::ProjectDirs;
 use gpui_kit::{
@@ -82,15 +86,29 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     themes::init(theme.as_deref(), save, cx);
     let pending = connections.clone();
     cx.on_app_quit(move |_| pending.flush()).detach();
+    let updater = update::installed().map(|(bundle, feed)| {
+        cx.new(|cx| Updater::new(runtime.clone(), bundle, feed, update::VERSION, cx))
+    });
+    let mut items = Vec::new();
+    if let Some(updater) = updater.clone() {
+        items.push(MenuItem::action("Buscar actualizaciones…", CheckForUpdates));
+        items.push(MenuItem::separator());
+        cx.on_action(move |_: &CheckForUpdates, cx| {
+            updater.update(cx, |updater, cx| updater.check_now(cx));
+        });
+    }
+    items.push(MenuItem::action("Salir de Ferroquery", Quit));
     gpui_kit::open_window(style::window_options(), cx, move |window, cx| {
         let shell = cx.new(|cx| Shell::new(connections, warning, cx));
+        if let Some(updater) = updater {
+            shell.update(cx, |shell, cx| shell.show_updates(updater, cx));
+        }
         shell::guard(&shell, window, cx);
         themes::follow(window, cx);
         shell
     })
     .detach_and_log_err(cx);
-    let quit = MenuItem::action("Salir de Ferroquery", Quit);
-    cx.set_menus([Menu::new("Ferroquery").items([quit])]);
+    cx.set_menus([Menu::new("Ferroquery").items(items)]);
 }
 
 fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connection, cx: &mut App) {
@@ -120,6 +138,10 @@ fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connectio
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", update::VERSION);
+        return ExitCode::SUCCESS;
+    }
     let requested = match requested() {
         Ok(requested) => requested,
         Err(message) => {

@@ -10,7 +10,7 @@ Explora, consulta y edita PostgreSQL, MySQL y MongoDB desde la misma ventana.
 
 <a href="https://github.com/jmartinez3421/dbviewer/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
-Versión 0.1.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
+Versión 0.2.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
 
 <img src="docs/imagenes/principal.png" alt="Una consulta de Ferroquery en modo oscuro, con el árbol de tablas a la izquierda, el SQL arriba y las filas debajo">
 
@@ -85,12 +85,13 @@ El detalle de cada función está en el [manual](docs/manual.md).
 2. **Ábrela.** macOS la bloqueará la primera vez, porque no lleva la firma de una cuenta de desarrollador de Apple. Cierra el aviso.
 3. **Dale permiso** en Ajustes del Sistema > Privacidad y seguridad, con el botón «Abrir igualmente».
 
-> [!NOTE]
-> El repositorio es privado: la descarga solo funciona si has entrado en GitHub con una cuenta que tenga acceso. Si no, verás un error 404.
-
-Para actualizarla, descarga la versión nueva y reemplaza la anterior. Tus conexiones, contraseñas y favoritos se conservan.
+Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si quieres. Desde la 0.1.0, que aún no lo hacía, descarga la nueva y reemplaza la anterior. Tus conexiones, contraseñas y favoritos se conservan.
 
 ## Novedades
+
+### 0.2.0
+
+- Avisa de las versiones nuevas y las instala sin salir de la aplicación.
 
 ### 0.1.0 · 1 de enero de 2027
 
@@ -109,7 +110,6 @@ Todas las versiones están en [Releases](https://github.com/jmartinez3421/dbview
 ## Lo que todavía no hace
 
 - Editar documentos de MongoDB en la tabla, ni importarlos de un archivo.
-- Avisar de que hay una versión nueva.
 - Supabase funciona a través de PostgreSQL, pero falta probarlo con un proyecto real. Tampoco se ha probado con Atlas ni en un Mac con Intel.
 
 ## Para desarrolladores

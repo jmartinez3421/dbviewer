@@ -17,6 +17,8 @@
 | `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
 | `cargo xtask package` | Crea el instalador para este Mac, en `target/package/Ferroquery.dmg`, y lo abre |
 | `cargo xtask package --universal` | Crea el que se publica, para Apple Silicon e Intel |
+| `cargo xtask sign` | Firma ese instalador; lo usa la publicación |
+| `cargo xtask update-key` | Crea la clave de firma, la guarda en los secretos de GitHub y cambia la pública |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra un PostgreSQL y un MySQL locales |
 | `cargo test -p dbv-driver-mongodb -- --ignored` | Prueba el conector contra dos MongoDB locales, como los que arranca `.github/workflows/ci.yml` |
@@ -33,12 +35,21 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 2. Escribe las novedades en `docs/versiones/vX.Y.Z.md` y actualiza la sección de novedades del README.
 3. Con todo en `main`, sube la etiqueta: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
-`.github/workflows/release.yml` crea el instalador, comprueba que la aplicación se abre y la publica con el archivo adjunto. El botón del README descarga siempre la última versión. Cada publicación gasta varios minutos de macOS de GitHub Actions.
+`.github/workflows/release.yml` crea el instalador, comprueba que la aplicación se abre, lo firma y lo publica. El botón del README descarga siempre la última versión. Cada publicación gasta varios minutos de macOS de GitHub Actions.
+
+### Cómo se actualiza la aplicación
+
+Cada versión lleva, junto al instalador, `ferroquery.update`: el número de versión, el tamaño y la huella del instalador, firmados con Ed25519. La aplicación lo descarga de la última versión publicada y solo instala lo que cuadra con esa firma y es posterior a la que tiene. Así, quien cambie los archivos de una publicación no puede colar otra aplicación.
+
+- La clave privada solo está en el secreto `FERROQUERY_UPDATE_KEY` del repositorio. La pública está en `crates/dbv-ui/macos/update.pub`.
+- Si se pierde o se filtra la privada, `cargo xtask update-key` crea otra. Las aplicaciones ya instaladas rechazarán las versiones firmadas con la nueva: habrá que instalar una a mano.
+- El repositorio tiene que ser público, porque la aplicación descarga sin identificarse.
+- Al ejecutarla con `cargo run` no busca versiones.
 
 ## Estructura
 
 - `crates/dbv-core`: contratos y reglas de negocio. No depende de ningún otro módulo.
-- `crates/dbv-sql`, `dbv-mql`, `dbv-transport`, `dbv-storage`, `dbv-driver-*`: implementaciones.
+- `crates/dbv-sql`, `dbv-mql`, `dbv-transport`, `dbv-storage`, `dbv-update`, `dbv-driver-*`: implementaciones.
 - `crates/dbv-app`: coordinador. `crates/dbv-ui`: interfaz y punto de arranque; es el único módulo que conoce GPUI.
 - `spikes`: pruebas desechables de la fase 0. Sus resultados están en [fase-0.md](fase-0.md).
 - Las barras, los avisos, las etiquetas y los paneles vacíos están en `crates/dbv-ui/src/style.rs`. Una pantalla nueva debe usarlos.

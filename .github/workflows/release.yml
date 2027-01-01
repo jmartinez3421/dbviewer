@@ -35,10 +35,15 @@ jobs:
           open /Applications/Ferroquery.app
           sleep 10
           pgrep -lf Ferroquery.app/Contents/MacOS
+      # La aplicación solo instala las versiones que llevan esta firma.
+      - name: Firmar
+        env:
+          FERROQUERY_UPDATE_KEY: ${{ secrets.FERROQUERY_UPDATE_KEY }}
+        run: cargo xtask sign
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" target/package/Ferroquery.dmg \
+          gh release create "$GITHUB_REF_NAME" target/package/Ferroquery.dmg target/package/ferroquery.update \
             --verify-tag --title "Ferroquery ${GITHUB_REF_NAME#v}" \
             --notes-file "docs/versiones/$GITHUB_REF_NAME.md"

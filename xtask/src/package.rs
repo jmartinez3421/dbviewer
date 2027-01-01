@@ -6,7 +6,7 @@
 
 use std::{fs, path::Path, process::Command};
 
-const PACKAGE: &str = "dbv-ui";
+pub const PACKAGE: &str = "dbv-ui";
 
 /// Apple Silicon e Intel.
 const UNIVERSAL: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];

@@ -19,10 +19,12 @@ dbv-mql = { path = "crates/dbv-mql" }
 dbv-sql = { path = "crates/dbv-sql" }
 dbv-storage = { path = "crates/dbv-storage" }
 dbv-transport = { path = "crates/dbv-transport" }
+dbv-update = { path = "crates/dbv-update" }
 
 # GPUI Kit fija la versión exacta de GPUI. Actualizar siempre en un cambio aparte.
 gpui-kit = { version = "=1.2.0", features = ["tree-sitter-sql"] }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 directories = "6"
 futures-util = { version = "0.3", default-features = false }
