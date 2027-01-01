@@ -256,7 +256,7 @@ impl ExplorerView {
 fn hidden(button: Button) -> Button {
     button
         // Con un cero exacto no se dibuja y nada lo encuentra.
-        .opacity(0.01)
+        .opacity(0.001)
         .group_hover(ROW, |button| button.opacity(1.))
 }
 
