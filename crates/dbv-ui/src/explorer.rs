@@ -79,6 +79,11 @@ impl ExplorerView {
         }
     }
 
+    /// Vuelve a leer los objetos, sin cerrar los que están abiertos.
+    pub fn refresh(&self) {
+        self.explorer.refresh();
+    }
+
     pub fn completer(&self) -> Completer {
         self.explorer.completer()
     }

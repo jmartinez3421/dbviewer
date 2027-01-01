@@ -8,6 +8,7 @@
 use std::{process::ExitCode, sync::Arc};
 
 use dbv_app::{connections::Connections, tab::Tab};
+use dbv_core::settings::SettingStore as _;
 use dbv_core::{
     connector::{Credentials, Target},
     results::{Limits, ResultStore},
@@ -23,7 +24,7 @@ use dbv_ui::{
     icons::Icons,
     query::{self, QueryView},
     shell::{self, Quit, Shell},
-    workbench,
+    themes, workbench,
 };
 use directories::ProjectDirs;
 use gpui_kit::{App, AppContext as _, Menu, MenuItem, QuitMode, TaskExt as _, WindowOptions};
@@ -58,6 +59,7 @@ fn workspace() -> (Workspace, Option<String>) {
 
 fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     let (workspace, warning) = workspace();
+    let theme = workspace.setting(themes::SETTING).ok().flatten();
     let workspace = Arc::new(workspace);
     let connections = Connections::new(
         runtime.clone(),
@@ -67,11 +69,15 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
         workspace,
         results,
     );
+    let preferences = connections.clone();
+    let save = move |id: &str| preferences.save_setting(themes::SETTING, id.to_owned());
+    themes::init(theme.as_deref(), save, cx);
     let pending = connections.clone();
     cx.on_app_quit(move |_| pending.flush()).detach();
     gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
         let shell = cx.new(|cx| Shell::new(connections, warning, cx));
         shell::guard(&shell, window, cx);
+        themes::follow(window, cx);
         shell
     })
     .detach_and_log_err(cx);

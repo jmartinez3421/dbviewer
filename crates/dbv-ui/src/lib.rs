@@ -1,10 +1,12 @@
 //! Interfaz GPUI.
 
+pub mod assist;
 pub mod complete;
 pub mod connection;
 pub mod explorer;
 pub mod form;
 pub mod grid;
+pub mod highlight;
 pub mod history;
 pub mod icons;
 pub mod inspect;
@@ -12,4 +14,5 @@ mod panes;
 mod preview;
 pub mod query;
 pub mod shell;
+pub mod themes;
 pub mod workbench;

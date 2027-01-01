@@ -29,6 +29,7 @@ use crate::{
     history::{Chosen, HistoryView},
     panes::Pane,
     query::{EditorEvent, QueryView},
+    themes,
 };
 
 actions!(workbench, [ReopenTab]);
@@ -192,7 +193,7 @@ impl Workbench {
         let completer = self.explorer.read(cx).completer();
         let query = cx.new(|cx| {
             let mut query = QueryView::new(source, &tab.text, window, cx);
-            query.suggest(completer, cx);
+            query.suggest(completer, window, cx);
             query.set_production(production);
             query.set_panes(panes);
             query
@@ -200,6 +201,7 @@ impl Workbench {
         let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
             EditorEvent::Edited => bench.edited(&query, cx),
             EditorEvent::Blurred => bench.save(cx),
+            EditorEvent::Restructured => bench.explorer.read(cx).refresh(),
         });
         self.tabs.push(Tab {
             key: tab.key,
@@ -471,7 +473,9 @@ impl Workbench {
                 self.source
                     .is_production()
                     .then(|| production("production", cx)),
-            );
+            )
+            .child(div().flex_1())
+            .child(themes::picker());
         let danger = cx.theme().danger;
         div()
             .when(self.source.is_production(), |bar| {
