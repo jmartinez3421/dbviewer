@@ -190,7 +190,7 @@ impl ExplorerView {
                     )
                     .when(self.importable && kind == ObjectKind::Table, |line| {
                         line.child(
-                            Button::new(("import", index))
+                            hidden(Button::new(("import", index)))
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Upload)
@@ -278,7 +278,7 @@ impl ExplorerView {
                     .child(Icon::new(arrow).xsmall().text_color(muted))
                     .child(Icon::new(program_icon(*kind)).xsmall().text_color(muted))
                     .child(name)
-                    .child(div().text_color(muted).child(count.to_string()))
+                    .child(div().text_xs().text_color(muted).child(count.to_string()))
                     .into_any_element()
             }
             Content::Program(program) => {
@@ -311,11 +311,12 @@ impl ExplorerView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_xs()
                             .text_color(muted)
                             .child(program_detail(program)),
                     )
                     .child(
-                        Button::new(("source", index))
+                        hidden(Button::new(("source", index)))
                             .ghost()
                             .xsmall()
                             .icon(IconName::Code)

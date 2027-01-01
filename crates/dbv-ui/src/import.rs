@@ -5,19 +5,22 @@ use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 use dbv_app::import::{End, Import, Importer, Layout, Open, Progress, Rows, Script, Sheet};
 use dbv_core::edit::Table;
 use gpui_kit::{
-    AnyElement, Context, EventEmitter, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, Window,
-    base::TestSupportExt as _,
+    AnyElement, Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder as _,
+    px,
 };
+
+use crate::style::{self, Tone};
 
 /// Parte de un valor de muestra que cabe en la tabla.
 const SAMPLE_CHARS: usize = 60;
@@ -197,31 +200,34 @@ impl ImportView {
         }
     }
 
-    /// Lo que hay que saber ahora, y si es un problema.
-    fn message(&self) -> (String, bool) {
+    /// Lo que hay que saber ahora.
+    fn message(&self) -> (String, Tone) {
         let (total, one, many) = match &self.content {
-            Content::Reading => return ("Leyendo el archivo…".into(), false),
-            Content::Failed(problem) => return (problem.to_string(), true),
+            Content::Reading => return ("Leyendo el archivo…".into(), Tone::Quiet),
+            Content::Failed(problem) => return (problem.to_string(), Tone::Danger),
             Content::Rows { sheet, .. } => (sheet.rows, "fila", "filas"),
             Content::Script(script) => (script.len() as u64, "sentencia", "sentencias"),
         };
         let all = count(total, one, many);
         let done = self.progress.done;
         match &self.progress.end {
-            Some(End::Failed(problem)) => return (problem.clone(), true),
+            Some(End::Failed(problem)) => return (problem.clone(), Tone::Danger),
             Some(End::Cancelled { partial }) => {
-                let kept = match partial {
-                    true => "Parte de lo que ya se había ejecutado no se ha revertido.",
-                    false => "No se ha guardado nada.",
+                let (kept, tone) = match partial {
+                    true => (
+                        "Parte de lo que ya se había ejecutado no se ha revertido.",
+                        Tone::Warning,
+                    ),
+                    false => ("No se ha guardado nada.", Tone::Quiet),
                 };
-                return (format!("Cancelado. {kept}"), false);
+                return (format!("Cancelado. {kept}"), tone);
             }
             Some(End::Done) => {
                 let message = match &self.content {
                     Content::Script(_) => format!("Terminado: {all}."),
                     _ => format!("Importado: {all}."),
                 };
-                return (message, false);
+                return (message, Tone::Success);
             }
             None => {}
         }
@@ -230,18 +236,22 @@ impl ImportView {
                 true => "Confirmando…".into(),
                 false => format!("{} de {all}", thousands(done)),
             };
-            return (message, false);
+            return (message, Tone::Quiet);
         }
-        (format!("El archivo tiene {all}."), false)
+        (format!("El archivo tiene {all}."), Tone::Quiet)
     }
 
-    /// Lo que conviene saber antes de empezar.
-    fn warnings(&self) -> Vec<String> {
+    /// Lo que conviene saber antes de empezar, y su importancia.
+    fn warnings(&self) -> (Vec<String>, Tone) {
         let mut warnings = Vec::new();
+        let mut tone = Tone::Quiet;
         if self.production {
             warnings.push("Es una conexión de producción.".to_owned());
         }
         if let Content::Script(script) = &self.content {
+            if !script.is_revertible() || script.destructive() > 0 {
+                tone = Tone::Warning;
+            }
             warnings.push(
                 match script.is_revertible() {
                     true => "Si algo falla, no se guarda nada.",
@@ -261,7 +271,10 @@ impl ImportView {
         } else if let Content::Rows { .. } = &self.content {
             warnings.push("Se añaden todas las filas o ninguna.".to_owned());
         }
-        warnings
+        if self.production {
+            tone = Tone::Danger;
+        }
+        (warnings, tone)
     }
 
     fn render_layout(&self, layout: Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -271,7 +284,9 @@ impl ImportView {
         let current = SEPARATORS.iter().find(|(byte, _)| *byte == separator);
         let view = cx.entity().downgrade();
         let menu = Button::new("separator")
+            .ghost()
             .small()
+            .dropdown_caret(true)
             .label(format!(
                 "Separador: {}",
                 current.map_or("otro", |(_, name)| name)
@@ -290,10 +305,10 @@ impl ImportView {
                 })
             });
         Some(
-            div()
-                .flex()
-                .items_center()
+            style::bar(cx)
                 .gap_4()
+                .px_3()
+                .text_sm()
                 .child(
                     Checkbox::new("header")
                         .label("La primera fila son los nombres de las columnas")
@@ -326,13 +341,16 @@ impl ImportView {
                 .flex()
                 .items_center()
                 .gap_3()
+                .flex_shrink_0()
+                .h(px(32.))
                 .px_3()
-                .py_1()
                 .border_b_1()
                 .border_color(border)
         };
         let cell = || div().flex_1().min_w_0().truncate();
         let heading = line()
+            .bg(cx.theme().title_bar)
+            .text_xs()
             .text_color(muted)
             .child(cell().child("Columna del archivo"))
             .child(cell().child("Primeros valores"))
@@ -345,7 +363,10 @@ impl ImportView {
             let chosen = place.map_or("No importar", |place| &table.columns[place].name);
             let (view, options) = (cx.entity().downgrade(), table.clone());
             let choice = Button::new(("place", index))
+                .ghost()
                 .small()
+                .dropdown_caret(true)
+                .when(place.is_none(), |choice| choice.text_color(muted))
                 .label(SharedString::from(chosen.to_owned()))
                 .disabled(locked)
                 .dropdown_menu(move |menu, _, _| {
@@ -391,23 +412,25 @@ impl ImportView {
         let ready = match &self.content {
             Content::Rows { sheet, places, .. } => {
                 let any = places.iter().any(Option::is_some);
-                (sheet.rows > 0 && any).then(|| "Importar".to_owned())
+                (sheet.rows > 0 && any).then_some(("Importar", IconName::Upload))
             }
-            Content::Script(_) => Some("Ejecutar".to_owned()),
+            Content::Script(_) => Some(("Ejecutar", IconName::Play)),
             _ => None,
         };
+        let danger = cx.theme().danger;
         let (ended, running) = (self.progress.end.is_some(), self.is_running());
         let failed = matches!(self.content, Content::Failed(_))
             || matches!(&self.progress.end, Some(end) if *end != End::Done);
         div()
             .flex()
-            .gap_2()
+            .flex_shrink_0()
+            .gap_1()
             .children(
                 (!running && !ended)
                     .then_some(ready)
                     .flatten()
-                    .map(|label| {
-                        let start = Button::new("start-import").label(label);
+                    .map(|(label, icon)| {
+                        let start = Button::new("start-import").small().icon(icon).label(label);
                         let start = match self.production {
                             true => start.danger(),
                             false => start.primary(),
@@ -417,11 +440,15 @@ impl ImportView {
             )
             .children((failed && !running).then(|| {
                 Button::new("retry-import")
+                    .small()
+                    .icon(IconName::RefreshCw)
                     .label("Leer otra vez el archivo")
                     .on_click(cx.listener(|view, _, _, cx| view.retry(cx)))
             }))
             .child(match &self.import {
                 Some(_) => Button::new("cancel-import")
+                    .small()
+                    .icon(Icon::new(IconName::CircleStop).text_color(danger))
                     .label("Cancelar")
                     .disabled(self.progress.committing)
                     .on_click(cx.listener(|view, _, _, _| {
@@ -430,6 +457,9 @@ impl ImportView {
                         }
                     })),
                 None => Button::new("close-import")
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
                     .label("Cerrar")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ImportEvent::Close))),
             })
@@ -496,44 +526,35 @@ fn thousands(n: u64) -> String {
     text
 }
 
-fn status(id: &'static str, text: String, color: Option<Hsla>) -> impl IntoElement {
-    let text = SharedString::from(text);
-    div()
-        .id(id)
-        .role(Role::Status)
-        .aria_label(text.clone())
-        .test_support()
-        .when_some(color, |status, color| status.text_color(color))
-        .child(text)
-}
-
 impl Render for ImportView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
-        let (message, failed) = self.message();
+        let (message, tone) = self.message();
         let waiting = !self.is_running() && self.progress.end.is_none();
         let layout = match &self.content {
             Content::Rows { sheet, .. } if waiting => Some(sheet.layout),
             _ => None,
         };
-        let warnings = self.warnings().join(" ");
+        let (warnings, seriousness) = self.warnings();
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .px_1()
+            .truncate()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(self.title());
         div()
             .id("import-panel")
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title()))
-            .child(status("import-status", message, failed.then_some(danger)))
+            .child(style::bar(cx).child(title).child(self.render_buttons(cx)))
+            .child(style::notice("import-status", tone, message, cx))
             .children((waiting && !warnings.is_empty()).then(|| {
-                let color = if self.production { danger } else { muted };
-                div()
-                    .text_sm()
-                    .child(status("import-warning", warnings, Some(color)))
+                let text = warnings.join(" ");
+                style::notice("import-warning", seriousness, text, cx)
             }))
             .children(layout.and_then(|layout| self.render_layout(layout, cx)))
-            .child(self.render_buttons(cx))
             .children(self.render_columns(cx))
     }
 }

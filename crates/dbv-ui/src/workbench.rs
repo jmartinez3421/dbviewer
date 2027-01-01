@@ -773,6 +773,7 @@ impl Workbench {
                 Button::new("importing")
                     .ghost()
                     .small()
+                    .icon(IconName::Upload)
                     .label("Importación")
                     .selected(matches!(self.panel, Some(Panel::Import)))
                     .on_click(cx.listener(|bench, _, _, cx| {

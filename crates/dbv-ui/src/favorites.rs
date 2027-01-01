@@ -11,9 +11,10 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
+    assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -22,7 +23,7 @@ use gpui_kit::{
     px, uniform_list,
 };
 
-use crate::{history::one_line, query::QueryView};
+use crate::{history::one_line, query::QueryView, style};
 
 actions!(favorites, [Dismiss]);
 
@@ -139,7 +140,7 @@ impl SaveBar {
 
 impl Render for SaveBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, danger) = (cx.theme().border, cx.theme().danger);
+        let danger = cx.theme().danger;
         let confirm = match self.taken {
             true => Button::new("replace-favorite")
                 .danger()
@@ -152,16 +153,11 @@ impl Render for SaveBar {
         };
         let notice = self.failure.clone();
         let notice = notice.or_else(|| self.taken.then(|| TAKEN.into()));
-        div()
+        style::bar(cx)
+            .gap_2()
+            .text_sm()
             .key_context(NAME_CONTEXT)
             .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(SaveBarEvent::Dismissed)))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(border)
             .child(
                 div()
                     .flex_shrink_0()
@@ -354,7 +350,7 @@ impl FavoritesView {
                     .aria_label(label)
                     .test_support()
                     .w_full()
-                    .h(px(30.))
+                    .h(px(28.))
                     .pl_3()
                     .pr_2()
                     .flex()
@@ -392,6 +388,7 @@ impl FavoritesView {
                                 Button::new(("rename-favorite", row))
                                     .ghost()
                                     .xsmall()
+                                    .icon(IconName::Pencil)
                                     .label("Renombrar")
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
@@ -402,6 +399,7 @@ impl FavoritesView {
                                 Button::new(("delete-favorite", row))
                                     .ghost()
                                     .xsmall()
+                                    .icon(IconName::Trash)
                                     .label("Borrar")
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         cx.stop_propagation();
@@ -417,7 +415,8 @@ impl FavoritesView {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bar = div().flex().flex_shrink_0().items_center().gap_2().p_2();
+        let bar = style::bar(cx).gap_2().text_sm();
+        let muted = cx.theme().muted_foreground;
         let stop = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             Button::new(id)
                 .small()
@@ -430,6 +429,7 @@ impl FavoritesView {
                     .id("search")
                     .aria_label("Buscar en los favoritos")
                     .small()
+                    .prefix(Icon::new(IconName::Search).xsmall().text_color(muted))
                     .cleanable(true),
             ),
             Some(Asking::Delete(name)) => {
@@ -500,6 +500,7 @@ impl Render for FavoritesView {
                 panel.child(
                     message("favorites-message", text.into())
                         .px_3()
+                        .py_2()
                         .text_color(color),
                 )
             })
