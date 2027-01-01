@@ -15,12 +15,12 @@ use dbv_core::{
     export::Output,
     results::{Cell as Read, Status},
 };
-use dbv_sql::split::statement_is;
 use dbv_sql::{
     effect::{Danger, commits_silently, danger, restructures},
     format::format,
     split,
 };
+use dbv_sql::{source::single_table, split::statement_is};
 use dbv_storage::export::ExportFile;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -769,7 +769,7 @@ impl QueryView {
             return;
         };
         let home = env::home_dir().unwrap_or_default();
-        let name = format!("resultado.{}", format.extension());
+        let name = format!("{}.{}", self.source_name(), format.extension());
         let path = cx.prompt_for_new_path(&home, Some(&name));
         self.failure = None;
         self.choosing = Some(cx.spawn(async move |view, cx| {
@@ -798,13 +798,25 @@ impl QueryView {
         }));
     }
 
+    /// Nombre para un archivo con el resultado que se ve: el de su tabla, si es una.
+    fn source_name(&self) -> String {
+        let source = self.snapshot.sources.get(self.shown);
+        let text = source.and_then(|statement| self.texts.get(*statement));
+        let table = text.and_then(|text| single_table(text, self.tab.syntax()));
+        let named = table.map(|table| table.replace(['/', ':'], "_"));
+        named.unwrap_or_else(|| "resultado".into())
+    }
+
     fn write(
         &mut self,
         result: usize,
-        format: FileFormat,
+        mut format: FileFormat,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let (FileFormat::Sql { table }, Some(name)) = (&mut format, path.file_stem()) {
+            *table = name.to_string_lossy().into_owned();
+        }
         let target = path.clone();
         let open = move || Ok(Box::new(ExportFile::create(&target)?) as Box<dyn Output>);
         let Some(export) = self.tab.export(result, format, open) else {
@@ -945,6 +957,10 @@ impl QueryView {
 
 fn describe(exporting: &Exporting) -> String {
     let rows = count(exporting.progress.rows, "fila", "filas");
+    let rows = match &exporting.progress.table {
+        Some(table) => format!("{rows} para la tabla «{table}»"),
+        None => rows,
+    };
     let path = exporting.path.display();
     let whole = match exporting.arranged {
         true => " Es el resultado entero, sin el filtro ni el orden.",
@@ -1228,6 +1244,7 @@ impl Render for QueryView {
         let explains = !self.tab.syntax().explain.is_empty();
         let panes = self.panes.as_ref();
         let exportable = self.snapshot.results.get(self.shown).is_some();
+        let inserts = self.tab.change_sql().is_some();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
         let (session, session_color) = match self.snapshot.session {
@@ -1387,13 +1404,13 @@ impl Render for QueryView {
                             .child(status),
                     )
                     .children(exportable.then(|| {
-                        let export = |id: &'static str, label, format| {
+                        let export = |id: &'static str, label, format: FileFormat| {
                             Button::new(id)
                                 .ghost()
                                 .xsmall()
                                 .label(label)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.export(format, cx);
+                                    view.export(format.clone(), cx);
                                 }))
                         };
                         div()
@@ -1412,6 +1429,12 @@ impl Render for QueryView {
                             )
                             .child(export("export-csv", "Exportar CSV", FileFormat::Csv))
                             .child(export("export-json", "Exportar JSON", FileFormat::Json))
+                            .children(inserts.then(|| {
+                                let format = FileFormat::Sql {
+                                    table: String::new(),
+                                };
+                                export("export-sql", "Exportar SQL", format)
+                            }))
                     }))
                     .child(
                         div()

@@ -1,16 +1,17 @@
 //! Una conexión abierta: su árbol de objetos y sus pestañas.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use dbv_app::{
     connections::Source,
     drafts::Drafts,
+    import::Kind,
     tab::{End, Outcome, Phase},
 };
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
+    IntoElement, KeyBinding, ParentElement as _, PathPromptOptions, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
     assets::IconName,
     base::TestSupportExt as _,
@@ -27,6 +28,7 @@ use gpui_kit::{
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
     history::{Chosen, HistoryView},
+    import::{ImportEvent, ImportView},
     panes::Pane,
     query::{EditorEvent, QueryView},
     themes,
@@ -94,6 +96,12 @@ pub struct Workbench {
     active: usize,
     /// A la vista en lugar de la pestaña activa.
     history: Option<(Entity<HistoryView>, Subscription)>,
+    /// La última importación. Sigue en marcha aunque se mire otra cosa.
+    importing: Option<(Entity<ImportView>, Subscription)>,
+    /// La importación está a la vista en lugar de la pestaña activa.
+    shows_import: bool,
+    /// Espera a que se elija el archivo que se va a importar.
+    choosing: Option<Task<()>>,
     /// Cierre que espera confirmación, porque revertiría una transacción.
     closing: Option<Closing>,
     /// Algo que se pidió desde el árbol y no se pudo hacer.
@@ -111,12 +119,19 @@ impl EventEmitter<Left> for Workbench {}
 impl Workbench {
     pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let explorer = source.explorer();
-        let explorer = cx.new(|cx| ExplorerView::new(explorer, window, cx));
+        let importable = source.importer().is_some();
+        let explorer = cx.new(|cx| {
+            let mut view = ExplorerView::new(explorer, window, cx);
+            view.set_importable(importable);
+            view
+        });
         let events = cx.subscribe_in(
             &explorer,
             window,
             |bench, _, event, window, cx| match event {
                 ExplorerEvent::Data(path) => bench.show_data(path, window, cx),
+                ExplorerEvent::Import(path) => bench.choose_file(Some(path.clone()), cx),
+                ExplorerEvent::RunFile => bench.choose_file(None, cx),
                 ExplorerEvent::Definition(path, definition) => {
                     let name = path.last().map_or("", String::as_str);
                     bench.failure = None;
@@ -138,6 +153,9 @@ impl Workbench {
             tabs: Vec::new(),
             active: 0,
             history: None,
+            importing: None,
+            shows_import: false,
+            choosing: None,
             closing: None,
             failure: None,
             saving: None,
@@ -212,6 +230,7 @@ impl Workbench {
         });
         self.active = self.tabs.len() - 1;
         self.history = None;
+        self.shows_import = false;
         self.closing = None;
         self.failure = None;
         cx.notify();
@@ -282,6 +301,7 @@ impl Workbench {
     }
 
     fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shows_import = false;
         self.history = match self.history.take() {
             Some(_) => None,
             None => {
@@ -295,6 +315,69 @@ impl Workbench {
             }
         };
         cx.notify();
+    }
+
+    /// Pregunta qué archivo importar. Sin `table`, es un script.
+    fn choose_file(&mut self, table: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.failure = None;
+        if self.is_importing(cx) {
+            self.shows_import = true;
+            self.failure = Some("Espera a que termine la importación en marcha.".into());
+            return cx.notify();
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Importar".into()),
+        });
+        self.choosing = Some(cx.spawn(async move |bench, cx| {
+            let chosen = chosen.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.choosing = None;
+                match chosen {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            bench.import(path, table, cx);
+                        }
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(error)) => {
+                        let message = format!("No se pudo elegir el archivo: {error}");
+                        bench.failure = Some(message.into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn import(&mut self, path: PathBuf, table: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let Some(importer) = self.source.importer() else {
+            return;
+        };
+        // Un script dice por sí mismo a qué tablas van sus filas.
+        let table = table.filter(|_| Kind::of(&path) == Kind::Rows);
+        let production = self.source.is_production();
+        let view = cx.new(|cx| ImportView::new(importer, path, table, production, cx));
+        let events = cx.subscribe(&view, |bench, _, event, cx| {
+            match event {
+                ImportEvent::Close => {
+                    bench.importing = None;
+                    bench.shows_import = false;
+                }
+                ImportEvent::Restructured => bench.explorer.read(cx).refresh(),
+            }
+            cx.notify();
+        });
+        self.importing = Some((view, events));
+        self.history = None;
+        self.shows_import = true;
+    }
+
+    fn is_importing(&self, cx: &App) -> bool {
+        let importing = self.importing.as_ref();
+        importing.is_some_and(|(view, _)| view.read(cx).is_running())
     }
 
     fn show_data(&mut self, path: &[String], window: &mut Window, cx: &mut Context<Self>) {
@@ -322,8 +405,11 @@ impl Workbench {
         }
     }
 
-    /// Cerrar eso revertiría alguna transacción o perdería cambios de una tabla.
+    /// Cerrar eso cortaría una importación, revertiría alguna transacción o perdería cambios de una tabla.
     fn any_open(&self, closing: Closing, cx: &App) -> bool {
+        if matches!(closing, Closing::Everything(_)) && self.is_importing(cx) {
+            return true;
+        }
         let mut closed = self.closed_by(closing).iter();
         closed.any(|tab| {
             let query = tab.query.read(cx);
@@ -369,6 +455,7 @@ impl Workbench {
                 let place = bench.tabs.iter().position(|tab| tab.query == stuck);
                 bench.active = place.unwrap_or(bench.active);
                 bench.history = None;
+                bench.shows_import = false;
                 let message = "No se ha cerrado nada: esta transacción no se pudo confirmar.";
                 bench.failure = Some(message.into());
                 cx.notify();
@@ -390,6 +477,7 @@ impl Workbench {
             if let Closing::Tab(index) = closing {
                 self.active = index;
                 self.history = None;
+                self.shows_import = false;
             }
             cx.notify();
             return;
@@ -423,18 +511,21 @@ impl Workbench {
                 open |= query.in_transaction();
                 changed |= query.has_changes(cx);
             }
+            let importing = matches!(closing, Closing::Everything(_)) && self.is_importing(cx);
             let question = match (closing, open, changed) {
+                _ if importing => "Hay una importación en marcha, que se cancelaría.",
                 (Closing::Tab(_), _, false) => "La pestaña tiene una transacción abierta.",
                 (Closing::Everything(_), _, false) => "Hay pestañas con una transacción abierta.",
                 (_, false, true) => "Hay cambios en la tabla sin aplicar.",
                 (_, true, true) => "Hay una transacción abierta y cambios en la tabla sin aplicar.",
             };
             let leave = match open {
+                _ if importing => "Cancelar y cerrar",
                 true => "Revertir y cerrar",
                 false => "Descartar y cerrar",
             };
             // Confirmar la transacción no aplicaría los cambios de la tabla.
-            let commits = open && !changed;
+            let commits = open && !changed && !importing;
             let mut open = self.closed_by(closing).iter().map(|tab| tab.query.read(cx));
             let can_commit = open.all(|query| {
                 let snapshot = query.tab().snapshot();
@@ -515,7 +606,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let active = index == self.active && self.history.is_none();
+                let active = index == self.active && self.history.is_none() && !self.shows_import;
                 div()
                     .id(("tab", index))
                     .role(Role::Tab)
@@ -539,6 +630,7 @@ impl Workbench {
                     .on_click(cx.listener(move |bench, _, _, cx| {
                         bench.active = index;
                         bench.history = None;
+                        bench.shows_import = false;
                         bench.closing = None;
                         bench.failure = None;
                         cx.notify();
@@ -575,6 +667,18 @@ impl Workbench {
                     .on_click(cx.listener(|bench, _, window, cx| bench.reopen(window, cx))),
             )
             .child(div().flex_1())
+            .children(self.importing.as_ref().map(|_| {
+                Button::new("importing")
+                    .ghost()
+                    .small()
+                    .label("Importación")
+                    .selected(self.shows_import)
+                    .on_click(cx.listener(|bench, _, _, cx| {
+                        bench.shows_import = !bench.shows_import;
+                        bench.history = None;
+                        cx.notify();
+                    }))
+            }))
             .child(
                 Button::new("history")
                     .ghost()
@@ -609,9 +713,11 @@ pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyEle
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
-        let content = match &self.history {
-            Some((history, _)) => Some(history.clone().into_any_element()),
-            None => {
+        let importing = self.importing.as_ref().filter(|_| self.shows_import);
+        let content = match (importing, &self.history) {
+            (Some((importing, _)), _) => Some(importing.clone().into_any_element()),
+            (_, Some((history, _))) => Some(history.clone().into_any_element()),
+            _ => {
                 let tab = self.tabs.get(self.active);
                 tab.map(|tab| tab.query.clone().into_any_element())
             }

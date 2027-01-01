@@ -10,6 +10,7 @@ pub mod edit;
 pub mod explorer;
 pub mod export;
 pub mod history;
+pub mod import;
 mod journal;
 pub mod panes;
 pub mod tab;

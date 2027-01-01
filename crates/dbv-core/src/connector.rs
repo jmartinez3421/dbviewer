@@ -194,7 +194,8 @@ pub trait Session: Send {
     /// Claves e índices de un objeto. Un índice que solo sostiene una clave no se repite.
     fn keys<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Key>>>;
 
-    /// Describe la tabla de la que salió una columna, para cambiar sus filas. Si no se
+    /// Describe la tabla de la que salió una columna, para cambiar sus filas. También
+    /// admite la ruta completa de la tabla, como en [`Session::list`]. Si no se
     /// pueden cambiar con seguridad, falla con [`ErrorKind::Unsupported`] y el motivo.
     ///
     /// [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
@@ -239,6 +240,8 @@ pub enum Transaction {
     Rollback,
     Savepoint(String),
     RollbackTo(String),
+    /// Olvida el punto y conserva los cambios.
+    Release(String),
 }
 
 /// Resultados leídos por demanda. Sin llamadas a `next` no se lee del servidor.

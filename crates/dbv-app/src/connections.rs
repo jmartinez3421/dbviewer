@@ -20,7 +20,8 @@ use dbv_core::{
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
 use crate::{
-    drafts::Drafts, explorer::Explorer, history::History, journal::Queue, panes::Panes, tab::Tab,
+    drafts::Drafts, explorer::Explorer, history::History, import::Importer, journal::Queue,
+    panes::Panes, tab::Tab,
 };
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
@@ -129,6 +130,16 @@ impl Source {
     /// Conecta y lee el primer nivel de objetos.
     pub fn explorer(&self) -> Explorer {
         Explorer::open(
+            &self.runtime,
+            self.connector.clone(),
+            self.target.clone(),
+            self.credentials.clone(),
+        )
+    }
+
+    /// Lleva archivos a la base de datos. `None` si el motor no lo admite.
+    pub fn importer(&self) -> Option<Importer> {
+        Importer::new(
             &self.runtime,
             self.connector.clone(),
             self.target.clone(),

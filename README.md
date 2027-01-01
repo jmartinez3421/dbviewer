@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, transacciones manuales y exportación a CSV y JSON.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, transacciones manuales, exportación a CSV, JSON y SQL, e importación de esos mismos formatos.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -18,6 +18,7 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcc
 | `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://` |
 | `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
 | `cargo test --workspace` | Ejecuta las pruebas |
+| `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra un PostgreSQL y un MySQL locales |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |
 | `cargo run --release -p dbv-ui --example measure` | Mide la aplicación completa; tarda alrededor de un minuto |
 | `cargo run --release -p spike-grid` | Abre la prueba de la tabla con un millón de filas |
@@ -47,6 +48,15 @@ Una consulta sobre una sola tabla se puede editar si el resultado incluye su cla
 - Nada se escribe en la base hasta que pulsas «Revisar cambios», ves el SQL y lo aplicas. Ese SQL es exactamente el que se ejecuta.
 - Se aplican todos los cambios o ninguno. Si alguien tocó una de las filas desde que se leyó, no se escribe nada y se señala cuál.
 - En modo manual, los cambios quedan en tu transacción hasta que la confirmes.
+
+## Importar y exportar
+
+- «Exportar SQL» escribe sentencias `insert` para la tabla de la que salieron las filas. Si la consulta une varias, usan el nombre del archivo. Las columnas que calcula el servidor no se escriben.
+- El botón de importar de cada tabla del árbol lee un CSV o un JSON (una lista de objetos, o uno por línea), en UTF-8. El separador y la correspondencia entre columnas se averiguan y se pueden cambiar. Se añaden todas las filas o ninguna, y si una falla se dice cuál.
+- En un CSV, un valor vacío es un nulo y `""`, un texto vacío. Es lo mismo que escribe la exportación.
+- Importar filas con su propio número no adelanta la secuencia de PostgreSQL: si después fallan los `insert` por clave repetida, hay que ajustarla con `setval`.
+- El botón de al lado del filtro ejecuta un archivo SQL de hasta 256 MB, también los de `mysqldump` y los de `pg_dump --inserts`. Si el archivo maneja sus propias transacciones, o cambia la estructura en MySQL, un fallo no deshace lo anterior; se avisa antes de empezar.
+- Importar usa su propia conexión: no ve las tablas temporales ni los cambios sin confirmar de las pestañas.
 
 ## Estructura
 

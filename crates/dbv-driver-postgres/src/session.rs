@@ -227,6 +227,7 @@ impl Session for PgSession {
                 Transaction::Rollback => "ROLLBACK".to_owned(),
                 Transaction::Savepoint(name) => format!("SAVEPOINT {}", quote(name)),
                 Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
+                Transaction::Release(name) => format!("RELEASE SAVEPOINT {}", quote(name)),
             };
             self.settle().await?;
             // PostgreSQL la revertiría y diría que fue bien.

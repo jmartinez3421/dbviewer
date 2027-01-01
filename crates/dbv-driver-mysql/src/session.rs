@@ -206,6 +206,7 @@ impl Session for MySession {
                 Transaction::Rollback => "ROLLBACK".to_owned(),
                 Transaction::Savepoint(name) => format!("SAVEPOINT {}", quote(name)),
                 Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
+                Transaction::Release(name) => format!("RELEASE SAVEPOINT {}", quote(name)),
             };
             if command == Transaction::Begin {
                 // Hay que saber cómo acabó la operación anterior.

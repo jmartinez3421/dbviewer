@@ -14,7 +14,7 @@ use dbv_core::{
         Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
         Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
-    edit::{Change, NewValue, statement},
+    edit::{Change, Insert, NewValue, statement},
     error::{DbError, ErrorKind},
     page::ValueRef,
     value::{Column, LogicalType, TemporalKind, Value},
@@ -758,4 +758,36 @@ async fn only_tables_with_a_safe_key_can_be_edited() {
     assert_eq!(error.kind, ErrorKind::Unsupported);
     let error = s.table(&["1".to_owned()]).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn rows_from_elsewhere_keep_their_number() {
+    let mut session = open().await;
+    let session = session.as_mut();
+    one(session, "drop table if exists \"Llegan\"").await;
+    let create = "create table \"Llegan\" (id int generated always as identity primary key, \
+                  doble int generated always as (1 + 1) stored, a jsonb)";
+    one(session, create).await;
+    let path = ["public", "Llegan"].map(str::to_owned);
+    let table = session.table(&path).await.unwrap();
+    assert_eq!(table.path, path);
+    let loadable: Vec<_> = table.columns.iter().map(|c| c.loadable()).collect();
+    assert_eq!(loadable, [true, false, true]);
+    let sql = PostgresConnector.change_sql().unwrap();
+    let insert = Insert::new(sql, &path, ["id", "a"], table.columns[0].numbered);
+    let rows = ["(7, '{}')", "(9, null)"].map(str::to_owned);
+    let savepoint = Transaction::Savepoint("s".into());
+    session.transaction(Transaction::Begin).await.unwrap();
+    session.transaction(savepoint).await.unwrap();
+    assert_eq!(
+        one(session, &insert.statement(&rows)).await.affected,
+        Some(2)
+    );
+    let release = Transaction::Release("s".into());
+    session.transaction(release).await.unwrap();
+    session.transaction(Transaction::Commit).await.unwrap();
+    let missing = ["public", "no existe"].map(str::to_owned);
+    assert!(session.table(&missing).await.is_err());
+    one(session, "drop table \"Llegan\"").await;
 }

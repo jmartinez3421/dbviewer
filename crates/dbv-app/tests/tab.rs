@@ -613,6 +613,35 @@ async fn exporting_reads_what_was_not_shown() {
 }
 
 #[tokio::test]
+async fn rows_are_exported_as_inserts() {
+    let f = open();
+    let format = || Format::Sql {
+        table: "copia".into(),
+    };
+    // Aún no se ha leído entero, así que la tabla se describe con otra conexión.
+    f.run("select 1200");
+    f.paused().await;
+    let file = FakeFile::default();
+    let export = file.export(&f.tab, format());
+    assert_eq!(ended(&export).await, (1200, WHOLE));
+    // La tabla está en el esquema por defecto.
+    assert_eq!(export.progress().borrow().table.as_deref(), Some("tabla"));
+    let text = file.text();
+    let head = "insert into tabla (id, nombre, importe) values\n(0, null, 0.10),\n(1, 'fila 1'";
+    assert!(text.starts_with(head), "{text}");
+    assert_eq!(text.matches("insert into").count(), 3);
+    assert_eq!(text.matches(";\n").count(), 3);
+    assert!(text.ends_with("1199.10);\n"));
+
+    // Sin una tabla de origen, se usa el nombre que se dio.
+    f.run("rows 1");
+    f.finished().await;
+    let file = FakeFile::default();
+    ended(&file.export(&f.tab, format())).await;
+    assert!(file.text().starts_with("insert into copia ("));
+}
+
+#[tokio::test]
 async fn an_interrupted_export_says_what_is_missing() {
     let f = open_with(mock(), SMALL, FakeDisk { full: true });
     f.run("rows 100000");

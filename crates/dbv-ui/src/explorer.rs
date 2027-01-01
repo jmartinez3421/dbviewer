@@ -33,6 +33,10 @@ pub enum ExplorerEvent {
     Data(Path),
     /// Ver el texto que crea un objeto, ya leído, o por qué no se pudo leer.
     Definition(Path, DbResult<String>),
+    /// Añadir a una tabla las filas de un archivo.
+    Import(Path),
+    /// Ejecutar un archivo con sentencias.
+    RunFile,
 }
 
 pub struct ExplorerView {
@@ -41,6 +45,8 @@ pub struct ExplorerView {
     filter: Entity<InputState>,
     /// DDL que se está leyendo. Pedir otro lo sustituye.
     defining: Option<Task<()>>,
+    /// El motor admite importar archivos.
+    importable: bool,
     _filtering: Subscription,
     _changes: Task<()>,
 }
@@ -74,9 +80,15 @@ impl ExplorerView {
             explorer,
             filter,
             defining: None,
+            importable: false,
             _filtering: filtering,
             _changes: listen,
         }
+    }
+
+    /// Ofrece importar archivos.
+    pub fn set_importable(&mut self, importable: bool) {
+        self.importable = importable;
     }
 
     /// Vuelve a leer los objetos, sin cerrar los que están abiertos.
@@ -134,6 +146,7 @@ impl ExplorerView {
             Content::Object { name, kind, open } => {
                 let (path, kind, open) = (row.path.clone(), *kind, *open);
                 let (data, definition) = (path.clone(), path.clone());
+                let target = path.clone();
                 let arrow = if open {
                     IconName::ChevronDown
                 } else {
@@ -165,6 +178,19 @@ impl ExplorerView {
                             )
                         },
                     )
+                    .when(self.importable && kind == ObjectKind::Table, |line| {
+                        line.child(
+                            Button::new(("import", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Upload)
+                                .tooltip("Importar filas de un archivo")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(ExplorerEvent::Import(target.clone()));
+                                })),
+                        )
+                    })
                     .when(!kind.is_container(), |line| {
                         line.child(
                             Button::new(("data", index))
@@ -308,7 +334,15 @@ impl Render for ExplorerView {
                             .icon(IconName::RefreshCw)
                             .tooltip("Actualizar")
                             .on_click(cx.listener(|view, _, _, _| view.explorer.refresh())),
-                    ),
+                    )
+                    .children(self.importable.then(|| {
+                        Button::new("run-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FileUp)
+                            .tooltip("Ejecutar un archivo SQL")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::RunFile)))
+                    })),
             )
             .when(filtered && self.rows.is_empty(), |panel| {
                 let text = "Nada coincide con el filtro.";

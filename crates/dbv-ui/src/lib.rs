@@ -9,6 +9,7 @@ pub mod grid;
 pub mod highlight;
 pub mod history;
 pub mod icons;
+pub mod import;
 pub mod inspect;
 mod panes;
 mod preview;

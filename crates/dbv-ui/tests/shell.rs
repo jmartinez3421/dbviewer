@@ -12,6 +12,7 @@ use dbv_core::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
         TestReport, TunnelAuth,
     },
+    edit::ChangeSql,
     error::{DbError, ErrorKind},
     panes::PaneStore as _,
     profile::{ProfileStore as _, SecretKind, SecretStore as _},
@@ -52,6 +53,10 @@ impl Connector for FakePostgres {
         self.0.preview(object)
     }
 
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        self.0.change_sql()
+    }
+
     fn namespace(&self, target: &Target) -> Vec<String> {
         self.0.namespace(target)
     }
@@ -85,12 +90,16 @@ struct Stores {
 }
 
 fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
+    open_engine(cx, MockConnector::new(Profile::Relational))
+}
+
+fn open_engine(cx: &mut TestAppContext, engine: MockConnector) -> (Fixture<'_>, Stores) {
     let stores = Stores {
         workspace: Arc::new(Workspace::in_memory()),
         secrets: Arc::default(),
     };
     let fixture = common::open(cx, |runtime, window, cx| {
-        let engine = FakePostgres(MockConnector::new(Profile::Relational));
+        let engine = FakePostgres(engine);
         let connections = Connections::new(
             runtime.clone(),
             vec![Arc::new(engine)],
@@ -670,4 +679,72 @@ fn panes_keep_the_size_they_were_given(cx: &mut TestAppContext) {
     f.click(("open", 0_usize));
     f.wait("la consulta", |f| f.exists("run"));
     assert!(f.bounds("status").bottom() <= px(800.));
+}
+
+/// Elige un archivo y espera a que se lea. Hay que conservarlo: se lee otra vez al importar.
+#[must_use]
+fn choose(
+    f: &mut Fixture<'_>,
+    button: impl Into<gpui_kit::ElementId>,
+    text: &str,
+) -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    f.click(button);
+    f.choose_file(file.path());
+    f.wait("la lectura", |f| {
+        let status = f.label("import-status");
+        !status.is_empty() && !status.contains("Leyendo")
+    });
+    file
+}
+
+#[gpui_kit::test]
+fn rows_are_imported_into_a_table(cx: &mut TestAppContext) {
+    // La única que el motor simulado sabe describir.
+    let engine = MockConnector::new(Profile::Relational).with_table("tabla", &["id"], &[]);
+    let (mut f, _) = open_engine(cx, engine);
+    enter(&mut f);
+    f.wait("los esquemas", |f| f.exists(("node", 0_usize)));
+    f.click(("node", 0_usize));
+    f.wait("las tablas", |f| f.exists(("import", 1_usize)));
+    let _file = choose(&mut f, ("import", 1_usize), "ID;otra\n1;a\n2;b\n");
+    assert_eq!(f.label("import-status"), "El archivo tiene 2 filas.");
+    assert!(f.shows("Se añaden todas las filas o ninguna."));
+    f.click("start-import");
+    f.wait("el final", |f| {
+        f.label("import-status") == "Importado: 2 filas."
+    });
+    // Las pestañas siguen ahí, y se puede volver a la importación.
+    f.click(("tab", 0_usize));
+    assert!(f.exists("run"));
+    f.click("importing");
+    f.click("close-import");
+    assert!(f.exists("run") && !f.exists("importing"));
+
+    let _file = choose(&mut f, ("import", 1_usize), "id,nombre\n1,a\n2,imposible\n");
+    f.click("start-import");
+    let failed = "Línea 3: Orden desconocida. No se ha importado nada.";
+    f.wait("el fallo", |f| f.label("import-status") == failed);
+}
+
+#[gpui_kit::test]
+fn a_file_with_statements_is_run(cx: &mut TestAppContext) {
+    let (mut f, _) = open(cx);
+    enter(&mut f);
+    f.wait("el botón", |f| f.exists("run-file"));
+    let _file = choose(&mut f, "run-file", "write;\nwrite;\nsleep 600000;");
+    assert_eq!(f.label("import-status"), "El archivo tiene 3 sentencias.");
+    f.click("start-import");
+    f.wait("el avance", |f| {
+        f.label("import-status").starts_with("2 de 3")
+    });
+    // Salir la cortaría.
+    f.click("back");
+    assert!(f.exists("leave"));
+    f.click("stay");
+    f.click("cancel-import");
+    f.wait("el final", |f| {
+        f.label("import-status") == "Cancelado. No se ha guardado nada."
+    });
 }

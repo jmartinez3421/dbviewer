@@ -257,7 +257,9 @@ impl MockSession {
             (Transaction::Begin, Ready) => Ok(InTransaction),
             (Transaction::Commit, InTransaction)
             | (Transaction::Rollback, InTransaction | FailedTransaction) => Ok(Ready),
-            (Transaction::Savepoint(_), InTransaction) => Ok(InTransaction),
+            (Transaction::Savepoint(_) | Transaction::Release(_), InTransaction) => {
+                Ok(InTransaction)
+            }
             (Transaction::RollbackTo(_), InTransaction | FailedTransaction) => Ok(InTransaction),
             _ => Err(DbError::new(
                 ErrorKind::Server,
@@ -462,6 +464,7 @@ impl Session for MockSession {
                 native_type: column.native_type,
                 logical_type: column.logical_type,
                 writable: true,
+                numbered: false,
             });
             Ok(Table {
                 path: TABLE.map(str::to_owned).into(),
@@ -519,6 +522,8 @@ impl Command {
             ["begin"] => Some(Self::Begin),
             ["write"] => Some(Self::Write { rows: 1 }),
             ["select", .., n] => n.parse().ok().map(|total| Self::Select { total }),
+            // Un valor que la tabla no admite.
+            ["insert", ..] if text.contains("imposible") => None,
             ["update" | "insert" | "delete", ..] if text.contains("principal.tabla") => {
                 Some(Self::Write {
                     rows: u64::from(!text.contains("conflicto")),
