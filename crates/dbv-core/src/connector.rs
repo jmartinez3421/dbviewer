@@ -13,7 +13,7 @@
 //!
 //! [`ErrorKind::Cancelled`]: crate::error::ErrorKind::Cancelled
 
-use std::{collections::BTreeMap, fmt, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
 use crate::{
     capabilities::Capabilities,
@@ -32,12 +32,16 @@ pub trait Connector: Send + Sync {
 
     /// Prueba la conexión y detalla cada etapa intentada, en orden.
     /// La primera que falla es la última del informe.
-    fn test<'a>(&'a self, target: &'a Target, secret: &'a Secret) -> BoxFuture<'a, TestReport>;
+    fn test<'a>(
+        &'a self,
+        target: &'a Target,
+        credentials: &'a Credentials,
+    ) -> BoxFuture<'a, TestReport>;
 
     fn open<'a>(
         &'a self,
         target: &'a Target,
-        secret: &'a Secret,
+        credentials: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>>;
 }
 
@@ -48,8 +52,39 @@ pub struct Target {
     pub port: u16,
     pub user: String,
     pub database: String,
+    /// Servidor SSH por el que hay que pasar.
+    pub tunnel: Option<Tunnel>,
     /// Opciones propias del motor.
     pub options: BTreeMap<String, String>,
+}
+
+/// Servidor SSH intermedio. El destino se resuelve y se alcanza desde él.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tunnel {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: TunnelAuth,
+    /// Archivo con las claves de servidor aceptadas. Por defecto,
+    /// `~/.ssh/known_hosts`.
+    pub known_hosts: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelAuth {
+    /// Claves del agente SSH del sistema.
+    Agent,
+    Password,
+    /// Archivo de clave privada, con o sin contraseña.
+    Key(PathBuf),
+}
+
+/// Secretos de una conexión. Los que no hagan falta quedan vacíos.
+#[derive(Debug, Clone, Default)]
+pub struct Credentials {
+    pub password: Secret,
+    /// Contraseña del servidor SSH o de su clave privada.
+    pub tunnel: Secret,
 }
 
 /// Secreto en memoria. No se puede mostrar ni registrar por accidente.

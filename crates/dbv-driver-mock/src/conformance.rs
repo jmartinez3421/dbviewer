@@ -9,7 +9,7 @@ use std::{collections::HashSet, time::Duration};
 use dbv_core::{
     capabilities::Cancellation,
     connector::{
-        CancelOutcome, Connector, Demand, ExecutionId, Request, ResultStream, Secret, Session,
+        CancelOutcome, Connector, Credentials, Demand, ExecutionId, Request, ResultStream, Session,
         SessionState, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
@@ -23,7 +23,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 pub struct Harness {
     pub connector: Box<dyn Connector>,
     pub target: Target,
-    pub secret: Secret,
+    pub credentials: Credentials,
     pub queries: Queries,
 }
 
@@ -56,7 +56,7 @@ pub async fn run(harness: &Harness) {
 }
 
 pub async fn test_reports_every_stage(h: &Harness) {
-    let report = within(h.connector.test(&h.target, &h.secret)).await;
+    let report = within(h.connector.test(&h.target, &h.credentials)).await;
     assert!(report.is_ok(), "la prueba de conexión falló: {report:?}");
     assert!(
         report.stages.is_sorted_by(|a, b| a.0 < b.0),
@@ -259,7 +259,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 }
 
 async fn open(h: &Harness) -> Box<dyn Session> {
-    let session = within(h.connector.open(&h.target, &h.secret))
+    let session = within(h.connector.open(&h.target, &h.credentials))
         .await
         .expect("no se pudo abrir la sesión");
     assert_eq!(session.state(), SessionState::Ready);

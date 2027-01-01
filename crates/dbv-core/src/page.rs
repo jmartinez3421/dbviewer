@@ -1,8 +1,13 @@
 //! Páginas de resultados inmutables, guardadas por columnas.
 
+use std::{
+    mem,
+    time::{Duration, Instant},
+};
+
 use serde::{Deserialize, Serialize};
 
-use crate::value::Value;
+use crate::{connector::Demand, value::Value};
 
 /// Bloque inmutable de filas consecutivas de un conjunto de resultados.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,6 +294,73 @@ impl Bitmap {
     }
 }
 
+/// Reparte en páginas las filas que entrega un motor, según lo que se pida.
+#[derive(Debug)]
+pub struct Pager {
+    page: PageBuilder,
+    columns: usize,
+    bytes: usize,
+    rows: u64,
+    started: Instant,
+}
+
+impl Pager {
+    /// Tiempo que una página incompleta espera a la fila siguiente.
+    const PATIENCE: Duration = Duration::from_millis(50);
+
+    pub fn new(columns: usize) -> Self {
+        Self {
+            page: PageBuilder::new(0, columns),
+            columns,
+            bytes: 0,
+            rows: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// Filas recibidas, también las que aún no están en ninguna página entregada.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Añade una fila y devuelve las páginas que hayan quedado completas.
+    pub fn push(&mut self, row: Vec<Value>, demand: Demand) -> impl Iterator<Item = Page> + use<> {
+        let bytes: usize = row.iter().map(Value::byte_size).sum();
+        let before = if self.bytes + bytes > demand.max_bytes {
+            self.flush()
+        } else {
+            None
+        };
+        if self.page.is_empty() {
+            self.started = Instant::now();
+        }
+        self.page.push_row(row);
+        self.bytes += bytes;
+        self.rows += 1;
+        let after = if self.page.rows() >= demand.max_rows {
+            self.flush()
+        } else {
+            None
+        };
+        before.into_iter().chain(after)
+    }
+
+    /// Entrega la página incompleta, si tiene alguna fila.
+    pub fn flush(&mut self) -> Option<Page> {
+        if self.page.is_empty() {
+            return None;
+        }
+        self.bytes = 0;
+        let next = PageBuilder::new(self.rows, self.columns);
+        Some(mem::replace(&mut self.page, next).finish())
+    }
+
+    /// Momento en que conviene entregar la página aunque esté incompleta.
+    pub fn due(&self) -> Option<Instant> {
+        (!self.page.is_empty()).then(|| self.started + Self::PATIENCE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +455,42 @@ mod tests {
     fn integers_are_stored_compactly() {
         let page = page((0..640).map(|i| vec![Value::Int(i)]).collect());
         assert_eq!(page.byte_size(), 640 * 8 + 80);
+    }
+
+    #[test]
+    fn the_pager_respects_both_limits() {
+        let pages = |max_rows, max_bytes| {
+            let demand = Demand {
+                max_rows,
+                max_bytes,
+            };
+            let mut pager = Pager::new(1);
+            let mut pages = Vec::new();
+            for n in 0..5 {
+                pages.extend(pager.push(vec![Value::Int(n)], demand));
+            }
+            pages.extend(pager.flush());
+            assert_eq!((pager.rows(), pager.due()), (5, None));
+            let pages = pages.iter().map(|page| (page.first_row(), page.rows()));
+            pages.collect::<Vec<_>>()
+        };
+        let row = Value::Int(0).byte_size();
+        assert_eq!(pages(2, usize::MAX), [(0, 2), (2, 2), (4, 1)]);
+        assert_eq!(pages(100, 3 * row), [(0, 3), (3, 2)]);
+        // Una fila mayor que el límite ocupa su propia página.
+        assert_eq!(pages(100, 1), [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn an_incomplete_page_becomes_due() {
+        let mut pager = Pager::new(1);
+        assert_eq!(pager.due(), None);
+        assert!(
+            pager
+                .push(vec![Value::Null], Demand::default())
+                .next()
+                .is_none()
+        );
+        assert!(pager.due().is_some());
     }
 }

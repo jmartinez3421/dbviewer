@@ -109,3 +109,43 @@ Servidor local en la máquina Linux virtual (2027-01-01), con `cargo run --relea
 - Tabla de origen de cada columna, necesaria para editar.
 - Recortar los valores muy grandes: ahora cada fila se recibe entera en memoria.
 - Los vectores llegan como texto, sin separar sus elementos.
+
+## MySQL y túneles SSH
+
+`crates/dbv-driver-mysql` supera la suite común contra un MySQL 8.0 real, sin TLS, con TLS y a través de SSH. Otras 12 pruebas cubren lo propio del motor. Los dos conectores comparten los túneles de `crates/dbv-transport`, probados contra un servidor OpenSSH.
+
+### Cómo queda
+
+1. **Cada operación de MySQL corre en su propia tarea.** mysql_async no tolera que se abandone una lectura a medias; la tarea se queda con la conexión y la devuelve al terminar. También forma las páginas: pasar las filas de un hilo a otro duplicaba el tiempo de lectura.
+2. **Cancelar usa `KILL QUERY` desde otra conexión.** La sesión sigue viva y la transacción abierta se conserva. Como en PostgreSQL, ninguna operación empieza con una cancelación en camino.
+3. **Empezar una transacción con otra abierta es un error.** MySQL confirmaría la primera sin avisar.
+4. **Los avisos del servidor se muestran tras cada sentencia**, hasta 20.
+5. **Un túnel sirve a la sesión y a sus cancelaciones.** tokio-postgres usa el canal directamente. mysql_async necesita un puerto local, que admite una sola conexión y solo desde la propia máquina.
+6. **Un servidor SSH desconocido, o cuya clave haya cambiado, se rechaza** según `~/.ssh/known_hosts`. El mensaje incluye la huella para que la interfaz pueda preguntar.
+
+mysql_async se conecta por defecto al MySQL de la propia máquina cuando la dirección es local. Con un túnel sería el servidor equivocado, así que está desactivado.
+
+### Cambios en los contratos
+
+- `Target` incluye un túnel opcional y los conectores reciben `Credentials`, con el secreto de la base de datos y el del túnel.
+- El reparto de filas en páginas está en `dbv-core` (`Pager`), porque ambos conectores lo necesitan.
+
+### Mediciones
+
+Servidor local en la máquina Linux virtual (2027-01-01), con `cargo run --release -p dbv-driver-mysql --example million`.
+
+| Medida | Resultado |
+| --- | --- |
+| Leer un millón de filas y 20 columnas (505 MB) | 3,4 s |
+| Primera página | 2,4 ms |
+| Memoria máxima del proceso, sin guardar las páginas | 13 MB |
+| Cancelar, peor de 20 | 1,6 ms |
+
+El cliente oficial `mysql` tarda 3,2 s en la misma lectura.
+
+### Pendiente
+
+- Con `verify-full`, MySQL acepta las autoridades públicas habituales, no las del llavero de macOS. Las demás se indican con `tls_ca`.
+- mysql_async permite varias sentencias en un mismo envío. Separarlas será tarea del editor.
+- `~/.ssh/config`, los saltos entre varios servidores SSH y los certificados SSH.
+- La autenticación SSH con contraseña no tiene prueba automática. El agente se probó a mano.

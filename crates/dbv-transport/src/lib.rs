@@ -1,5 +1,7 @@
-//! Conexiones de red y TLS. Los túneles SSH llegarán aquí.
+//! Conexiones de red, TLS y túneles SSH.
 
+pub mod route;
+pub mod ssh;
 pub mod tcp;
 pub mod tls;
 

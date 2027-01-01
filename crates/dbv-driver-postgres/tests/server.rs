@@ -11,14 +11,17 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret, Session,
-        SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret,
+        Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     page::ValueRef,
     value::{Column, LogicalType, TemporalKind, Value},
 };
-use dbv_driver_mock::conformance::{self, Harness, Queries};
+use dbv_driver_mock::{
+    conformance::{self, Harness, Queries},
+    sshd::Sshd,
+};
 use dbv_driver_postgres::PostgresConnector;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -32,12 +35,20 @@ fn target(tls: &str) -> Target {
         port: 5432,
         user: "postgres".into(),
         database: "postgres".into(),
+        tunnel: None,
         options: [("tls".to_owned(), tls.to_owned())].into(),
     }
 }
 
-fn secret() -> Secret {
-    Secret::new("postgres")
+fn secret() -> Credentials {
+    password("postgres")
+}
+
+fn password(password: &str) -> Credentials {
+    Credentials {
+        password: Secret::new(password),
+        ..Credentials::default()
+    }
 }
 
 async fn open() -> Box<dyn Session> {
@@ -105,27 +116,59 @@ async fn first_page(stream: &mut dyn ResultStream) {
 #[ignore = "necesita PostgreSQL"]
 async fn conformance_suite() {
     for tls in ["disable", "require"] {
-        conformance::run(&Harness {
-            connector: Box::new(PostgresConnector),
-            target: target(tls),
-            secret: secret(),
-            queries: Queries {
-                rows: |n| {
-                    format!("select n, 'fila ' || n as nombre from generate_series(1, {n}) n")
-                },
-                slow: "select pg_sleep(60)".into(),
-                invalid: "selec 1".into(),
-                lose_connection: "select pg_terminate_backend(pg_backend_pid())".into(),
-            },
-        })
-        .await;
+        conformance::run(&harness(target(tls))).await;
+    }
+}
+
+fn harness(target: Target) -> Harness {
+    Harness {
+        connector: Box::new(PostgresConnector),
+        target,
+        credentials: secret(),
+        queries: Queries {
+            rows: |n| format!("select n, 'fila ' || n as nombre from generate_series(1, {n}) n"),
+            slow: "select pg_sleep(60)".into(),
+            invalid: "selec 1".into(),
+            lose_connection: "select pg_terminate_backend(pg_backend_pid())".into(),
+        },
     }
 }
 
 #[tokio::test]
 #[ignore = "necesita PostgreSQL"]
+async fn it_works_through_an_ssh_tunnel() {
+    let server = Sshd::start();
+    let target = Target {
+        tunnel: Some(server.tunnel()),
+        ..target("require")
+    };
+    let report = PostgresConnector.test(&target, &secret()).await;
+    let stages: Vec<_> = report.stages.iter().map(|(stage, _)| *stage).collect();
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(stages[..2], [Stage::Tunnel, Stage::Network]);
+    conformance::run(&harness(target)).await;
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn tunnel_failures_name_their_stage() {
+    let server = Sshd::start();
+    let mut target = Target {
+        tunnel: Some(server.tunnel()),
+        ..target("disable")
+    };
+    target.port = 1;
+    let report = PostgresConnector.test(&target, &secret()).await;
+    assert_eq!(report.stages.last().unwrap().0, Stage::Network);
+    drop(server);
+    let report = PostgresConnector.test(&target, &secret()).await;
+    assert_eq!(report.stages.last().unwrap().0, Stage::Tunnel);
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
 async fn connection_failures_name_their_stage() {
-    async fn failed_stage(target: Target, secret: Secret) -> (Stage, DbError) {
+    async fn failed_stage(target: Target, secret: Credentials) -> (Stage, DbError) {
         let report = PostgresConnector.test(&target, &secret).await;
         let (stage, result) = report.stages.last().cloned().unwrap();
         let error = result.unwrap_err();
@@ -149,7 +192,7 @@ async fn connection_failures_name_their_stage() {
         ..target("verify-full")
     };
     assert_eq!(failed_stage(other_name, secret()).await.0, Stage::Tls);
-    let wrong = Secret::new("mala");
+    let wrong = password("mala");
     assert_eq!(
         failed_stage(target("disable"), wrong).await.0,
         Stage::Authentication

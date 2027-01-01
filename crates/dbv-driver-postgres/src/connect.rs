@@ -2,12 +2,14 @@ use std::io;
 
 use dbv_core::{
     connector::{
-        BoxFuture, Connector, DbResult, Secret, Session, SessionState, Stage, Target, TestReport,
+        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
+        TestReport,
     },
     error::{DbError, ErrorKind},
 };
 use dbv_transport::{
-    BoxStream, tcp,
+    BoxStream,
+    route::Route,
     tls::{Tls, Verification},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,10 +29,17 @@ impl Connector for PostgresConnector {
         "postgres"
     }
 
-    fn test<'a>(&'a self, target: &'a Target, secret: &'a Secret) -> BoxFuture<'a, TestReport> {
+    fn test<'a>(
+        &'a self,
+        target: &'a Target,
+        credentials: &'a Credentials,
+    ) -> BoxFuture<'a, TestReport> {
         Box::pin(async {
             let mut stages = Vec::new();
-            let opened = open(target, secret, &mut |stage| stages.push((stage, Ok(())))).await;
+            let opened = open(target, credentials, &mut |stage| {
+                stages.push((stage, Ok(())))
+            })
+            .await;
             match opened {
                 Ok(session) => Box::new(session).close().await,
                 Err((stage, error)) => stages.push((stage, Err(error))),
@@ -42,10 +51,10 @@ impl Connector for PostgresConnector {
     fn open<'a>(
         &'a self,
         target: &'a Target,
-        secret: &'a Secret,
+        credentials: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
         Box::pin(async {
-            match open(target, secret, &mut |_| {}).await {
+            match open(target, credentials, &mut |_| {}).await {
                 Ok(session) => Ok(Box::new(session) as Box<dyn Session>),
                 Err((_, error)) => Err(error),
             }
@@ -58,16 +67,19 @@ type StageResult<T> = Result<T, (Stage, DbError)>;
 /// Abre una sesión y avisa de cada etapa superada.
 async fn open(
     target: &Target,
-    secret: &Secret,
+    credentials: &Credentials,
     passed: &mut (dyn FnMut(Stage) + Send),
 ) -> StageResult<PgSession> {
-    let endpoint = Endpoint::new(target).await?;
+    let endpoint = Endpoint::new(target, credentials).await?;
+    if endpoint.route.is_tunnelled() {
+        passed(Stage::Tunnel);
+    }
     let stream = endpoint.connect(passed).await?;
 
     let mut config = Config::new();
     config
         .user(&target.user)
-        .password(secret.expose())
+        .password(credentials.password.expose())
         .dbname(&target.database)
         .application_name("DBViewer")
         // El cifrado ya está resuelto por debajo.
@@ -90,13 +102,12 @@ async fn open(
 
 /// Cómo llegar al servidor. Sirve para la sesión y para sus cancelaciones.
 pub(crate) struct Endpoint {
-    host: String,
-    port: u16,
+    route: Route,
     tls: Option<Tls>,
 }
 
 impl Endpoint {
-    async fn new(target: &Target) -> StageResult<Self> {
+    async fn new(target: &Target, credentials: &Credentials) -> StageResult<Self> {
         let option = |name: &str| target.options.get(name).map(String::as_str);
         let verification = match (option("tls").unwrap_or("verify-full"), option("tls_ca")) {
             ("disable", _) => None,
@@ -118,11 +129,10 @@ impl Endpoint {
             }
             None => None,
         };
-        Ok(Self {
-            host: target.host.clone(),
-            port: target.port,
-            tls,
-        })
+        let route = Route::open(target, credentials)
+            .await
+            .map_err(|error| failed(Stage::Tunnel, error))?;
+        Ok(Self { route, tls })
     }
 
     /// Conexión cifrada si procede, antes de cualquier mensaje de PostgreSQL.
@@ -130,12 +140,14 @@ impl Endpoint {
         &self,
         passed: &mut (dyn FnMut(Stage) + Send),
     ) -> StageResult<BoxStream> {
-        let stream = tcp::connect(&self.host, self.port)
+        let stream = self
+            .route
+            .connect()
             .await
             .map_err(|error| failed(Stage::Network, error))?;
         passed(Stage::Network);
         let Some(tls) = &self.tls else {
-            return Ok(Box::new(stream));
+            return Ok(stream);
         };
         let encrypted = upgrade(stream, tls).await;
         let encrypted = encrypted.map_err(|error| failed(Stage::Tls, error))?;
@@ -147,7 +159,7 @@ impl Endpoint {
 /// Petición de cifrado: longitud 8 y código 80877103.
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 
-async fn upgrade(mut stream: tokio::net::TcpStream, tls: &Tls) -> io::Result<BoxStream> {
+async fn upgrade(mut stream: BoxStream, tls: &Tls) -> io::Result<BoxStream> {
     stream.write_all(&SSL_REQUEST).await?;
     // Se lee un solo byte: lo que venga detrás ya pertenece a TLS.
     match stream.read_u8().await? {

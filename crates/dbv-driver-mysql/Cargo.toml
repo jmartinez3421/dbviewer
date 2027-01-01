@@ -12,3 +12,10 @@ workspace = true
 [dependencies]
 dbv-core.workspace = true
 dbv-transport.workspace = true
+mysql_async.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+dbv-driver-mock.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
