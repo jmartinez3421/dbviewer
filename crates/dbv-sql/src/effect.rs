@@ -3,7 +3,7 @@
 
 use dbv_core::capabilities::Syntax;
 
-use crate::split::words;
+use crate::split::{Token, tokens, words};
 
 /// Indica si alguna de las sentencias, ejecutadas en orden, confirmaría por su cuenta
 /// cambios que aún se podían revertir. `open` es si ya hay una transacción y `manual`,
@@ -63,9 +63,114 @@ fn transaction(text: &str, syntax: &Syntax) -> Kind {
     }
 }
 
+/// Algo que puede destruir muchos datos de una vez.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Danger {
+    /// Un `update` sin `where`.
+    UpdatesAll,
+    /// Un `delete` sin `where`.
+    DeletesAll,
+    Drops,
+    Truncates,
+}
+
+/// Lo más peligroso que haría una sentencia, si hay algo.
+pub fn danger(text: &str, syntax: &Syntax) -> Option<Danger> {
+    let text = text.to_ascii_lowercase();
+    let mut all = words(&text, syntax);
+    match all.next()? {
+        "drop" => return Some(Danger::Drops),
+        "truncate" => return Some(Danger::Truncates),
+        "alter" if all.any(|word| word == "drop") => return Some(Danger::Drops),
+        "update" | "delete" | "with" | "explain" | "select" | "insert" => {}
+        _ => return None,
+    }
+    // Cambios sin `where` hasta ahora, con la profundidad de paréntesis de cada uno.
+    let mut open: Vec<(usize, Danger)> = Vec::new();
+    let mut depth = 0;
+    // Ahí puede empezar una orden: «for update» o una columna «delete» no lo son.
+    let mut starts = true;
+    for (token, range) in tokens(&text, syntax) {
+        match token {
+            Token::Space => continue,
+            Token::Word("where") => open.retain(|(at, _)| *at != depth),
+            Token::Word("update") if starts => open.push((depth, Danger::UpdatesAll)),
+            Token::Word("delete") if starts => open.push((depth, Danger::DeletesAll)),
+            Token::Word("explain" | "analyze" | "verbose") if starts => continue,
+            Token::Word(_) => {}
+            Token::Symbol => {
+                for symbol in text[range].chars() {
+                    match symbol {
+                        '(' => depth += 1,
+                        ')' => {
+                            // Terminó sin `where`: ya no puede aparecer.
+                            if let Some((_, danger)) = open.iter().find(|(at, _)| *at == depth) {
+                                return Some(*danger);
+                            }
+                            depth = depth.saturating_sub(1);
+                        }
+                        _ => {
+                            starts = false;
+                            continue;
+                        }
+                    }
+                    starts = true;
+                }
+                continue;
+            }
+        }
+        starts = false;
+    }
+    open.first().map(|(_, danger)| *danger)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_destroys_many_rows_is_recognized() {
+        let found = |text| danger(text, &Syntax::POSTGRES);
+        for (text, expected) in [
+            ("update t set a = 1", Danger::UpdatesAll),
+            ("/* ya */ DELETE FROM t", Danger::DeletesAll),
+            ("delete from t -- where id = 1", Danger::DeletesAll),
+            ("update t set a = 'where'", Danger::UpdatesAll),
+            (
+                "update t set a = (select b from u where u.id = 1)",
+                Danger::UpdatesAll,
+            ),
+            (
+                "with x as (select 1 where true) delete from t",
+                Danger::DeletesAll,
+            ),
+            (
+                "with x as (delete from t returning *) select * from x where a",
+                Danger::DeletesAll,
+            ),
+            ("explain analyze update t set a = 1", Danger::UpdatesAll),
+            ("explain (analyze) delete from t", Danger::DeletesAll),
+            ("drop table t", Danger::Drops),
+            ("alter table t drop column a", Danger::Drops),
+            ("truncate t", Danger::Truncates),
+        ] {
+            assert_eq!(found(text), Some(expected), "{text}");
+        }
+        for text in [
+            "",
+            "update t set a = 1 where id = 1",
+            "update t set a = (select 1) where id = 1",
+            "with x as (select 1) update t set a = 1 where b in (select 2)",
+            "select * from t for update",
+            "insert into t values (1) on conflict (id) do update set a = 1",
+            "select \"delete\" from t",
+            "alter table t add a int",
+            "create table t (id int references u on delete cascade)",
+            "grant update on t to ana",
+        ] {
+            assert_eq!(found(text), None, "{text}");
+        }
+    }
 
     fn commits(script: &[&str], open: bool, manual: bool) -> bool {
         commits_silently(script.iter().copied(), open, manual, &Syntax::MYSQL)

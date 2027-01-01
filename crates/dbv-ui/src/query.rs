@@ -6,8 +6,12 @@ use dbv_app::{
     complete::Completer,
     tab::{End, Outcome, Phase, Snapshot, Tab},
 };
-use dbv_core::connector::SessionState;
-use dbv_sql::{effect::commits_silently, format::format, split};
+use dbv_core::{capabilities::Syntax, connector::SessionState};
+use dbv_sql::{
+    effect::{Danger, commits_silently, danger},
+    format::format,
+    split,
+};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -96,6 +100,13 @@ impl Script {
     }
 }
 
+/// Lo que se pidió ejecutar y espera confirmación.
+struct Pending {
+    source: Range<usize>,
+    script: Script,
+    question: SharedString,
+}
+
 /// Cambios en el editor.
 pub enum EditorEvent {
     Edited,
@@ -118,8 +129,9 @@ pub struct QueryView {
     /// Texto en el que alguna sentencia se quedó sin formato. Se avisa hasta que cambie.
     unformatted: Option<SharedString>,
     formatting: Option<Task<()>>,
-    /// Lo que se pidió ejecutar y espera confirmación.
-    pending: Option<(Range<usize>, Script)>,
+    /// Hay que confirmar lo más destructivo.
+    production: bool,
+    pending: Option<Pending>,
     _changes: Task<()>,
     _edits: Subscription,
 }
@@ -160,6 +172,7 @@ impl QueryView {
             table,
             unformatted: None,
             formatting: None,
+            production: false,
             pending: None,
             _changes: listen,
             _edits: edits,
@@ -171,6 +184,11 @@ impl QueryView {
         self.editor.update(cx, |editor, _| {
             editor.lsp_mut().completion_provider = Some(Rc::new(Suggest(completer)));
         });
+    }
+
+    /// Pide confirmación antes de lo más destructivo.
+    pub fn set_production(&mut self, production: bool) {
+        self.production = production;
     }
 
     pub fn tab(&self) -> &Tab {
@@ -280,12 +298,25 @@ impl QueryView {
             return;
         }
         let (open, manual) = (snapshot.in_transaction(), self.tab.is_manual());
-        if commits_silently(script.texts(), open, manual, self.tab.syntax()) {
-            self.pending = Some((source, script));
-            cx.notify();
-        } else {
-            self.start(source, script, cx);
+        let syntax = self.tab.syntax();
+        let mut reasons = Vec::new();
+        if self.production {
+            reasons.extend(warn_production(&script, syntax));
         }
+        if commits_silently(script.texts(), open, manual, syntax) {
+            let reason = "Cambiar la estructura o empezar otra transacción confirma la que está \
+                          abierta: sus cambios ya no se podrán revertir.";
+            reasons.push(reason.to_owned());
+        }
+        if reasons.is_empty() {
+            return self.start(source, script, cx);
+        }
+        self.pending = Some(Pending {
+            source,
+            script,
+            question: reasons.join(" ").into(),
+        });
+        cx.notify();
     }
 
     fn start(&mut self, source: Range<usize>, script: Script, cx: &mut Context<Self>) {
@@ -377,6 +408,29 @@ impl QueryView {
     }
 }
 
+/// Lo que el script haría de peligroso, con la línea de cada sentencia.
+fn warn_production(script: &Script, syntax: &Syntax) -> Option<String> {
+    let found = script.texts().enumerate().filter_map(|(index, text)| {
+        let what = match danger(text, syntax)? {
+            Danger::UpdatesAll => "un UPDATE sin WHERE cambia todas las filas",
+            Danger::DeletesAll => "un DELETE sin WHERE borra todas las filas",
+            Danger::Drops => "un DROP no se puede deshacer una vez confirmado",
+            Danger::Truncates => "un TRUNCATE vacía la tabla",
+        };
+        Some(match script.line(index, None) {
+            Some(line) => format!("línea {line}, {what}"),
+            None => what.to_owned(),
+        })
+    });
+    let found: Vec<_> = found.collect();
+    let shown = found.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+    let more = match found.len().saturating_sub(3) {
+        0 => String::new(),
+        more => format!("; y {more} más"),
+    };
+    (!found.is_empty()).then(|| format!("Es una conexión de producción: {shown}{more}."))
+}
+
 /// Posición de `new` que tiene delante los mismos caracteres, sin contar espacios.
 fn same_place(old: &str, cursor: usize, new: &str) -> usize {
     let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
@@ -433,9 +487,7 @@ impl QueryView {
 
     /// Aviso de que lo pedido tiene una consecuencia que quizá no se espera.
     fn render_pending(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        self.pending.as_ref()?;
-        let question = "Cambiar la estructura o empezar otra transacción confirma la que está \
-                        abierta: sus cambios ya no se podrán revertir.";
+        let question = self.pending.as_ref()?.question.clone();
         Some(
             div()
                 .flex()
@@ -447,7 +499,7 @@ impl QueryView {
                     div()
                         .id("question")
                         .role(Role::Status)
-                        .aria_label(question)
+                        .aria_label(question.clone())
                         .test_support()
                         .min_w_0()
                         .child(question),
@@ -457,8 +509,8 @@ impl QueryView {
                         .danger()
                         .label("Ejecutar de todos modos")
                         .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some((source, script)) = view.pending.take() {
-                                view.start(source, script, cx);
+                            if let Some(pending) = view.pending.take() {
+                                view.start(pending.source, pending.script, cx);
                             }
                         })),
                 )

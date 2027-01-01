@@ -76,6 +76,7 @@ pub struct Source {
     connector: Arc<dyn Connector>,
     target: Target,
     credentials: Credentials,
+    production: bool,
     history: History,
     drafts: Drafts,
     restored: Result<(Vec<SavedTab>, usize), StorageError>,
@@ -93,6 +94,11 @@ impl Source {
             self.results.clone(),
         )
         .with_history(self.history.clone())
+    }
+
+    /// Sus datos son los de verdad.
+    pub fn is_production(&self) -> bool {
+        self.production
     }
 
     /// Consultas que se ejecutaron en sus pestañas.
@@ -243,6 +249,7 @@ impl Connections {
                     runtime: this.runtime.clone(),
                     target: profile.target,
                     credentials,
+                    production: profile.production,
                     history: History::new(
                         this.journal.clone(),
                         profile.id.clone(),
