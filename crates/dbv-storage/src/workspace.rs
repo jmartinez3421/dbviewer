@@ -473,6 +473,7 @@ mod tests {
             },
             password: PasswordMode::Saved,
             history: true,
+            production: false,
         }
     }
 

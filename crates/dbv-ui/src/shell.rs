@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use crate::{
     form::{ConnectionForm, FormEvent, field},
-    workbench::{Left, Workbench},
+    workbench::{Left, Workbench, production},
 };
 
 enum Screen {
@@ -299,6 +299,8 @@ impl Shell {
                     Some(tunnel) => format!("{address} por {}", tunnel.host),
                     None => address,
                 };
+                let mark = profile.production;
+                let mark = mark.then(|| production(("production", index), cx));
                 let name = SharedString::from(profile.name.clone());
                 let label = SharedString::from(format!("{name}, {address}"));
                 div()
@@ -317,7 +319,14 @@ impl Shell {
                     .child(
                         div()
                             .min_w_0()
-                            .child(div().truncate().child(name))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().truncate().child(name))
+                                    .children(mark),
+                            )
                             .child(div().truncate().text_sm().text_color(muted).child(address)),
                     )
                     .child(self.render_actions(index, profile, cx))

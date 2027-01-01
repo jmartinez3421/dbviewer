@@ -93,6 +93,7 @@ pub struct ConnectionForm {
     tls: usize,
     remember: bool,
     history: bool,
+    production: bool,
     messages: Vec<Message>,
     /// Prueba o guardado en curso. Al descartarla se ignora su resultado.
     working: Option<Task<()>>,
@@ -120,6 +121,7 @@ impl ConnectionForm {
             },
             password: PasswordMode::Saved,
             history: true,
+            production: false,
         });
         let target = &profile.target;
         let option = |name: &str| target.options.get(name).cloned().unwrap_or_default();
@@ -157,6 +159,7 @@ impl ConnectionForm {
             tls: position(&TLS, |(id, _)| *id == option("tls")),
             remember: profile.password == PasswordMode::Saved,
             history: profile.history,
+            production: profile.production,
             messages: Vec::new(),
             working: None,
             connections,
@@ -235,6 +238,7 @@ impl ConnectionForm {
         };
 
         profile.history = self.history;
+        profile.production = self.production;
 
         let typed = |input: &Entity<InputState>, kind| {
             // Se toma tal cual: los espacios cuentan.
@@ -494,6 +498,15 @@ impl Render for ConnectionForm {
                             })),
                     )
                     .child(row().child(field("name", "Nombre (opcional)", &self.name)))
+                    .child(
+                        Checkbox::new("production")
+                            .label("Es de producción: avisar antes de borrar o cambiar todo")
+                            .checked(self.production)
+                            .on_change(cx.listener(|form, checked, _, cx| {
+                                form.production = *checked;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         row()
                             .child(field("host", "Servidor", &self.host))

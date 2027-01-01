@@ -9,9 +9,9 @@ use dbv_app::{
 };
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, actions,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
@@ -179,10 +179,12 @@ impl Workbench {
     /// Abre una pestaña que ya está guardada, sin ejecutarla.
     fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.tab();
+        let production = self.source.is_production();
         let completer = self.explorer.read(cx).completer();
         let query = cx.new(|cx| {
             let mut query = QueryView::new(source, &tab.text, window, cx);
             query.suggest(completer, cx);
+            query.set_production(production);
             query
         });
         let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
@@ -454,8 +456,19 @@ impl Workbench {
                         bench.close(Closing::Everything(Left::Connection), false, window, cx);
                     })),
             )
-            .child(self.name.clone());
-        div().child(bar).children(warning)
+            .child(self.name.clone())
+            .children(
+                self.source
+                    .is_production()
+                    .then(|| production("production", cx)),
+            );
+        let danger = cx.theme().danger;
+        div()
+            .when(self.source.is_production(), |bar| {
+                bar.border_t_4().border_color(danger)
+            })
+            .child(bar)
+            .children(warning)
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -542,6 +555,24 @@ impl Workbench {
                     })),
             )
     }
+}
+
+/// Marca de una conexión de producción.
+pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label("Producción")
+        .test_support()
+        .flex_shrink_0()
+        .px_2()
+        .rounded_md()
+        .text_sm()
+        .bg(theme.danger)
+        .text_color(theme.danger_foreground)
+        .child("Producción")
+        .into_any_element()
 }
 
 impl Render for Workbench {

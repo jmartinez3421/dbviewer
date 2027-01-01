@@ -22,6 +22,9 @@ pub struct Profile {
     /// Se guardan las consultas que se ejecutan.
     #[serde(default = "enabled")]
     pub history: bool,
+    /// Se distingue de las demás y pide confirmación antes de lo más destructivo.
+    #[serde(default)]
+    pub production: bool,
 }
 
 fn enabled() -> bool {
@@ -126,6 +129,7 @@ mod tests {
                 },
                 password: PasswordMode::Ask,
                 history: true,
+                production: false,
             };
             assert!(profile.saved().is_empty());
             profile.needs().contains(&SecretKind::Tunnel)

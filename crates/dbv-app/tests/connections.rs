@@ -131,6 +131,7 @@ fn profile(password: PasswordMode) -> Profile {
         target: Target::default(),
         password,
         history: true,
+        production: false,
     }
 }
 

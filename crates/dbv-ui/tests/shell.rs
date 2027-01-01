@@ -607,3 +607,32 @@ fn closing_the_window_without_transactions_does_not_ask(cx: &mut TestAppContext)
     enter(&mut f);
     assert!(f.close_window());
 }
+
+#[gpui_kit::test]
+fn production_asks_before_destroying(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    create(&mut f, true);
+    assert!(!f.exists(("production", 0_usize)));
+    f.click(("edit", 0_usize));
+    f.click("production");
+    f.click("save");
+    f.wait("la marca", |f| f.exists(("production", 0_usize)));
+    assert!(stores.workspace.list().unwrap()[0].production);
+
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    assert!(f.exists("production"));
+    f.write("editor", "rows 2");
+    f.click("run");
+    f.wait_status("2 filas");
+    f.write("editor", "rows 1;\ndelete from t");
+    f.click("run-all");
+    assert!(f.shows(
+        "Es una conexión de producción: línea 2, un DELETE sin WHERE borra todas las filas."
+    ));
+    f.click("dont-run");
+    assert!(f.status().contains("2 filas"), "no se ejecutó nada");
+    f.click("run-all");
+    f.click("run-anyway");
+    f.wait_status("Línea 2: Orden desconocida.");
+}
