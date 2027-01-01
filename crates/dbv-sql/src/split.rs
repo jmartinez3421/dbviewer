@@ -66,19 +66,31 @@ pub fn at(statements: &[Range<usize>], cursor: usize) -> Option<usize> {
 
 /// Palabras de un texto, sin las de comentarios ni las entrecomilladas.
 pub(crate) fn words<'a>(text: &'a str, syntax: &'a Syntax) -> impl Iterator<Item = &'a str> {
+    tokens(text, syntax).filter_map(|(token, _)| match token {
+        Token::Word(word) => Some(word),
+        Token::Space | Token::Symbol => None,
+    })
+}
+
+/// Todas las partes de un texto, en orden y sin dejarse nada.
+pub(crate) fn tokens<'a>(
+    text: &'a str,
+    syntax: &'a Syntax,
+) -> impl Iterator<Item = (Token<'a>, Range<usize>)> {
     let mut lexer = Lexer {
         text,
         bytes: text.as_bytes(),
         syntax,
         at: 0,
     };
-    std::iter::from_fn(move || lexer.next()).filter_map(|token| match token {
-        Token::Word(word) => Some(word),
-        Token::Space | Token::Symbol => None,
+    std::iter::from_fn(move || {
+        let start = lexer.at;
+        let token = lexer.next()?;
+        Some((token, start..lexer.at))
     })
 }
 
-enum Token<'a> {
+pub(crate) enum Token<'a> {
     /// Espacios o un comentario.
     Space,
     Word(&'a str),
@@ -470,6 +482,8 @@ mod tests {
                 text.push_str(pieces[(seed >> 16) as usize % pieces.len()]);
             }
             for syntax in [Syntax::POSTGRES, Syntax::MYSQL, Syntax::default()] {
+                let parts: String = tokens(&text, &syntax).map(|(_, at)| &text[at]).collect();
+                assert_eq!(parts, text);
                 let mut end = 0;
                 for range in statements(&text, &syntax) {
                     assert!(end <= range.start && range.start < range.end, "{text:?}");
