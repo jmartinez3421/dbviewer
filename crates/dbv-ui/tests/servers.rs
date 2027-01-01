@@ -1,4 +1,4 @@
-//! Exportar e importar contra servidores reales.
+//! Exportar, importar y filtrar el árbol contra servidores reales.
 //!
 //! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
 //! MySQL en `127.0.0.1:3306`. Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
@@ -13,6 +13,7 @@ use std::{
 };
 
 use dbv_app::{
+    explorer::{Content, Explorer},
     export::{self, Format},
     import::{End, Importer, Open, Rows},
     tab::{Outcome, Phase, Tab},
@@ -354,4 +355,56 @@ fn dumped(command: &mut Command, server: &Server) -> PathBuf {
     let path = server.directory.path().join("volcado.sql");
     fs::write(&path, output.stdout).unwrap();
     path
+}
+
+/// Filtra el árbol sin abrir nada y devuelve los objetos que enseña.
+async fn filtered(connector: Arc<dyn Connector>, target: Target, password: &str) -> Vec<String> {
+    let credentials = Credentials {
+        password: Secret::new(password),
+        ..Credentials::default()
+    };
+    let explorer = Explorer::open(&Handle::current(), connector, target, credentials);
+    let mut changes = explorer.changes();
+    for text in ["", "dbv_escondida"] {
+        explorer.filter(text);
+        let loading = |row: &dbv_app::explorer::Row| row.content == Content::Loading;
+        let ready = changes.wait_for(|_| !explorer.rows().iter().any(loading));
+        let ready = timeout(Duration::from_secs(30), ready).await.unwrap();
+        ready.unwrap();
+    }
+    let rows = explorer.rows().into_iter();
+    rows.map(|row| row.path.join(".")).collect()
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL y MySQL"]
+async fn the_filter_finds_a_table_nobody_has_opened() {
+    let s = postgres();
+    s.run("create schema if not exists dbv_filtro").await;
+    s.run("create table if not exists dbv_filtro.dbv_escondida (id int)")
+        .await;
+    let place = target("localhost", 5432, "postgres", "postgres", "disable");
+    let found = filtered(Arc::new(PostgresConnector), place, "postgres").await;
+    let expected = [
+        "dbv_filtro",
+        "dbv_filtro.dbv_escondida",
+        "information_schema",
+        "pg_catalog",
+    ];
+    assert_eq!(found, expected);
+
+    let s = mysql("dbv_filtro").await;
+    s.run("create table dbv_escondida (id int)").await;
+    // Conectado a otra base de datos.
+    let place = target("127.0.0.1", 3306, "root", "mysql", "require");
+    let found = filtered(Arc::new(MySqlConnector), place, "root").await;
+    let expected = [
+        "dbv_filtro",
+        "dbv_filtro.dbv_escondida",
+        "information_schema",
+        "mysql",
+        "performance_schema",
+        "sys",
+    ];
+    assert_eq!(found, expected);
 }
