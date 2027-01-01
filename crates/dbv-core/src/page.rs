@@ -21,6 +21,7 @@ pub struct Page {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueRef<'a> {
     Null,
+    Missing,
     Bool(bool),
     Int(i64),
     UInt(u64),
@@ -112,6 +113,8 @@ impl PageBuilder {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct PageColumn {
     nulls: Bitmap,
+    /// Filas nulas que en realidad no tienen este campo, en orden.
+    missing: Vec<u32>,
     data: ColumnData,
 }
 
@@ -137,7 +140,12 @@ impl PageColumn {
 
     fn get(&self, row: usize) -> ValueRef<'_> {
         if self.nulls.get(row) {
-            return ValueRef::Null;
+            let missing = self.missing.binary_search(&(row as u32)).is_ok();
+            return if missing {
+                ValueRef::Missing
+            } else {
+                ValueRef::Null
+            };
         }
         match &self.data {
             ColumnData::Empty => ValueRef::Null,
@@ -152,7 +160,10 @@ impl PageColumn {
     }
 
     fn push(&mut self, value: Value) {
-        let is_null = value == Value::Null;
+        let is_null = matches!(value, Value::Null | Value::Missing);
+        if value == Value::Missing {
+            self.missing.push(self.len() as u32);
+        }
         if !is_null {
             self.adopt_type(&value);
         }
@@ -212,13 +223,14 @@ impl PageColumn {
             }
             ColumnData::Mixed(v) => v.iter().map(Value::byte_size).sum(),
         };
-        data + size_of_val(self.nulls.words.as_slice())
+        data + size_of_val(self.nulls.words.as_slice()) + size_of_val(self.missing.as_slice())
     }
 }
 
 fn borrow(value: &Value) -> ValueRef<'_> {
     match value {
         Value::Null => ValueRef::Null,
+        Value::Missing => ValueRef::Missing,
         Value::Bool(x) => ValueRef::Bool(*x),
         Value::Int(x) => ValueRef::Int(*x),
         Value::UInt(x) => ValueRef::UInt(*x),
@@ -232,6 +244,7 @@ fn borrow(value: &Value) -> ValueRef<'_> {
 fn to_owned(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
+        ValueRef::Missing => Value::Missing,
         ValueRef::Bool(x) => Value::Bool(x),
         ValueRef::Int(x) => Value::Int(x),
         ValueRef::UInt(x) => Value::UInt(x),

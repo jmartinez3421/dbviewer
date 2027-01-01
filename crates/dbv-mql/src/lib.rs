@@ -16,6 +16,7 @@ pub mod plan;
 pub mod roles;
 pub mod split;
 pub mod value;
+pub mod write;
 
 use std::ops::Range;
 

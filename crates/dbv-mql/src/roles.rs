@@ -35,6 +35,7 @@ pub struct Use {
 pub struct Named {
     /// Sin las comillas.
     pub text: String,
+    /// Sin las comillas.
     pub range: Range<usize>,
 }
 
@@ -97,7 +98,10 @@ pub fn read(text: &str, range: Range<usize>) -> Statement {
         let preceded = |symbol: &str| before(1).is_some_and(|token| token.is(symbol));
         let named = || Named {
             text: bare(token).to_owned(),
-            range: token.range.clone(),
+            range: match token.kind {
+                Kind::Text => token.range.start + 1..token.range.start + 1 + bare(token).len(),
+                _ => token.range.clone(),
+            },
         };
         // El nombre que recibe `getCollection("…")`.
         let given = |function: &str| {

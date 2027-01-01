@@ -2,7 +2,7 @@
 
 use crate::{
     lex::{Kind, Token, tokens_in},
-    methods::{Owner, method},
+    methods::{Method, Owner, any, method},
     operators::{ACCUMULATORS, EXPRESSIONS, PUSH, QUERY, STAGES, TOP, UPDATE},
     roles::{bare, used},
     split::statements,
@@ -200,6 +200,19 @@ fn frames<'a>(code: &[Token<'a>]) -> (Vec<Frame<'a>>, usize) {
         }
     }
     (frames, first)
+}
+
+/// La función entre cuyos paréntesis está el cursor, y qué argumento se está escribiendo.
+pub fn call(text: &str, cursor: usize) -> Option<(&'static Method, usize)> {
+    let before = text.get(..cursor)?;
+    let range = statements(before).pop()?;
+    let code: Vec<_> = tokens_in(before, range.start..cursor)
+        .into_iter()
+        .filter(Token::is_code)
+        .collect();
+    let (frames, _) = frames(&code);
+    let frame = frames.first()?;
+    Some((any(frame.caller)?, frame.index))
 }
 
 /// Lo que ya está dicho delante de lo que se escribe.
@@ -571,6 +584,17 @@ mod tests {
         assert_eq!((found.start, found.prefix.as_str()), (32, "x.y"));
         assert_eq!(found.database.as_deref(), Some("t"));
         assert_eq!(found.collection.as_deref(), Some("a.b"));
+    }
+
+    #[test]
+    fn the_call_around_the_cursor() {
+        let found = |text: &str| call(text, text.len()).map(|(method, at)| (method.name, at));
+        assert_eq!(
+            found("db.a.updateOne({ x: [1, 2] }, { $set"),
+            Some(("updateOne", 1))
+        );
+        assert_eq!(found("db.a.find({}).sort("), Some(("sort", 0)));
+        assert_eq!(found("db.a.find({})"), None);
     }
 
     #[test]
