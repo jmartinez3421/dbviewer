@@ -7,4 +7,5 @@ pub mod capabilities;
 pub mod connector;
 pub mod error;
 pub mod page;
+pub mod results;
 pub mod value;

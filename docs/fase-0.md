@@ -48,3 +48,22 @@ Los contratos están en `crates/dbv-core` y la suite de conformidad en `crates/d
 3. **Abandonar una lectura no pierde filas.** Es una obligación nueva de los conectores y la suite la comprueba.
 4. **Los documentos llegan en una sola columna.** Las columnas de un conjunto no pueden cambiar a mitad de lectura, así que separar los campos será tarea de la vista.
 5. **Aplazado.** El dialecto, el detalle de objetos y el DDL se definirán con el editor y el explorador, cuando haya quien los use.
+
+## Almacén de resultados
+
+`crates/dbv-core/src/results.rs` reparte la memoria y `crates/dbv-storage/src/spill.rs` guarda en disco las páginas menos usadas, cifradas y en archivos sin nombre que el sistema borra al cerrarlos. Se mide con `cargo run --release -p dbv-storage --example million -- [columnas]`.
+
+Un millón de filas con valores mezclados, en la máquina Linux virtual de 4 núcleos (2027-01-01). Después se consultan 2 000 ventanas de 60 filas al azar.
+
+| Medida | 20 columnas | 100 columnas |
+| --- | --- | --- |
+| Datos en total | 296 MB | 1 481 MB |
+| Memoria máxima de las páginas | 64,0 MB | 63,7 MB |
+| Memoria máxima de todo el proceso | 76 MB | 78 MB |
+| Consultar una ventana, p99 | 0,0003 ms | 0,0005 ms |
+| Traer una página de disco, p99 | 0,39 ms | 1,78 ms |
+| Guardar una página de 500 filas, p99 | 0,27 ms | 1,30 ms |
+
+**Cumple el umbral de memoria**: 64 MB o menos por resultado. La interfaz solo consulta ventanas, y una prueba comprueba que esa consulta no espera aunque el disco esté bloqueado. Falta medir en el Mac y con la tabla leyendo de este almacén.
+
+Ordenar y filtrar llegarán con el MVP. Al agotarse los 2 GB de disco se conservan todas las filas recibidas y se avisa para dejar de leer.
