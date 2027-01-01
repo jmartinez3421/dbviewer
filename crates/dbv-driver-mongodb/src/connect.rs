@@ -60,6 +60,10 @@ impl Connector for MongoConnector {
         vec![database(target)]
     }
 
+    fn is_internal(&self, container: &[String]) -> bool {
+        matches!(container, [name] if ["admin", "config", "local"].contains(&name.as_str()))
+    }
+
     fn test<'a>(
         &'a self,
         target: &'a Target,
