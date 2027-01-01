@@ -281,3 +281,50 @@ fn a_cell_is_inspected(cx: &mut TestAppContext) {
     f.click("close-inspector");
     assert!(!f.exists("value-note"));
 }
+
+#[gpui_kit::test]
+fn filtering_says_over_which_rows(cx: &mut TestAppContext) {
+    let mut view = None;
+    let mut f = common::open(cx, |runtime, window, cx| {
+        let tab = tab(runtime, Limits::default());
+        let query = cx.new(|cx| QueryView::new(tab, "rows 20000", window, cx));
+        view.insert(query).clone()
+    });
+    let table = view
+        .unwrap()
+        .read_with(f.app(), |view, _| view.table().clone());
+    f.click("run");
+    f.wait_status("hay más");
+    assert!(!f.exists("scope"));
+    f.write("filter-rows", "fila 1999");
+    f.advance(query::FILTER_DELAY);
+    f.wait("el filtro", |f| f.exists("scope") && !f.shows("fila 1"));
+    f.wait("el alcance", |f| {
+        f.update(|window, cx| {
+            window.render_frame(cx);
+            let scope = window.find("scope").label().unwrap_or_default().to_owned();
+            scope.contains("leídas. El resultado tiene más.")
+        })
+    });
+    // Sin pedir nada más, la lectura sigue en pausa.
+    assert!(f.status().contains("hay más"));
+    f.click("read-rest");
+    f.wait("el resultado entero", |f| f.shows("9 de 20000 filas"));
+    assert!(f.shows("fila 19991"));
+
+    f.update(|window, cx| {
+        table.update(cx, |table, cx| {
+            let sort = gpui_kit::component::table::ColumnSort::Descending;
+            use gpui_kit::component::table::TableDelegate as _;
+            table.delegate_mut().perform_sort(0, sort, window, cx);
+        });
+    });
+    f.wait("el orden", |f| {
+        f.update(|_, cx| table.read(cx).delegate().place(0) == Some(19_998))
+    });
+    // Un resultado nuevo empieza sin filtro ni orden.
+    f.write("editor", "rows 30");
+    f.click("run");
+    f.wait_status("30 filas");
+    f.wait("todas", |f| f.shows("fila 1") && !f.exists("scope"));
+}

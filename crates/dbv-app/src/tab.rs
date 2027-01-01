@@ -17,8 +17,8 @@ use std::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request, Session,
-        SessionState, StreamEvent, Target, Transaction,
+        BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Demand, ExecutionId, Request,
+        Session, SessionState, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     export::Output,
@@ -34,7 +34,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connections::connect,
+    arrange::{Arranged, Arrangement, arrange},
+    connections::{connect, finished},
     export::{Export, Format},
     history::{Entry, History},
 };
@@ -142,12 +143,14 @@ pub struct Tab {
 struct Visible {
     result: usize,
     rows: Range<u64>,
+    /// Filas sueltas ya leídas, cuando se muestran en otro orden.
+    scattered: Arc<[u32]>,
     /// Exportaciones que necesitan el resultado entero.
     all: usize,
 }
 
 /// Mientras exista, el resultado se lee sin esperar a que se muestre.
-struct ReadAll(watch::Sender<Visible>);
+pub struct ReadAll(watch::Sender<Visible>);
 
 impl ReadAll {
     fn start(visible: &watch::Sender<Visible>) -> Self {
@@ -355,7 +358,42 @@ impl Tab {
         self.visible.send_modify(|visible| {
             visible.result = result;
             visible.rows = rows;
+            visible.scattered = Arc::default();
         });
+    }
+
+    /// Como [`Tab::show`], pero con filas que ya se recibieron y en cualquier orden.
+    /// No lee más del servidor.
+    pub fn show_scattered(&self, result: usize, rows: Arc<[u32]>) {
+        self.visible.send_modify(|visible| {
+            visible.result = result;
+            visible.rows = 0..0;
+            visible.scattered = rows;
+        });
+    }
+
+    /// Lee el resultado entero mientras se conserve lo que devuelve.
+    pub fn read_all(&self) -> ReadAll {
+        ReadAll::start(&self.visible)
+    }
+
+    /// Ordena y filtra lo que se haya leído de un resultado. Abandonar el futuro detiene
+    /// el trabajo.
+    pub fn arrange(
+        &self,
+        set: Arc<ResultSet>,
+        arrangement: Arrangement,
+    ) -> BoxFuture<'static, Result<Arranged, String>> {
+        let cancel = CancellationToken::new();
+        let (guard, cancel) = (cancel.clone().drop_guard(), cancel);
+        let work = move || arrange(&set, &arrangement, &cancel);
+        let task = self.runtime.spawn_blocking(work);
+        Box::pin(async move {
+            let arranged = finished(task).await;
+            drop(guard);
+            // Solo se cancela al descartar este futuro.
+            arranged.map(Option::unwrap_or_default)
+        })
     }
 
     /// Escribe un resultado en el archivo que cree `open`. Si aún no se ha leído
@@ -398,10 +436,22 @@ impl Drop for Tab {
 /// un desplazamiento rápido no acumula lecturas.
 async fn bring_visible(mut visible: watch::Receiver<Visible>, snapshot: watch::Sender<Snapshot>) {
     while visible.changed().await.is_ok() {
-        let Visible { result, rows, .. } = visible.borrow_and_update().clone();
+        let Visible {
+            result,
+            rows,
+            scattered,
+            ..
+        } = visible.borrow_and_update().clone();
         let set = snapshot.borrow().results.get(result).cloned();
         let Some(set) = set else { continue };
-        let missing = set.view(rows).missing;
+        let mut missing = set.view(rows).missing;
+        for row in scattered.iter().map(|row| u64::from(*row)) {
+            for id in set.view(row..row + 1).missing {
+                if !missing.contains(&id) {
+                    missing.push(id);
+                }
+            }
+        }
         if missing.is_empty() {
             continue;
         }

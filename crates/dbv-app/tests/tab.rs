@@ -10,6 +10,7 @@ use std::{
 };
 
 use dbv_app::{
+    arrange::{Arrangement, Sort},
     export::{self, Export, Format},
     tab::{End, Outcome, Phase, Snapshot, Tab},
 };
@@ -662,4 +663,50 @@ async fn a_file_that_cannot_be_created_is_reported() {
             .export(1, Format::Csv, || Err(io::Error::other("")))
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn rows_are_sorted_and_filtered_without_reading_more() {
+    let f = open_with(mock(), SMALL, FakeDisk { full: false });
+    f.run("rows 20000");
+    let read = window(&f.paused().await).total_rows;
+    let set = f.tab.snapshot().results[0].clone();
+    let mut arrangement = Arrangement {
+        sort: Some(Sort {
+            column: 0,
+            descending: true,
+        }),
+        filter: "FILA 10".into(),
+    };
+    let arranged = f
+        .tab
+        .arrange(set.clone(), arrangement.clone())
+        .await
+        .unwrap();
+    assert_eq!(arranged.scanned, read);
+    assert!(arranged.rows.is_sorted_by(|a, b| a > b));
+    assert!(arranged.rows.contains(&10) && arranged.rows.contains(&100));
+    assert!(!arranged.rows.contains(&20));
+
+    // Con el resto leído, y casi todo en disco, se miran todas.
+    let reading = f.tab.read_all();
+    f.finished().await;
+    drop(reading);
+    arrangement.filter.clear();
+    let arranged = f.tab.arrange(set.clone(), arrangement).await.unwrap();
+    assert_eq!((arranged.scanned, arranged.rows.len()), (20_000, 20_000));
+    assert_eq!(arranged.rows[0], 19_999);
+
+    let rows: Arc<[u32]> = [150, 9_000, 15_000].into();
+    f.tab.show_scattered(0, rows.clone());
+    f.until(|s| {
+        let set = &s.results[0];
+        let here = |row: &u32| {
+            set.view(u64::from(*row)..u64::from(*row) + 1)
+                .missing
+                .is_empty()
+        };
+        rows.iter().all(here)
+    })
+    .await;
 }
