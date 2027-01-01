@@ -248,3 +248,36 @@ fn a_result_is_exported(cx: &mut TestAppContext) {
         label.contains("No se pudo exportar")
     });
 }
+
+#[gpui_kit::test]
+fn a_cell_is_inspected(cx: &mut TestAppContext) {
+    let mut view = None;
+    let mut f = common::open(cx, |runtime, window, cx| {
+        let tab = tab(runtime, Limits::default());
+        let query = cx.new(|cx| QueryView::new(tab, "rows 20", window, cx));
+        view.insert(query).clone()
+    });
+    let table = view
+        .unwrap()
+        .read_with(f.app(), |view, _| view.table().clone());
+    f.click("run");
+    f.wait_status("20 filas");
+    f.click("inspect");
+    assert!(f.shows("Elige una celda."));
+    let select = |f: &mut Fixture<'_>, row, column| {
+        f.update(|_, cx| {
+            table.update(cx, |table, cx| table.set_selected_cell(row, column, cx));
+        });
+    };
+    select(&mut f, 4, 1);
+    f.wait("el valor", |f| f.shows("text. 6 caracteres"));
+    f.click("copy-value");
+    let copied = f.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("fila 4"));
+    // Otro resultado deja de mostrar el valor anterior.
+    f.write("editor", "rows 3");
+    f.click("run");
+    f.wait("el cambio", |f| f.shows("Elige una celda."));
+    f.click("close-inspector");
+    assert!(!f.exists("value-note"));
+}

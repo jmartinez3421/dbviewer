@@ -2,7 +2,10 @@
 
 use std::{ops::Range, rc::Rc, sync::Arc};
 
-use dbv_app::tab::{Snapshot, Tab};
+use dbv_app::{
+    export::full_text,
+    tab::{Snapshot, Tab},
+};
 use dbv_core::{
     results::{Cell, ResultSet},
     value::LogicalType,
@@ -18,6 +21,7 @@ use gpui_kit::{
     px,
 };
 
+#[derive(Clone)]
 pub struct Grid {
     tab: Rc<Tab>,
     /// Posición del resultado que se muestra.
@@ -62,18 +66,27 @@ impl Grid {
         !same
     }
 
-    /// Texto de una celda y si es un valor real, no un nulo ni una espera.
-    fn text(&self, row: usize, column: usize) -> (SharedString, bool) {
+    /// Lee una celda. `None` si no existe.
+    pub fn read<R>(&self, row: usize, column: usize, read: impl FnOnce(Option<Cell>) -> R) -> R {
         let row = row as u64;
         let window = self.result.as_ref().map(|set| set.view(row..row + 1));
-        match window.as_ref().and_then(|window| window.get(row, column)) {
+        read(window.as_ref().and_then(|window| window.get(row, column)))
+    }
+
+    pub fn column_at(&self, index: usize) -> Option<&dbv_core::value::Column> {
+        self.result.as_ref()?.columns().get(index)
+    }
+
+    /// Texto de una celda y si es un valor real, no un nulo ni una espera.
+    fn text(&self, row: usize, column: usize) -> (SharedString, bool) {
+        self.read(row, column, |cell| match cell {
             Some(Cell::Loaded(value)) => match crate::preview::preview(value) {
                 Some(text) => (text.into(), true),
                 None => ("NULL".into(), false),
             },
             Some(Cell::Pending) => ("…".into(), false),
             None => (SharedString::default(), false),
-        }
+        })
     }
 }
 
@@ -118,6 +131,15 @@ impl TableDelegate for Grid {
             .truncate()
             .when(!real, |cell| cell.text_color(cx.theme().muted_foreground))
             .child(text)
+    }
+
+    /// Lo que se copia: el valor entero, no lo que cabe en la celda.
+    fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
+        self.read(row, column, |cell| match cell {
+            Some(Cell::Loaded(value)) => full_text(value).unwrap_or_default(),
+            Some(Cell::Pending) => "…".into(),
+            None => String::new(),
+        })
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {

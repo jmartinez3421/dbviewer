@@ -274,22 +274,24 @@ fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     names.iter().map(name).collect()
 }
 
-fn field(value: ValueRef<'_>) -> String {
-    match value {
-        ValueRef::Null | ValueRef::Other(Value::Null) => String::new(),
-        ValueRef::Text("") => "\"\"".into(),
+/// Texto entero de un valor, sin perder precisión. `None` es un nulo.
+pub fn full_text(value: ValueRef<'_>) -> Option<String> {
+    Some(match value {
+        ValueRef::Null | ValueRef::Other(Value::Null) => return None,
         ValueRef::Bool(v) => v.to_string(),
         ValueRef::Int(v) => v.to_string(),
         ValueRef::UInt(v) => v.to_string(),
         ValueRef::Float(v) => float(v),
-        ValueRef::Decimal(v) | ValueRef::Text(v) => quoted(v),
-        ValueRef::Other(v) => match v {
-            Value::List(_) | Value::Document(_) => quoted(&nested(v)),
-            other => match plain(other) {
-                Some(text) => quoted(&text),
-                None => quoted(&nested(other)),
-            },
-        },
+        ValueRef::Decimal(v) | ValueRef::Text(v) => v.to_owned(),
+        ValueRef::Other(v) => plain(v).unwrap_or_else(|| nested(v)),
+    })
+}
+
+fn field(value: ValueRef<'_>) -> String {
+    match full_text(value) {
+        None => String::new(),
+        Some(text) if text.is_empty() => "\"\"".into(),
+        Some(text) => quoted(&text),
     }
 }
 
