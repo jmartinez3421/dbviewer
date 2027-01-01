@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dbv_core::{
     connector::Secret,
-    profile::{ProfileId, SecretStore, StorageError},
+    profile::{ProfileId, SecretKind, SecretStore, StorageError},
 };
 use keyring_core::{CredentialStore, Entry, Error};
 
@@ -29,13 +29,17 @@ impl SystemSecrets {
         }
     }
 
-    fn entry(&self, id: &ProfileId) -> Result<Entry, StorageError> {
+    fn entry(&self, id: &ProfileId, kind: SecretKind) -> Result<Entry, StorageError> {
         let Some(store) = &self.store else {
             return Err(StorageError(
                 "Este sistema no tiene un llavero compatible.".into(),
             ));
         };
-        Entry::new_in_store(store, &self.service, &id.0).map_err(failure)
+        let account = match kind {
+            SecretKind::Database => id.0.clone(),
+            SecretKind::Tunnel => format!("{}.ssh", id.0),
+        };
+        Entry::new_in_store(store, &self.service, &account).map_err(failure)
     }
 }
 
@@ -68,21 +72,21 @@ fn failure(error: Error) -> StorageError {
 }
 
 impl SecretStore for SystemSecrets {
-    fn get(&self, id: &ProfileId) -> Result<Option<Secret>, StorageError> {
-        match self.entry(id)?.get_password() {
+    fn get(&self, id: &ProfileId, kind: SecretKind) -> Result<Option<Secret>, StorageError> {
+        match self.entry(id, kind)?.get_password() {
             Ok(password) => Ok(Some(Secret::new(password))),
             Err(Error::NoEntry) => Ok(None),
             Err(error) => Err(failure(error)),
         }
     }
 
-    fn set(&self, id: &ProfileId, secret: &Secret) -> Result<(), StorageError> {
-        let entry = self.entry(id)?;
+    fn set(&self, id: &ProfileId, kind: SecretKind, secret: &Secret) -> Result<(), StorageError> {
+        let entry = self.entry(id, kind)?;
         entry.set_password(secret.expose()).map_err(failure)
     }
 
-    fn delete(&self, id: &ProfileId) -> Result<(), StorageError> {
-        match self.entry(id)?.delete_credential() {
+    fn delete(&self, id: &ProfileId, kind: SecretKind) -> Result<(), StorageError> {
+        match self.entry(id, kind)?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(error) => Err(failure(error)),
         }
@@ -99,18 +103,23 @@ mod tests {
         // Un nombre propio: no toca los secretos de la aplicación.
         let secrets = SystemSecrets::with_service("DBViewer (pruebas)");
         let id = ProfileId(format!("prueba-{}", std::process::id()));
-        let get = || {
-            let secret = secrets.get(&id).unwrap();
+        let (database, tunnel) = (SecretKind::Database, SecretKind::Tunnel);
+        let get = |kind| {
+            let secret = secrets.get(&id, kind).unwrap();
             secret.map(|secret| secret.expose().to_owned())
         };
-        assert_eq!(get(), None);
+        assert_eq!(get(database), None);
         for password in ["clave ñ", "otra", ""] {
-            secrets.set(&id, &Secret::new(password)).unwrap();
-            assert_eq!(get().as_deref(), Some(password));
+            secrets.set(&id, database, &Secret::new(password)).unwrap();
+            assert_eq!(get(database).as_deref(), Some(password));
         }
-        secrets.delete(&id).unwrap();
-        secrets.delete(&id).unwrap();
-        assert_eq!(get(), None);
+        secrets.set(&id, tunnel, &Secret::new("frase")).unwrap();
+        secrets.delete(&id, database).unwrap();
+        secrets.delete(&id, database).unwrap();
+        assert_eq!(get(database), None);
+        assert_eq!(get(tunnel).as_deref(), Some("frase"));
+        secrets.delete(&id, tunnel).unwrap();
+        assert_eq!(get(tunnel), None);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -118,7 +127,11 @@ mod tests {
     fn without_a_keychain_nothing_is_saved() {
         let secrets = SystemSecrets::new();
         let id = ProfileId("a".into());
-        assert!(secrets.set(&id, &Secret::new("clave")).is_err());
-        assert!(secrets.get(&id).is_err());
+        assert!(
+            secrets
+                .set(&id, SecretKind::Database, &Secret::new("clave"))
+                .is_err()
+        );
+        assert!(secrets.get(&id, SecretKind::Database).is_err());
     }
 }

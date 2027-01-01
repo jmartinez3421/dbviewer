@@ -3,13 +3,13 @@
 use std::{sync::Arc, time::Duration};
 
 use dbv_app::{
-    connections::{Connections, Opened},
+    connections::{Connections, Opened, Passwords},
     tab::{Outcome, Phase},
 };
 use dbv_core::{
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
-        TestReport,
+        TestReport, Tunnel, TunnelAuth,
     },
     error::{DbError, ErrorKind},
     page::Page,
@@ -22,8 +22,13 @@ use dbv_driver_mock::{
 };
 use tokio::runtime::Handle;
 
-/// Solo acepta la contraseña «clave».
+/// Solo acepta la contraseña «clave» y, con túnel, también la frase «paso».
 struct Strict(MockConnector);
+
+fn accepts(target: &Target, credentials: &Credentials) -> bool {
+    let tunnel = target.tunnel.is_none() || credentials.tunnel.expose() == "paso";
+    tunnel && credentials.password.expose() == "clave"
+}
 
 fn rejected() -> DbError {
     let kind = ErrorKind::Connect(Stage::Authentication);
@@ -40,7 +45,7 @@ impl Connector for Strict {
     }
 
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
-        if c.password.expose() == "clave" {
+        if accepts(t, c) {
             return self.0.test(t, c);
         }
         let stages = vec![(Stage::Authentication, Err(rejected()))];
@@ -52,7 +57,7 @@ impl Connector for Strict {
         target: &'a Target,
         credentials: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
-        if credentials.password.expose() == "clave" {
+        if accepts(target, credentials) {
             return self.0.open(target, credentials);
         }
         Box::pin(async { Err(rejected()) })
@@ -115,8 +120,34 @@ fn profile(password: PasswordMode) -> Profile {
     }
 }
 
-fn secret(text: &str) -> Option<Secret> {
-    Some(Secret::new(text))
+fn secret(text: &str) -> Passwords {
+    Passwords {
+        database: Some(Secret::new(text)),
+        tunnel: None,
+    }
+}
+
+fn both(database: &str, tunnel: &str) -> Passwords {
+    Passwords {
+        tunnel: Some(Secret::new(tunnel)),
+        ..secret(database)
+    }
+}
+
+fn nothing() -> Passwords {
+    Passwords::default()
+}
+
+fn tunnelled(password: PasswordMode, auth: TunnelAuth) -> Profile {
+    let mut profile = profile(password);
+    profile.target.tunnel = Some(Tunnel {
+        host: "salto".into(),
+        port: 22,
+        user: "ana".into(),
+        auth,
+        known_hosts: None,
+    });
+    profile
 }
 
 /// Ejecuta una consulta y devuelve si la contraseña sirvió.
@@ -144,7 +175,7 @@ async fn a_saved_connection_opens_without_asking() {
         .unwrap();
     let listed = f.connections.list().await.unwrap();
     assert_eq!(listed, std::slice::from_ref(&profile));
-    assert!(works(f.connections.open(profile, None).await.unwrap()).await);
+    assert!(works(f.connections.open(profile, nothing()).await.unwrap()).await);
 }
 
 #[tokio::test]
@@ -154,8 +185,8 @@ async fn editing_without_a_password_keeps_it() {
     let save = |profile: &Profile, password| f.connections.save(profile.clone(), password);
     save(&profile, secret("clave")).await.unwrap();
     profile.name = "compras".into();
-    save(&profile, None).await.unwrap();
-    assert!(works(f.connections.open(profile, None).await.unwrap()).await);
+    save(&profile, nothing()).await.unwrap();
+    assert!(works(f.connections.open(profile, nothing()).await.unwrap()).await);
 }
 
 #[tokio::test]
@@ -167,7 +198,7 @@ async fn a_password_that_is_not_saved_is_asked_every_time() {
     assert!(f.secrets.is_empty());
     let open = |password| f.connections.open(profile.clone(), password);
     assert!(matches!(
-        open(None).await.unwrap(),
+        open(nothing()).await.unwrap(),
         Opened::NeedsPassword(None)
     ));
     assert!(works(open(secret("clave")).await.unwrap()).await);
@@ -181,7 +212,7 @@ async fn no_secret_outlives_its_connection() {
     let save = |profile: &Profile, password| f.connections.save(profile.clone(), password);
     save(&profile, secret("clave")).await.unwrap();
     profile.password = PasswordMode::Ask;
-    save(&profile, None).await.unwrap();
+    save(&profile, nothing()).await.unwrap();
     assert!(f.secrets.is_empty());
 
     profile.password = PasswordMode::Saved;
@@ -204,7 +235,11 @@ async fn a_locked_keychain_saves_nothing_and_opening_asks() {
     f.secrets.set_locked(false);
     save().await.unwrap();
     f.secrets.set_locked(true);
-    let opened = f.connections.open(profile.clone(), None).await.unwrap();
+    let opened = f
+        .connections
+        .open(profile.clone(), nothing())
+        .await
+        .unwrap();
     assert!(matches!(opened, Opened::NeedsPassword(Some(_))));
 }
 
@@ -218,7 +253,7 @@ async fn a_connection_can_be_tested_before_saving() {
     assert!(f.secrets.is_empty());
     let save = f.connections.save(profile.clone(), secret("clave"));
     save.await.unwrap();
-    assert!(test(None).await.unwrap().is_ok());
+    assert!(test(nothing()).await.unwrap().is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -237,4 +272,47 @@ async fn an_unknown_engine_is_an_error() {
     profile.engine = "oracle".into();
     let opened = f.connections.open(profile, secret("clave")).await;
     assert!(opened.is_err_and(|error| error.0.contains("oracle")));
+}
+
+#[tokio::test]
+async fn the_tunnel_secret_is_saved_apart_and_kept_when_editing() {
+    let f = fixture();
+    let mut profile = tunnelled(PasswordMode::Saved, TunnelAuth::Key("clave".into()));
+    let save = |profile: &Profile, passwords| f.connections.save(profile.clone(), passwords);
+    save(&profile, both("clave", "paso")).await.unwrap();
+    assert_eq!(f.secrets.len(), 2);
+    profile.name = "compras".into();
+    save(&profile, nothing()).await.unwrap();
+    let open = || f.connections.open(profile.clone(), nothing());
+    assert!(works(open().await.unwrap()).await);
+}
+
+#[tokio::test]
+async fn a_tunnel_secret_that_is_no_longer_needed_is_forgotten() {
+    let f = fixture();
+    let mut profile = tunnelled(PasswordMode::Saved, TunnelAuth::Password);
+    let save = |profile: &Profile, passwords| f.connections.save(profile.clone(), passwords);
+    save(&profile, both("clave", "paso")).await.unwrap();
+    profile.target.tunnel.as_mut().unwrap().auth = TunnelAuth::Agent;
+    save(&profile, nothing()).await.unwrap();
+    assert_eq!(f.secrets.len(), 1);
+
+    profile.target.tunnel.as_mut().unwrap().auth = TunnelAuth::Password;
+    save(&profile, both("clave", "paso")).await.unwrap();
+    f.connections.delete(profile.id).await.unwrap();
+    assert!(f.secrets.is_empty());
+}
+
+#[tokio::test]
+async fn the_tunnel_secret_is_asked_too() {
+    let f = fixture();
+    let profile = tunnelled(PasswordMode::Ask, TunnelAuth::Password);
+    let open = |passwords| f.connections.open(profile.clone(), passwords);
+    assert!(matches!(
+        open(secret("clave")).await.unwrap(),
+        Opened::NeedsPassword(None)
+    ));
+    assert!(works(open(both("clave", "paso")).await.unwrap()).await);
+    let test = f.connections.test(profile.clone(), both("clave", "paso"));
+    assert!(test.await.unwrap().is_ok());
 }

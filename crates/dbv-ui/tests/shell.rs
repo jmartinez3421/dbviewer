@@ -9,19 +9,24 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     connector::{
         BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport,
+        TestReport, TunnelAuth,
     },
     error::{DbError, ErrorKind},
-    profile::ProfileStore as _,
+    profile::{ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
 };
 use dbv_driver_mock::{MockConnector, Profile, memory::MemorySecrets};
 use dbv_storage::workspace::Workspace;
 use dbv_ui::shell::Shell;
-use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, test::TestWindowExt as _};
 
-/// Hace de PostgreSQL: solo acepta la contraseña «clave».
+/// Hace de PostgreSQL: solo acepta la contraseña «clave» y, por un túnel, «paso».
 struct FakePostgres(MockConnector);
+
+fn accepts(target: &Target, credentials: &Credentials) -> bool {
+    let tunnel = target.tunnel.is_none() || credentials.tunnel.expose() == "paso";
+    tunnel && credentials.password.expose() == "clave"
+}
 
 fn rejected() -> DbError {
     let kind = ErrorKind::Connect(Stage::Authentication);
@@ -38,7 +43,7 @@ impl Connector for FakePostgres {
     }
 
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
-        if c.password.expose() == "clave" {
+        if accepts(t, c) {
             return self.0.test(t, c);
         }
         let stages = vec![
@@ -53,7 +58,7 @@ impl Connector for FakePostgres {
         target: &'a Target,
         credentials: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
-        if credentials.password.expose() == "clave" {
+        if accepts(target, credentials) {
             return self.0.open(target, credentials);
         }
         Box::pin(async { Err(rejected()) })
@@ -284,4 +289,108 @@ fn leaving_looks_at_every_tab(cx: &mut TestAppContext) {
     f.click("back");
     f.click("leave");
     f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+}
+
+fn scroll_form(f: &mut Fixture<'_>) {
+    f.update(|window, cx| {
+        window.render_frame(cx);
+        let delta = ScrollDelta::Lines(point(0., -100.));
+        window.scroll("form", delta, cx);
+    });
+}
+
+/// Activa el túnel y deja a la vista sus campos.
+fn show_tunnel(f: &mut Fixture<'_>) {
+    f.click("tunnel");
+    scroll_form(f);
+}
+
+#[gpui_kit::test]
+fn a_tunnel_is_created_and_edited(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("user", "ana");
+    f.write("password", "clave");
+    show_tunnel(&mut f);
+    f.click("save");
+    assert!(f.shows("Escribe la dirección del servidor SSH."));
+    f.write("ssh-host", "salto.local");
+    f.write("ssh-user", "pepa");
+    f.click("ssh-key");
+    scroll_form(&mut f);
+    f.click("save");
+    assert!(f.shows("Escribe dónde está la clave privada."));
+    f.write("ssh-key-path", "~/.ssh/id_ed25519");
+    f.write("ssh-secret", "paso");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(f.shows("localhost, ana@localhost:5432 por salto.local"));
+    let tunnel = || stores.workspace.list().unwrap()[0].target.tunnel.clone();
+    let saved = tunnel().unwrap();
+    let key = std::env::home_dir().unwrap().join(".ssh/id_ed25519");
+    assert_eq!((saved.port, saved.user.as_str()), (22, "pepa"));
+    assert_eq!(saved.auth, TunnelAuth::Key(key));
+    assert_eq!(stores.secrets.len(), 2);
+
+    // Sin volver a escribir nada se conserva todo.
+    f.click(("edit", 0_usize));
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert_eq!(tunnel(), Some(saved));
+    assert_eq!(stores.secrets.len(), 2);
+
+    f.click(("edit", 0_usize));
+    scroll_form(&mut f);
+    f.click("tunnel");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert_eq!(tunnel(), None);
+    assert_eq!(stores.secrets.len(), 1);
+}
+
+#[gpui_kit::test]
+fn another_key_does_not_inherit_the_saved_passphrase(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("user", "ana");
+    f.write("password", "clave");
+    show_tunnel(&mut f);
+    f.write("ssh-host", "salto.local");
+    f.write("ssh-user", "pepa");
+    f.click("ssh-password");
+    scroll_form(&mut f);
+    f.write("ssh-secret", "paso");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    f.click(("edit", 0_usize));
+    scroll_form(&mut f);
+    f.click("ssh-key");
+    scroll_form(&mut f);
+    f.write("ssh-key-path", "/claves/otra");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    let secret = stores.secrets.get(&id, SecretKind::Tunnel).unwrap();
+    assert_eq!(secret.unwrap().expose(), "");
+}
+
+#[gpui_kit::test]
+fn the_tunnel_secret_is_asked_when_it_is_not_saved(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    f.click("new");
+    f.write("user", "ana");
+    f.click("remember");
+    show_tunnel(&mut f);
+    f.write("ssh-host", "salto.local");
+    f.write("ssh-user", "pepa");
+    f.click("ssh-password");
+    scroll_form(&mut f);
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    f.click(("open", 0_usize));
+    f.wait("las contraseñas", |f| f.exists("submit"));
+    f.write("password", "clave");
+    f.write("ssh-secret", "paso");
+    f.click("submit");
+    f.wait("el árbol", |f| f.shows("principal, esquema"));
 }

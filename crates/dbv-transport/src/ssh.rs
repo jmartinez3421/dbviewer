@@ -214,7 +214,8 @@ impl fmt::Display for SshError {
             Self::Ssh(error) => error.fmt(f),
             Self::Unknown { host, fingerprint } => write!(
                 f,
-                "No se conoce el servidor SSH {host}. Su clave es {fingerprint}."
+                "No se conoce el servidor SSH {host}. Su clave es {fingerprint}. Si es la \
+                 correcta, conéctate una vez con ssh desde el terminal para aceptarla."
             ),
             Self::Changed { host, line } => write!(
                 f,
