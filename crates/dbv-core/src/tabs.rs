@@ -6,6 +6,7 @@ use crate::{
     history::HistoryStore,
     panes::PaneStore,
     profile::{ProfileId, StorageError},
+    settings::SettingStore,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,6 @@ pub trait TabStore: Send + Sync {
 }
 
 /// Lo que se va guardando solo, sin que nadie lo pida.
-pub trait Journal: HistoryStore + TabStore + PaneStore {}
+pub trait Journal: HistoryStore + TabStore + PaneStore + SettingStore {}
 
-impl<T: HistoryStore + TabStore + PaneStore> Journal for T {}
+impl<T: HistoryStore + TabStore + PaneStore + SettingStore> Journal for T {}

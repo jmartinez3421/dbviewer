@@ -3,7 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use dbv_app::{complete::Completer, explorer::Explorer};
-use dbv_core::connector::{Credentials, Stage, Target};
+use dbv_core::{
+    capabilities::Syntax,
+    connector::{Credentials, Stage, Target},
+};
 use dbv_driver_mock::{MockConnector, Profile};
 use tokio::{runtime::Handle, time::Instant};
 
@@ -73,4 +76,132 @@ async fn what_is_read_to_suggest_is_not_opened_in_the_tree() {
     let (explorer, completer) = open(MockConnector::new(Profile::Relational));
     labels(&completer, "select n| from tabla_003").await;
     assert_eq!(explorer.rows().len(), 1);
+}
+
+fn shop(syntax: Syntax) -> MockConnector {
+    MockConnector::new(Profile::Relational)
+        .with_syntax(syntax)
+        .with_tables(3)
+        .with_table("Clientes", &["Id", "Nombre", "email"], &[])
+        .with_table(
+            "pedidos",
+            &["id", "cliente_id", "total"],
+            &["(cliente_id) REFERENCES \"Clientes\" (\"Id\")"],
+        )
+}
+
+/// El texto tras aceptar la primera sugerencia en `|`.
+async fn accept(completer: &Completer, text: &str) -> String {
+    let cursor = text.find('|').unwrap();
+    let text = text.replacen('|', "", 1);
+    let found = completer.suggest(text.clone(), cursor).await;
+    let Some(first) = found.items.first() else {
+        return String::new();
+    };
+    let (before, after) = first
+        .text
+        .split_at(first.cursor.unwrap_or(first.text.len()));
+    let (start, end) = (&text[..found.start], &text[found.end..]);
+    format!("{start}{before}|{after}{end}")
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_accepted_is_ready_to_run() {
+    let (_explorer, completer) = open(shop(Syntax::POSTGRES));
+    for (text, expected) in [
+        // Las comillas se ponen solas, y las que ya hay se aprovechan.
+        ("select * from cli|", "select * from \"Clientes\"|"),
+        ("select * from Clientes|", "select * from \"Clientes\"|"),
+        ("select * from \"cli|\"", "select * from \"Clientes\"|"),
+        (
+            "select * from \"ped| where a",
+            "select * from \"pedidos\"| where a",
+        ),
+        (
+            "select c.nom| from \"Clientes\" c",
+            "select c.\"Nombre\"| from \"Clientes\" c",
+        ),
+        // No hace falta escribir todas las letras.
+        (
+            "select cid| from pedidos",
+            "select cliente_id| from pedidos",
+        ),
+        (
+            "select coale| from pedidos",
+            "select coalesce(|) from pedidos",
+        ),
+        (
+            "select coale|(a) from pedidos",
+            "select coalesce|(a) from pedidos",
+        ),
+        ("select gen_r|", "select gen_random_uuid()|"),
+        (
+            "select total::nume| from pedidos",
+            "select total::numeric| from pedidos",
+        ),
+        // Las claves ajenas dicen cómo se unen las tablas, en los dos sentidos.
+        (
+            "select * from pedidos p join |",
+            "select * from pedidos p join \"Clientes\" c on c.\"Id\" = p.cliente_id|",
+        ),
+        (
+            "select * from pedidos p join Cli|",
+            "select * from pedidos p join \"Clientes\" c on c.\"Id\" = p.cliente_id|",
+        ),
+        (
+            "select * from \"Clientes\" join ped|",
+            "select * from \"Clientes\" join pedidos on pedidos.cliente_id = \"Clientes\".\"Id\"|",
+        ),
+        (
+            "select * from \"Clientes\" c join pedidos p on |",
+            "select * from \"Clientes\" c join pedidos p on p.cliente_id = c.\"Id\"|",
+        ),
+        // La que está en dos tablas se escribe con la suya.
+        (
+            "select i| from pedidos a, pedidos b",
+            "select a.id| from pedidos a, pedidos b",
+        ),
+    ] {
+        assert_eq!(accept(&completer, text).await, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_star_becomes_its_columns() {
+    let (_explorer, completer) = open(shop(Syntax::POSTGRES));
+    for (text, expected) in [
+        ("select |* from \"Clientes\"", "\"Id\", \"Nombre\", email"),
+        ("select p.*| from pedidos p", "p.id, p.cliente_id, p.total"),
+        (
+            "select 1, * |from pedidos p join \"Clientes\" c on true",
+            "",
+        ),
+        ("select count(|*) from pedidos", ""),
+        ("select id |* 2 from pedidos", ""),
+        ("select |* from otra", ""),
+        ("select |* from pedidos, generate_series(1, 2) g", ""),
+    ] {
+        let at = text.find('|').unwrap();
+        let change = completer.expand(text.replacen('|', "", 1), at).await;
+        let change = change.map_or(String::new(), |change| change.text);
+        assert_eq!(change, expected, "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn names_are_explained() {
+    let (_explorer, completer) = open(shop(Syntax::POSTGRES));
+    for (text, title, columns) in [
+        ("select to|tal from pedidos", "pedidos.total: text", 0),
+        ("select * from ped|idos", "principal.pedidos", 3),
+        ("select p.total from pedidos |p", "principal.pedidos", 3),
+        ("select |p.total from pedidos p", "principal.pedidos", 3),
+        ("select rou|nd(1, 2)", "round(número, decimales)", 0),
+        ("sel|ect 1", "", 0),
+    ] {
+        let at = text.find('|').unwrap();
+        let found = completer.describe(text.replacen('|', "", 1), at).await;
+        let found = found.map_or((String::new(), 0), |it| (it.title, it.columns.len()));
+        assert_eq!(found, (title.to_owned(), columns), "{text}");
+    }
 }

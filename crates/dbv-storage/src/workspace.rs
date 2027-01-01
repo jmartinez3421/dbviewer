@@ -15,12 +15,13 @@ use dbv_core::{
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, StorageError},
+    settings::SettingStore,
     tabs::{SavedTab, TabStore},
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
@@ -216,6 +217,14 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
             "CREATE TABLE pane (
                 name TEXT PRIMARY KEY,
                 size INTEGER NOT NULL
+            ) STRICT",
+        )?;
+    }
+    if from < 5 {
+        transaction.execute_batch(
+            "CREATE TABLE setting (
+                name TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             ) STRICT",
         )?;
     }
@@ -493,6 +502,31 @@ impl PaneStore for Workspace {
     }
 }
 
+fn setting_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!(
+        "No se pudieron guardar o leer las preferencias: {error}"
+    ))
+}
+
+impl SettingStore for Workspace {
+    fn setting(&self, name: &str) -> Result<Option<String>, StorageError> {
+        let query = "SELECT value FROM setting WHERE name = ?1";
+        let found = self.db().query_row(query, [name], |row| row.get(0));
+        found.optional().map_err(setting_failure)
+    }
+
+    fn save_setting(&self, name: &str, value: &str) -> Result<(), StorageError> {
+        let save = |db: &Connection| {
+            db.execute(
+                "INSERT INTO setting (name, value) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET value = ?2",
+                params![name, value],
+            )
+        };
+        self.record(save).map(drop).map_err(setting_failure)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dbv_core::{connector::Target, profile::PasswordMode};
@@ -682,7 +716,8 @@ mod tests {
         let (_directory, path) = saved();
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
-            "DROP TABLE history; DROP TABLE tab; DROP TABLE pane; PRAGMA user_version = 1",
+            "DROP TABLE history; DROP TABLE tab; DROP TABLE pane; DROP TABLE setting;
+             PRAGMA user_version = 1",
         )
         .unwrap();
         // Como lo escribía aquella versión.
@@ -716,6 +751,17 @@ mod tests {
         workspace.save_pane("editor", 300).unwrap();
         drop(workspace);
         assert_eq!(open(&path).panes().unwrap(), [("editor".into(), 300)]);
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let (_directory, path) = saved();
+        let workspace = open(&path);
+        assert_eq!(workspace.setting("tema").unwrap(), None);
+        workspace.save_setting("tema", "claro").unwrap();
+        workspace.save_setting("tema", "oscuro").unwrap();
+        drop(workspace);
+        assert_eq!(open(&path).setting("tema").unwrap(), Some("oscuro".into()));
     }
 
     #[test]

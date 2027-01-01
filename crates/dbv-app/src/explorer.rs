@@ -286,6 +286,29 @@ impl Catalog {
         self.level(path, field).await
     }
 
+    /// Claves e índices de un objeto, con su definición.
+    pub(crate) async fn keys(&self, path: &[String]) -> Vec<(KeyKind, String)> {
+        let key = |item: &Item| match item {
+            Item::Detail(Content::Key {
+                kind, definition, ..
+            }) => Some((*kind, definition.clone())),
+            _ => None,
+        };
+        self.level(path, key).await
+    }
+
+    /// Indica si se conoce todo lo que hay en un nivel. Si no, que falte algo no quiere
+    /// decir que no exista.
+    pub(crate) fn is_complete(&self, path: &[String]) -> bool {
+        let tree = lock(&self.tree);
+        let level = tree.levels.get(path);
+        level.is_some_and(|level| matches!(level.status, Status::Complete))
+    }
+
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
     /// Lo que se conoce de un nivel. Si no se había leído, lo lee. Tras un fallo no
     /// insiste: se reintenta desde el árbol.
     async fn level<T>(&self, path: &[String], pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {

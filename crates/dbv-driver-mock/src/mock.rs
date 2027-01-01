@@ -48,7 +48,11 @@ pub struct MockConnector {
     fail_at: Option<Stage>,
     tables: usize,
     listings: usize,
+    own: Vec<OwnTable>,
 }
+
+/// Una tabla con sus columnas y sus claves foráneas.
+type OwnTable = (String, Vec<String>, Vec<String>);
 
 impl MockConnector {
     pub fn new(profile: Profile) -> Self {
@@ -59,6 +63,7 @@ impl MockConnector {
             fail_at: None,
             tables: 250,
             listings: usize::MAX,
+            own: Vec::new(),
         }
     }
 
@@ -77,6 +82,13 @@ impl MockConnector {
     /// Tablas o colecciones que enseña; por defecto, 250.
     pub fn with_tables(mut self, tables: usize) -> Self {
         self.tables = tables;
+        self
+    }
+
+    /// Enseña también esta tabla, antes que las demás.
+    pub fn with_table(mut self, name: &str, columns: &[&str], foreign: &[&str]) -> Self {
+        let own = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        self.own.push((name.to_owned(), own(columns), own(foreign)));
         self
     }
 
@@ -146,6 +158,7 @@ impl Connector for MockConnector {
                 latency: self.latency,
                 tables: self.tables,
                 listings: self.listings,
+                own: self.own.clone(),
                 capabilities: capabilities(self.profile),
                 state: SessionState::Ready,
                 active: Arc::default(),
@@ -202,6 +215,7 @@ struct MockSession {
     tables: usize,
     /// Páginas de objetos que enseñará antes de cortarse.
     listings: usize,
+    own: Vec<OwnTable>,
     capabilities: Capabilities,
     state: SessionState,
     active: Arc<Active>,
@@ -354,21 +368,31 @@ impl Session for MockSession {
                 None => 0,
             };
             let end = (start + LIST_PAGE).min(self.tables);
-            let objects = (start..end)
-                .map(|i| Object {
-                    name: format!("{prefix}_{i:03}"),
-                    kind: leaf,
-                })
+            let own = self.own.iter().filter(|_| start == 0);
+            let own = own.map(|(name, ..)| name.clone());
+            let objects = own
+                .chain((start..end).map(|i| format!("{prefix}_{i:03}")))
+                .map(|name| Object { name, kind: leaf })
                 .collect();
             let next = (end < self.tables).then(|| Cursor(end.to_string()));
             Ok(Listing { objects, next })
         })
     }
 
-    fn fields<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>> {
-        Box::pin(async {
+    fn fields<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Field>>> {
+        Box::pin(async move {
             self.check_alive()?;
             sleep(self.latency).await;
+            let own = self.own.iter().find(|own| Some(&own.0) == object.last());
+            if let Some((_, columns, _)) = own {
+                let fields = columns.iter().map(|name| Field {
+                    name: name.clone(),
+                    native_type: "text".into(),
+                    logical_type: LogicalType::Text,
+                    inferred: false,
+                });
+                return Ok(fields.collect());
+            }
             let inferred = self.profile == Profile::Document;
             Ok(
                 [("id", LogicalType::Integer), ("nombre", LogicalType::Text)]
@@ -395,7 +419,13 @@ impl Session for MockSession {
                 kind: KeyKind::Primary,
                 definition: "(id)".into(),
             });
-            Ok(primary.into_iter().collect())
+            let own = self.own.iter().find(|own| Some(&own.0) == table);
+            let foreign = own.into_iter().flat_map(|own| &own.2).map(|key| Key {
+                name: "ajena".into(),
+                kind: KeyKind::Foreign,
+                definition: key.clone(),
+            });
+            Ok(primary.into_iter().chain(foreign).collect())
         })
     }
 
