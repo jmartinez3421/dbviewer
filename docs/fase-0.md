@@ -4,6 +4,19 @@
 
 `spikes/grid`, tabla de GPUI Kit 1.2.0 sobre GPUI 0.3.0, con un millón de filas y 100 columnas sintéticas. Ventana con 28 filas y unas 13 columnas visibles.
 
+### MacBook Pro M5 Pro, macOS 27.3, pantalla de 120 Hz (2027-01-01)
+
+Peor valor de dos mediciones de 300 fotogramas por caso, con 30 filas visibles. La tercera columna maqueta los textos enteros y se midió una vez. Compilado con Rust 1.101.0 y ejecutado con batería.
+
+| Caso | Dibujo, p99 | Intervalo, p99 | Dibujo con textos enteros, p99 |
+| --- | --- | --- | --- |
+| Vertical | 3,73 ms | 12,13 ms | 3,36 ms |
+| Saltos de página | 4,23 ms | 8,69 ms | 5,70 ms |
+| Horizontal | 3,81 ms | 9,39 ms | 5,38 ms |
+| Diagonal | 3,72 ms | 8,65 ms | 5,06 ms |
+
+**Cumple los dos umbrales de fluidez**: menos de 8 ms de trabajo propio y menos de 16,7 ms entre fotogramas en el percentil 99. El intervalo típico es de 8,33 ms, el ritmo de la pantalla. Hubo fotogramas tardíos aislados; el peor tardó 32,45 ms.
+
 ### Linux virtual, 4 núcleos, sin GPU (2027-01-01)
 
 Trabajo de CPU por fotograma en el hilo principal. 300 fotogramas por caso, tras 30 de calentamiento.
@@ -15,10 +28,11 @@ Trabajo de CPU por fotograma en el hilo principal. 300 fotogramas por caso, tras
 | Horizontal | 4,12 ms | 5,27 ms | 11,46 ms |
 | Diagonal | 4,15 ms | 5,17 ms | 12,84 ms |
 
-El intervalo entre fotogramas (unos 48 ms) no es representativo: aquí se dibuja por software. **Falta medir en un Mac**, que es donde se decide la puerta de salida.
+El intervalo entre fotogramas (unos 48 ms) no es representativo: aquí se dibuja por software.
 
-### Conclusiones provisionales
+### Conclusiones
 
-1. El desplazamiento normal cumple el objetivo de 8 ms de trabajo propio. Los saltos continuos de página completa lo superan en el percentil 99, aunque quedan por debajo de 16,7 ms.
-2. Hay que recortar los textos a lo visible antes de maquetarlos. Con 32 caracteres, el peor caso baja de 25 a 10 ms.
-3. GPUI guarda posiciones en `f32`. Cerca del final de un millón de filas, 20 pasos de 1 px avanzan 2 px en total: el desplazamiento fino casi se detiene. La tabla definitiva necesita posicionarse por tramos de filas en lugar de por píxeles absolutos.
+1. Se mantiene GPUI Kit: la tabla es fluida a 120 Hz con un millón de filas y 100 columnas.
+2. Conviene recortar los textos a lo visible antes de maquetarlos. En los saltos de página, el p99 baja de 5,70 a 4,23 ms en el Mac y de 25 a 10 ms en la máquina sin GPU.
+3. GPUI guarda posiciones en `f32`. Cerca del final de un millón de filas, 20 pasos de 1 px avanzan 0 px en el Mac y 2 px en Linux: el desplazamiento fino se pierde. La tabla definitiva debe posicionarse por tramos de filas, no por píxeles absolutos.
+4. Los datos son sintéticos y se generan al vuelo. Falta repetir la medición con el almacén de resultados real.
