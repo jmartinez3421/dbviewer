@@ -10,8 +10,8 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
-        Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, ProgramKind, Request,
+        ResultStream, Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
     edit::{Change, NewValue, statement},
     error::{DbError, ErrorKind},
@@ -95,6 +95,7 @@ async fn run(session: &mut dyn Session, text: &str) -> Result<Output, DbError> {
 fn owned(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
+        ValueRef::Missing => Value::Missing,
         ValueRef::Bool(v) => Value::Bool(v),
         ValueRef::Int(v) => Value::Int(v),
         ValueRef::UInt(v) => Value::UInt(v),
@@ -712,4 +713,67 @@ async fn only_tables_with_a_safe_key_can_be_edited() {
     .await;
     assert!(output.columns[1].origin.is_none());
     one(s, "drop database dbv_claves").await;
+}
+
+#[tokio::test]
+#[ignore = "necesita MySQL"]
+async fn routines_and_triggers_are_read_and_recreated() {
+    let mut session = open().await;
+    let s = &mut *session;
+    for text in [
+        "drop database if exists dbv_programas",
+        "create database dbv_programas",
+        "create table dbv_programas.pedidos (id int, n int)",
+        // Una función y un procedimiento pueden llamarse igual.
+        "create function dbv_programas.`to``tal`(a int, b varchar(20)) returns decimal(10,2) \
+         deterministic return a",
+        "create procedure dbv_programas.`to``tal`(in a int, out b int) begin set b = a; end",
+        "create procedure dbv_programas.cerrar() select 1",
+        "create trigger dbv_programas.antes before update on dbv_programas.pedidos \
+         for each row begin set new.n = 1; end",
+    ] {
+        one(s, text).await;
+    }
+    let schema = ["dbv_programas".to_owned()];
+    let routines = s.routines(&schema).await.unwrap();
+    let mut listed: Vec<_> = routines
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.detail.as_str()))
+        .collect();
+    listed.sort_by_key(|(name, kind, _)| (*name, format!("{kind:?}")));
+    let (function, procedure) = (ProgramKind::Function, ProgramKind::Procedure);
+    assert_eq!(
+        listed,
+        [
+            ("cerrar", procedure, "()"),
+            (
+                "to`tal",
+                function,
+                "(a int, b varchar(20)) returns decimal(10,2)"
+            ),
+            ("to`tal", procedure, "(a int, out b int)"),
+        ]
+    );
+    let table = ["dbv_programas".to_owned(), "pedidos".to_owned()];
+    let triggers = s.triggers(&table).await.unwrap();
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].name, "antes");
+    assert_eq!(triggers[0].detail, "before update");
+
+    one(s, "use dbv_programas").await;
+    for program in routines.iter().chain(&triggers) {
+        let parent = match program.kind {
+            ProgramKind::Trigger => table.as_slice(),
+            _ => schema.as_slice(),
+        };
+        let path = [parent, std::slice::from_ref(&program.name)].concat();
+        let source = s.source(program.kind, &path).await.unwrap();
+        let kind = format!("{:?}", program.kind).to_lowercase();
+        let name = program.name.replace('`', "``");
+        one(s, &format!("drop {kind} dbv_programas.`{name}`")).await;
+        one(s, source.strip_suffix(";\n").unwrap()).await;
+        assert_eq!(s.source(program.kind, &path).await.unwrap(), source);
+    }
+    let missing = ["dbv_programas".to_owned(), "nada".to_owned()];
+    assert!(s.source(function, &missing).await.is_err());
 }

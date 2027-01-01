@@ -7,7 +7,7 @@ use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
         BoxFuture, Canceller, Cursor, DbResult, Field, Key, KeyKind, Listing, Object, ObjectKind,
-        Request, ResultStream, Session, SessionState, Transaction,
+        Program, ProgramKind, Request, ResultStream, Session, SessionState, Transaction,
     },
     edit::Table,
     error::{DbError, ErrorKind},
@@ -206,6 +206,7 @@ impl Session for MySession {
                 Transaction::Rollback => "ROLLBACK".to_owned(),
                 Transaction::Savepoint(name) => format!("SAVEPOINT {}", quote(name)),
                 Transaction::RollbackTo(name) => format!("ROLLBACK TO SAVEPOINT {}", quote(name)),
+                Transaction::Release(name) => format!("RELEASE SAVEPOINT {}", quote(name)),
             };
             if command == Transaction::Begin {
                 // Hay que saber cómo acabó la operación anterior.
@@ -334,6 +335,69 @@ impl Session for MySession {
         })
     }
 
+    fn routines<'a>(&'a mut self, parent: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async move {
+            if parent.len() != 1 {
+                return Ok(Vec::new());
+            }
+            let rows = self.rows(ROUTINES, parent.to_vec()).await?;
+            let routines = rows.into_iter().map(|[name, kind, detail]| Program {
+                name,
+                kind: match kind.as_str() {
+                    "PROCEDURE" => ProgramKind::Procedure,
+                    _ => ProgramKind::Function,
+                },
+                detail,
+                enabled: true,
+            });
+            Ok(routines.collect())
+        })
+    }
+
+    fn triggers<'a>(&'a mut self, object: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async move {
+            if object.len() != 2 {
+                return Ok(Vec::new());
+            }
+            let rows = self.rows(TRIGGERS, object.to_vec()).await?;
+            let triggers = rows.into_iter().map(|[name, detail, _]| Program {
+                name,
+                kind: ProgramKind::Trigger,
+                detail,
+                enabled: true,
+            });
+            Ok(triggers.collect())
+        })
+    }
+
+    fn source<'a>(
+        &'a mut self,
+        kind: ProgramKind,
+        path: &'a [String],
+    ) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move {
+            let kind = match kind {
+                ProgramKind::Function => "function",
+                ProgramKind::Procedure => "procedure",
+                ProgramKind::Trigger => "trigger",
+            };
+            // Un disparador es de su base de datos: la tabla no forma parte de su nombre.
+            let (Some(schema), Some(name)) = (path.first(), path.last()) else {
+                let message = "Falta el nombre.";
+                return Err(DbError::new(ErrorKind::Internal, message, self.state()));
+            };
+            let text = format!("show create {kind} {}.{}", quote(schema), quote(name));
+            let row: Option<Row> = self
+                .call(text, |conn, text| Box::pin(conn.query_first(text)))
+                .await?;
+            let source = row.and_then(|row| row.get::<Option<String>, _>(2).flatten());
+            source.map(|text| text + ";\n").ok_or_else(|| {
+                let message = "MySQL no deja ver este código con el usuario de la conexión.";
+                DbError::new(ErrorKind::Server, message, self.state())
+            })
+        })
+    }
+
     fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             if let Ok(conn) = self.take().await {
@@ -382,3 +446,26 @@ from information_schema.key_column_usage
 where table_schema = ? and table_name = ? and referenced_table_name is not null
 group by constraint_name, referenced_table_name
 order by 1";
+
+const ROUTINES: &str = "\
+select cast(r.routine_name as char), cast(r.routine_type as char),
+  concat('(', coalesce((
+    select group_concat(
+      if(r.routine_type = 'PROCEDURE' and p.parameter_mode <> 'IN',
+        concat(lower(p.parameter_mode), ' '), ''),
+      p.parameter_name, ' ', cast(p.dtd_identifier as char)
+      order by p.ordinal_position separator ', ')
+    from information_schema.parameters p
+    where p.specific_schema = r.routine_schema and p.specific_name = r.specific_name
+      and p.routine_type = r.routine_type and p.ordinal_position > 0), ''), ')',
+    if(r.routine_type = 'FUNCTION', concat(' returns ', cast(r.dtd_identifier as char)), ''))
+from information_schema.routines r
+where r.routine_schema = ?
+order by r.routine_name";
+
+const TRIGGERS: &str = "\
+select cast(trigger_name as char),
+  lower(concat(action_timing, ' ', event_manipulation)), ''
+from information_schema.triggers
+where event_object_schema = ? and event_object_table = ?
+order by trigger_name";

@@ -147,6 +147,23 @@ impl Fixture<'_> {
         self.cx.run_until_parked();
     }
 
+    /// Responde al diálogo que pregunta qué archivo abrir.
+    pub fn choose_file(&mut self, path: &Path) {
+        let path = path.to_owned();
+        self.cx
+            .simulate_path_prompt_response(move |_| Some(vec![path]));
+        self.cx.run_until_parked();
+    }
+
+    pub fn label(&mut self, id: &'static str) -> String {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            let found = window.try_find(id);
+            let label = found.and_then(|found| found.label().map(|label| label.to_string()));
+            label.unwrap_or_default()
+        })
+    }
+
     pub fn is_open(&mut self) -> bool {
         self.cx.run_until_parked();
         let window = self.window;
@@ -181,6 +198,14 @@ impl Fixture<'_> {
             window.click(field, cx);
             window.press(SELECT_ALL, cx);
             window.input(text, cx);
+        });
+    }
+
+    /// Con el foco donde esté.
+    pub fn press(&mut self, key: &str) {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
         });
     }
 

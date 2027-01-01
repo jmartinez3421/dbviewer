@@ -8,7 +8,7 @@ use dbv_app::{
 };
 use dbv_core::{
     capabilities::Language,
-    connector::{DbResult, KeyKind, ObjectKind},
+    connector::{DbResult, KeyKind, ObjectKind, Program, ProgramKind},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Hsla,
@@ -41,6 +41,10 @@ pub enum ExplorerEvent {
     Data(Path),
     /// Ver el texto que crea un objeto, ya leído, o por qué no se pudo leer.
     Definition(Path, DbResult<String>),
+    /// Añadir a una tabla las filas de un archivo.
+    Import(Path),
+    /// Ejecutar un archivo con sentencias.
+    RunFile,
 }
 
 pub struct ExplorerView {
@@ -51,6 +55,8 @@ pub struct ExplorerView {
     filter: Entity<InputState>,
     /// DDL que se está leyendo. Pedir otro lo sustituye.
     defining: Option<Task<()>>,
+    /// El motor admite importar archivos.
+    importable: bool,
     _filtering: Subscription,
     _changes: Task<()>,
 }
@@ -85,9 +91,15 @@ impl ExplorerView {
             explorer,
             filter,
             defining: None,
+            importable: false,
             _filtering: filtering,
             _changes: listen,
         }
+    }
+
+    /// Ofrece importar archivos.
+    pub fn set_importable(&mut self, importable: bool) {
+        self.importable = importable;
     }
 
     /// Vuelve a leer los objetos, sin cerrar los que están abiertos.
@@ -107,8 +119,12 @@ impl ExplorerView {
         }
     }
 
-    fn define(&mut self, path: Path, cx: &mut Context<Self>) {
-        let definition = self.explorer.definition(&path);
+    /// Lee el DDL de un objeto o, si se indica su clase, de un programa.
+    fn define(&mut self, path: Path, program: Option<ProgramKind>, cx: &mut Context<Self>) {
+        let definition = match program {
+            Some(kind) => self.explorer.source(&path, kind),
+            None => self.explorer.definition(&path),
+        };
         self.defining = Some(cx.spawn(async move |view, cx| {
             let definition = definition.await;
             let _ = view.update(cx, |_, cx| {
@@ -146,6 +162,7 @@ impl ExplorerView {
             Content::Object { name, kind, open } => {
                 let (path, kind, open) = (row.path.clone(), *kind, *open);
                 let (data, definition) = (path.clone(), path.clone());
+                let target = path.clone();
                 let arrow = if open {
                     IconName::ChevronDown
                 } else {
@@ -170,7 +187,20 @@ impl ExplorerView {
                                 .tooltip("Ver el DDL")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     cx.stop_propagation();
-                                    view.define(definition.clone(), cx);
+                                    view.define(definition.clone(), None, cx);
+                                })),
+                        )
+                    })
+                    .when(self.importable && kind == ObjectKind::Table, |line| {
+                        line.child(
+                            hidden(Button::new(("import", index)))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Upload)
+                                .tooltip("Importar filas de un archivo")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(ExplorerEvent::Import(target.clone()));
                                 })),
                         )
                     })
@@ -237,6 +267,76 @@ impl ExplorerView {
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
                     .into_any_element()
             }
+            Content::Folder { kind, count, open } => {
+                let (path, open) = (row.path.clone(), *open);
+                let name = match kind {
+                    ProgramKind::Function => "Funciones",
+                    ProgramKind::Procedure => "Procedimientos",
+                    ProgramKind::Trigger => "Disparadores",
+                };
+                let arrow = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                line.aria_label(SharedString::from(format!("{name}, {count}")))
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .hover(|line| line.bg(hover))
+                    .on_click(cx.listener(move |view, _, _, _| view.explorer.toggle(&path)))
+                    .child(Icon::new(arrow).xsmall().text_color(muted))
+                    .child(Icon::new(program_icon(*kind)).xsmall().text_color(muted))
+                    .child(name)
+                    .child(div().text_xs().text_color(muted).child(count.to_string()))
+                    .into_any_element()
+            }
+            Content::Program(program) => {
+                let Program { name, kind, .. } = program;
+                let (kind, text) = (*kind, SharedString::from(describe_program(program)));
+                let (path, same) = (row.path.clone(), row.path.clone());
+                line.aria_label(text.clone())
+                    .hover(|line| line.bg(hover))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            view.define(path.clone(), Some(kind), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .child(Icon::new(program_icon(kind)).xsmall().text_color(muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.7))
+                            .truncate()
+                            .when(!program.enabled, |name| name.text_color(muted))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(program_detail(program)),
+                    )
+                    .child(
+                        hidden(Button::new(("source", index)))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Code)
+                            .tooltip("Ver el DDL")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.define(same.clone(), Some(kind), cx);
+                            })),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .into_any_element()
+            }
             Content::Loading => line
                 .aria_label("Cargando")
                 .text_color(muted)
@@ -284,6 +384,31 @@ fn describe_key(kind: KeyKind) -> &'static str {
         KeyKind::Unique => "clave única",
         KeyKind::Foreign => "clave ajena",
         KeyKind::Index => "índice",
+    }
+}
+
+fn program_detail(program: &Program) -> String {
+    match program.enabled {
+        true => program.detail.clone(),
+        false => format!("desactivado, {}", program.detail),
+    }
+}
+
+fn describe_program(program: &Program) -> String {
+    let kind = match program.kind {
+        ProgramKind::Function => "función",
+        ProgramKind::Procedure => "procedimiento",
+        ProgramKind::Trigger => "disparador",
+    };
+    let text = format!("{}, {kind} {}", program.name, program_detail(program));
+    text.trim_end().to_owned()
+}
+
+fn program_icon(kind: ProgramKind) -> IconName {
+    match kind {
+        ProgramKind::Function => IconName::SquareFunction,
+        ProgramKind::Procedure => IconName::SquareTerminal,
+        ProgramKind::Trigger => IconName::Zap,
     }
 }
 
@@ -348,7 +473,15 @@ impl Render for ExplorerView {
                             .icon(IconName::RefreshCw)
                             .tooltip("Actualizar")
                             .on_click(cx.listener(|view, _, _, _| view.explorer.refresh())),
-                    ),
+                    )
+                    .children(self.importable.then(|| {
+                        Button::new("run-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FileUp)
+                            .tooltip("Ejecutar un archivo SQL")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::RunFile)))
+                    })),
             )
             .when(filtered && self.rows.is_empty(), |panel| {
                 let text = "Nada coincide con el filtro.";

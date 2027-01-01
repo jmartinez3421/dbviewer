@@ -12,6 +12,7 @@ use std::{
 };
 
 use dbv_core::{
+    favorites::{Favorite, FavoriteStore, Naming},
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, StorageError},
@@ -21,7 +22,7 @@ use dbv_core::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
@@ -115,13 +116,13 @@ impl Workspace {
     fn change<T>(
         &self,
         change: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<(), StorageError> {
+    ) -> rusqlite::Result<T> {
         let db = self.db();
-        change(&db).map_err(failure)?;
+        let changed = change(&db)?;
         if let Some(backup) = &self.backup {
             let _ = copy(&db, backup);
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Como [`change`](Self::change), pero la copia solo se renueva de vez en cuando:
@@ -228,6 +229,16 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
             ) STRICT",
         )?;
     }
+    if from < 6 {
+        transaction.execute_batch(
+            "CREATE TABLE favorite (
+                profile TEXT NOT NULL,
+                name TEXT NOT NULL COLLATE NOCASE,
+                text TEXT NOT NULL,
+                PRIMARY KEY (profile, name)
+            ) STRICT",
+        )?;
+    }
     transaction.pragma_update(None, "user_version", VERSION)?;
     transaction.commit()
 }
@@ -291,6 +302,8 @@ impl ProfileStore for Workspace {
                 params![profile.id.0, profile.name, data],
             )
         })
+        .map(drop)
+        .map_err(failure)
     }
 
     fn delete(&self, id: &ProfileId) -> Result<(), StorageError> {
@@ -298,9 +311,11 @@ impl ProfileStore for Workspace {
             let transaction = db.unchecked_transaction()?;
             transaction.execute("DELETE FROM history WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM tab WHERE profile = ?1", [&id.0])?;
+            transaction.execute("DELETE FROM favorite WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM profile WHERE id = ?1", [&id.0])?;
             transaction.commit()
         })
+        .map_err(failure)
     }
 }
 
@@ -403,6 +418,8 @@ impl HistoryStore for Workspace {
     /// También desaparecen de la copia.
     fn clear(&self, id: &ProfileId) -> Result<(), StorageError> {
         self.change(|db| db.execute("DELETE FROM history WHERE profile = ?1", [&id.0]))
+            .map(drop)
+            .map_err(history_failure)
     }
 }
 
@@ -469,6 +486,77 @@ impl TabStore for Workspace {
             .optional()
         };
         self.record(reopen).map_err(tab_failure)
+    }
+}
+
+fn favorite_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!(
+        "No se pudieron guardar o leer los favoritos: {error}"
+    ))
+}
+
+impl FavoriteStore for Workspace {
+    fn favorites(&self, id: &ProfileId) -> Result<Vec<Favorite>, StorageError> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT name, text FROM favorite WHERE profile = ?1 ORDER BY name")
+            .map_err(favorite_failure)?;
+        let rows = statement
+            .query_map([&id.0], |row| {
+                Ok(Favorite {
+                    name: row.get(0)?,
+                    text: row.get(1)?,
+                })
+            })
+            .map_err(favorite_failure)?;
+        rows.collect::<Result<_, _>>().map_err(favorite_failure)
+    }
+
+    fn save_favorite(
+        &self,
+        id: &ProfileId,
+        favorite: &Favorite,
+        replace: bool,
+    ) -> Result<Naming, StorageError> {
+        let changed = self.change(|db| {
+            db.execute(
+                "INSERT INTO favorite (profile, name, text) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (profile, name) DO UPDATE SET name = ?2, text = ?3 WHERE ?4",
+                params![id.0, favorite.name, favorite.text, replace],
+            )
+        });
+        match changed.map_err(favorite_failure)? {
+            0 => Ok(Naming::Taken),
+            _ => Ok(Naming::Done),
+        }
+    }
+
+    fn rename_favorite(
+        &self,
+        id: &ProfileId,
+        from: &str,
+        to: &str,
+    ) -> Result<Naming, StorageError> {
+        let renamed = self.change(|db| {
+            db.execute(
+                "UPDATE favorite SET name = ?3 WHERE profile = ?1 AND name = ?2",
+                params![id.0, from, to],
+            )
+        });
+        match renamed {
+            Ok(_) => Ok(Naming::Done),
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+                Ok(Naming::Taken)
+            }
+            Err(error) => Err(favorite_failure(error)),
+        }
+    }
+
+    fn delete_favorite(&self, id: &ProfileId, name: &str) -> Result<(), StorageError> {
+        let delete = "DELETE FROM favorite WHERE profile = ?1 AND name = ?2";
+        self.change(|db| db.execute(delete, [&id.0, name]))
+            .map(drop)
+            .map_err(favorite_failure)
     }
 }
 
@@ -717,6 +805,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "DROP TABLE history; DROP TABLE tab; DROP TABLE pane; DROP TABLE setting;
+             DROP TABLE favorite;
              PRAGMA user_version = 1",
         )
         .unwrap();
@@ -741,6 +830,55 @@ mod tests {
             title: "Consulta".into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn favorites_survive_a_restart_and_keep_their_names_apart() {
+        let (_directory, path) = saved();
+        let (one, two) = (ProfileId("1".into()), ProfileId("2".into()));
+        let favorite = |name: &str, text: &str| Favorite {
+            name: name.into(),
+            text: text.into(),
+        };
+        let workspace = open(&path);
+        let save = |id, name, text, replace| {
+            let saved = workspace.save_favorite(id, &favorite(name, text), replace);
+            saved.unwrap()
+        };
+        assert_eq!(save(&one, "ventas", "select 1", false), Naming::Done);
+        assert_eq!(save(&one, "Altas", "select 2", false), Naming::Done);
+        assert_eq!(save(&two, "ventas", "select 3", false), Naming::Done);
+        assert_eq!(save(&one, "Ventas", "select 4", false), Naming::Taken);
+        let all = workspace.favorites(&one).unwrap();
+        assert_eq!(
+            all,
+            [
+                favorite("Altas", "select 2"),
+                favorite("ventas", "select 1")
+            ]
+        );
+        assert_eq!(save(&one, "Ventas", "select 4", true), Naming::Done);
+
+        let rename = |from, to| workspace.rename_favorite(&one, from, to).unwrap();
+        assert_eq!(rename("Altas", "VENTAS"), Naming::Taken);
+        assert_eq!(rename("Altas", "altas"), Naming::Done);
+        workspace.delete_favorite(&one, "nada").unwrap();
+        drop(workspace);
+
+        let workspace = open(&path);
+        let all = workspace.favorites(&one).unwrap();
+        assert_eq!(
+            all,
+            [
+                favorite("altas", "select 2"),
+                favorite("Ventas", "select 4")
+            ]
+        );
+        workspace.delete_favorite(&one, "altas").unwrap();
+        assert_eq!(workspace.favorites(&one).unwrap().len(), 1);
+        workspace.delete(&one).unwrap();
+        assert!(workspace.favorites(&one).unwrap().is_empty());
+        assert_eq!(workspace.favorites(&two).unwrap().len(), 1);
     }
 
     #[test]

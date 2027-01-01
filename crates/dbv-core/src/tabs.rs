@@ -3,6 +3,7 @@
 use std::time::SystemTime;
 
 use crate::{
+    favorites::FavoriteStore,
     history::HistoryStore,
     panes::PaneStore,
     profile::{ProfileId, StorageError},
@@ -34,7 +35,7 @@ pub trait TabStore: Send + Sync {
     fn reopen_tab(&self, id: &ProfileId) -> Result<Option<SavedTab>, StorageError>;
 }
 
-/// Lo que se va guardando solo, sin que nadie lo pida.
-pub trait Journal: HistoryStore + TabStore + PaneStore + SettingStore {}
+/// Lo que se guarda mientras se trabaja con una conexión.
+pub trait Journal: HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore {}
 
-impl<T: HistoryStore + TabStore + PaneStore + SettingStore> Journal for T {}
+impl<T: HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore> Journal for T {}

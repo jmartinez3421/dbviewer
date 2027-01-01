@@ -217,7 +217,7 @@ impl HistoryView {
 }
 
 /// Principio de una consulta, en una sola línea.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut line = String::new();
     for word in text.split_whitespace() {
         if line.len() > MAX_CHARS {

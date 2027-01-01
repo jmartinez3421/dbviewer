@@ -9,10 +9,12 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, SessionState, Stage,
+        Target, TestReport, TunnelAuth,
     },
+    edit::ChangeSql,
     error::{DbError, ErrorKind},
+    favorites::{Favorite, FavoriteStore as _},
     panes::PaneStore as _,
     profile::{ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
@@ -21,9 +23,10 @@ use dbv_core::{
 use dbv_driver_mock::{MockConnector, Profile, memory::MemorySecrets};
 use dbv_storage::workspace::Workspace;
 use dbv_ui::{
+    query::RUN_KEYS,
     shell::{self, Shell},
     themes,
-    workbench::{REOPEN_KEYS, SAVE_DELAY},
+    workbench::{FAVORITE_KEYS, REOPEN_KEYS, SAVE_DELAY},
 };
 use gpui_kit::{
     AppContext as _, ScrollDelta, TestAppContext, component::Theme, point, px,
@@ -54,6 +57,10 @@ impl Connector for FakePostgres {
 
     fn preview(&self, object: &[String]) -> String {
         self.0.preview(object)
+    }
+
+    fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
+        self.0.change_sql()
     }
 
     fn namespace(&self, target: &Target) -> Vec<String> {
@@ -89,12 +96,16 @@ struct Stores {
 }
 
 fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
+    open_with(cx, MockConnector::new(Profile::Relational))
+}
+
+fn open_with(cx: &mut TestAppContext, engine: MockConnector) -> (Fixture<'_>, Stores) {
     let stores = Stores {
         workspace: Arc::new(Workspace::in_memory()),
         secrets: Arc::default(),
     };
     let fixture = common::open(cx, |runtime, window, cx| {
-        let engine = FakePostgres(MockConnector::new(Profile::Relational));
+        let engine = FakePostgres(engine);
         let connections = Connections::new(
             runtime.clone(),
             vec![Arc::new(engine)],
@@ -142,6 +153,41 @@ fn a_connection_is_created_and_opened(cx: &mut TestAppContext) {
     f.wait_status("3 filas");
     f.click("back");
     f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+}
+
+#[gpui_kit::test]
+fn a_mongodb_address_fills_the_form(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    let address = "mongodb+srv://ana:cl%40ve@grupo.ejemplo.net/tienda?replicaSet=rs0";
+    f.write("host", address);
+    // Cada servidor tiene su puerto en el DNS.
+    f.wait("los campos", |f| !f.exists("port"));
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(f.shows("tienda en grupo.ejemplo.net, ana@grupo.ejemplo.net/tienda"));
+    let saved = stores.workspace.list().unwrap();
+    let target = &saved[0].target;
+    assert_eq!(saved[0].engine, "mongodb");
+    assert_eq!(target.options["srv"], "true");
+    assert_eq!(target.options["tls"], "verify-full");
+    assert_eq!(target.options["replica_set"], "rs0");
+    assert!(!format!("{saved:?}").contains("cl@ve"));
+    let secret = stores.secrets.get(&saved[0].id, SecretKind::Database);
+    assert_eq!(secret.unwrap().unwrap().expose(), "cl@ve");
+}
+
+#[gpui_kit::test]
+fn a_mongodb_without_users_is_saved(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("host", "mongodb://localhost:27018");
+    f.wait("los campos", |f| f.exists("srv"));
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(f.shows("localhost, localhost:27018"));
+    let saved = stores.workspace.list().unwrap();
+    assert_eq!(saved[0].target.options["tls"], "disable");
 }
 
 #[gpui_kit::test]
@@ -446,6 +492,28 @@ fn the_definition_opens_in_its_own_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn routines_and_triggers_open_their_code(cx: &mut TestAppContext) {
+    let engine = MockConnector::new(Profile::Relational)
+        .with_tables(1)
+        .with_program(ProgramKind::Function, "total()", "integer")
+        .with_program(ProgramKind::Trigger, "avisar", "after insert");
+    let (mut f, _stores) = open_with(cx, engine);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("la carpeta", |f| f.shows("Funciones, 1"));
+    f.click(("node", 2_usize));
+    f.wait("la función", |f| f.shows("total(), función integer"));
+    f.click(("source", 3_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de total()"));
+    f.click(("node", 1_usize));
+    f.wait("el disparador", |f| {
+        f.shows("avisar, disparador after insert")
+    });
+    f.click(("source", 5_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de avisar"));
+}
+
+#[gpui_kit::test]
 fn past_queries_are_found_and_opened_again(cx: &mut TestAppContext) {
     let (mut f, _stores) = open(cx);
     enter(&mut f);
@@ -502,6 +570,96 @@ fn a_connection_can_keep_no_history(cx: &mut TestAppContext) {
     f.wait("el motivo", |f| {
         f.shows("Esta conexión no guarda el historial.")
     });
+}
+
+#[gpui_kit::test]
+fn a_query_is_kept_as_a_favorite_and_changed_later(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    let saved = || {
+        let all = stores.workspace.favorites(&id).unwrap();
+        let pairs = all
+            .into_iter()
+            .map(|favorite| (favorite.name, favorite.text));
+        pairs.collect::<Vec<_>>()
+    };
+    let pair = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    f.write("editor", "rows 3");
+    f.click("save-favorite");
+    f.click("confirm-favorite");
+    f.wait("el motivo", |f| f.shows("Escribe un nombre."));
+    f.write("favorite-name", "Tres filas");
+    f.press("enter");
+    f.wait("la pestaña con su nombre", |f| f.shows("Tres filas"));
+    f.wait("que se cierre", |f| !f.exists("favorite-name"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 3")]);
+
+    // El mismo nombre pregunta antes de sustituirlo.
+    f.write("editor", "rows 4");
+    f.press(FAVORITE_KEYS);
+    f.click("confirm-favorite");
+    f.wait("la pregunta", |f| f.exists("replace-favorite"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 3")]);
+    f.click("replace-favorite");
+    f.wait("que se cierre", |f| !f.exists("favorite-name"));
+    assert_eq!(saved(), [pair("Tres filas", "rows 4")]);
+    // Con otro nombre ya no hay nada que sustituir.
+    f.press(FAVORITE_KEYS);
+    f.click("confirm-favorite");
+    f.wait("la pregunta", |f| f.exists("replace-favorite"));
+    f.write("favorite-name", "Otra");
+    assert!(!f.exists("replace-favorite"));
+    f.press("escape");
+    assert!(!f.exists("favorite-name"));
+    assert_eq!(saved().len(), 1);
+
+    f.click("favorites");
+    f.wait("el favorito", |f| f.shows("Tres filas: rows 4"));
+    f.write("search", "ROWS 9");
+    f.wait("nada", |f| f.shows("Ningún favorito coincide."));
+    f.write("search", "tres");
+    f.click(("favorite", 0_usize));
+    // Se abre en otra pestaña y no se ejecuta solo.
+    f.wait_status("Sin ejecutar");
+    assert!(f.exists(("tab", 1_usize)));
+    f.press(RUN_KEYS);
+    f.wait_status("4 filas");
+}
+
+#[gpui_kit::test]
+fn favorites_are_renamed_and_deleted(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    let id = stores.workspace.list().unwrap()[0].id.clone();
+    f.click("favorites");
+    f.wait("la ayuda", |f| f.exists("favorites-message"));
+    f.click("favorites");
+    for (name, text) in [("altas", "rows 1"), ("bajas", "rows 2")] {
+        let (name, text) = (name.into(), text.into());
+        let favorite = Favorite { name, text };
+        let saved = stores.workspace.save_favorite(&id, &favorite, false);
+        saved.unwrap();
+    }
+    f.click("favorites");
+    f.wait("los dos", |f| f.exists(("favorite", 1_usize)));
+    f.click(("rename-favorite", 1_usize));
+    f.write("new-name", "ALTAS");
+    f.click("confirm-rename");
+    f.wait("el motivo", |f| {
+        f.shows("Ya hay un favorito con ese nombre.")
+    });
+    f.write("new-name", "ceses");
+    f.press("enter");
+    f.wait("el nombre nuevo", |f| f.shows("ceses: rows 2"));
+
+    f.click(("delete-favorite", 0_usize));
+    f.click("keep-favorite");
+    assert!(f.shows("altas: rows 1"));
+    f.click(("delete-favorite", 0_usize));
+    f.click("confirm-delete-favorite");
+    f.wait("solo uno", |f| !f.exists(("favorite", 1_usize)));
+    assert!(f.shows("ceses: rows 2"));
 }
 
 fn saved_texts(stores: &Stores) -> Vec<String> {
@@ -688,4 +846,72 @@ fn panes_keep_the_size_they_were_given(cx: &mut TestAppContext) {
     f.click(("open", 0_usize));
     f.wait("la consulta", |f| f.exists("run"));
     assert!(f.bounds("status").bottom() <= px(800.));
+}
+
+/// Elige un archivo y espera a que se lea. Hay que conservarlo: se lee otra vez al importar.
+#[must_use]
+fn choose(
+    f: &mut Fixture<'_>,
+    button: impl Into<gpui_kit::ElementId>,
+    text: &str,
+) -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    f.click(button);
+    f.choose_file(file.path());
+    f.wait("la lectura", |f| {
+        let status = f.label("import-status");
+        !status.is_empty() && !status.contains("Leyendo")
+    });
+    file
+}
+
+#[gpui_kit::test]
+fn rows_are_imported_into_a_table(cx: &mut TestAppContext) {
+    // La única que el motor simulado sabe describir.
+    let engine = MockConnector::new(Profile::Relational).with_table("tabla", &["id"], &[]);
+    let (mut f, _) = open_with(cx, engine);
+    enter(&mut f);
+    f.wait("los esquemas", |f| f.exists(("node", 0_usize)));
+    f.click(("node", 0_usize));
+    f.wait("las tablas", |f| f.exists(("import", 1_usize)));
+    let _file = choose(&mut f, ("import", 1_usize), "ID;otra\n1;a\n2;b\n");
+    assert_eq!(f.label("import-status"), "El archivo tiene 2 filas.");
+    assert!(f.shows("Se añaden todas las filas o ninguna."));
+    f.click("start-import");
+    f.wait("el final", |f| {
+        f.label("import-status") == "Importado: 2 filas."
+    });
+    // Las pestañas siguen ahí, y se puede volver a la importación.
+    f.click(("tab", 0_usize));
+    assert!(f.exists("run"));
+    f.click("importing");
+    f.click("close-import");
+    assert!(f.exists("run") && !f.exists("importing"));
+
+    let _file = choose(&mut f, ("import", 1_usize), "id,nombre\n1,a\n2,imposible\n");
+    f.click("start-import");
+    let failed = "Línea 3: Orden desconocida. No se ha importado nada.";
+    f.wait("el fallo", |f| f.label("import-status") == failed);
+}
+
+#[gpui_kit::test]
+fn a_file_with_statements_is_run(cx: &mut TestAppContext) {
+    let (mut f, _) = open(cx);
+    enter(&mut f);
+    f.wait("el botón", |f| f.exists("run-file"));
+    let _file = choose(&mut f, "run-file", "write;\nwrite;\nsleep 600000;");
+    assert_eq!(f.label("import-status"), "El archivo tiene 3 sentencias.");
+    f.click("start-import");
+    f.wait("el avance", |f| {
+        f.label("import-status").starts_with("2 de 3")
+    });
+    // Salir la cortaría.
+    f.click("back");
+    assert!(f.exists("leave"));
+    f.click("stay");
+    f.click("cancel-import");
+    f.wait("el final", |f| {
+        f.label("import-status") == "Cancelado. No se ha guardado nada."
+    });
 }

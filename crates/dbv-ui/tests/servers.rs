@@ -1,0 +1,357 @@
+//! Exportar e importar contra servidores reales.
+//!
+//! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
+//! MySQL en `127.0.0.1:3306`. Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+
+use dbv_app::{
+    export::{self, Format},
+    import::{End, Importer, Open, Rows},
+    tab::{Outcome, Phase, Tab},
+};
+use dbv_core::{
+    connector::{Connector, Credentials, Secret, Target},
+    results::{Limits, ResultStore},
+};
+use dbv_driver_mysql::MySqlConnector;
+use dbv_driver_postgres::PostgresConnector;
+use dbv_storage::{export::ExportFile, spill::EncryptedSpills};
+use tokio::{runtime::Handle, time::timeout};
+
+struct Server {
+    importer: Importer,
+    tab: Tab,
+    directory: tempfile::TempDir,
+}
+
+fn server(connector: Arc<dyn Connector>, target: Target, password: &str) -> Server {
+    let credentials = Credentials {
+        password: Secret::new(password),
+        ..Credentials::default()
+    };
+    let spills = EncryptedSpills::new(std::env::temp_dir(), EncryptedSpills::DEFAULT_LIMIT);
+    let store = Arc::new(ResultStore::new(Limits::default(), Box::new(spills)));
+    let runtime = Handle::current();
+    let importer = Importer::new(
+        &runtime,
+        connector.clone(),
+        target.clone(),
+        credentials.clone(),
+    );
+    Server {
+        importer: importer.unwrap(),
+        tab: Tab::open(&runtime, connector, target, credentials, store),
+        directory: tempfile::tempdir().unwrap(),
+    }
+}
+
+fn target(host: &str, port: u16, user: &str, database: &str, tls: &str) -> Target {
+    Target {
+        host: host.into(),
+        port,
+        user: user.into(),
+        database: database.into(),
+        tunnel: None,
+        options: [("tls".to_owned(), tls.to_owned())].into(),
+    }
+}
+
+fn postgres() -> Server {
+    let target = target("localhost", 5432, "postgres", "postgres", "disable");
+    server(Arc::new(PostgresConnector), target, "postgres")
+}
+
+async fn mysql(database: &str) -> Server {
+    let root = target("127.0.0.1", 3306, "root", "mysql", "require");
+    let setup = server(Arc::new(MySqlConnector), root.clone(), "root");
+    setup
+        .run(&format!("drop database if exists {database}"))
+        .await;
+    setup.run(&format!("create database {database}")).await;
+    let target = Target {
+        database: database.into(),
+        ..root
+    };
+    server(Arc::new(MySqlConnector), target, "root")
+}
+
+fn open(path: &Path) -> Open {
+    let path = path.to_owned();
+    Arc::new(move || Ok(Box::new(fs::File::open(&path)?) as Box<dyn Read + Send>))
+}
+
+impl Server {
+    async fn run(&self, text: &str) {
+        assert!(self.tab.run(text));
+        let mut changes = self.tab.changes();
+        let ended = changes.wait_for(|s| matches!(s.phase, Phase::Finished(_) | Phase::Paused));
+        let ended = timeout(Duration::from_secs(30), ended).await.unwrap();
+        let phase = ended.unwrap().phase.clone();
+        let done = matches!(phase, Phase::Paused | Phase::Finished(Outcome::Done { .. }));
+        assert!(done, "{text}: {phase:?}");
+    }
+
+    async fn export(&self, query: &str, format: Format) -> PathBuf {
+        self.run(query).await;
+        let name = format!("archivo.{}", format.extension());
+        let path = self.directory.path().join(name);
+        let file = path.clone();
+        let open = move || Ok(Box::new(ExportFile::create(&file)?) as _);
+        let export = self.tab.export(0, format, open).unwrap();
+        let mut progress = export.progress();
+        let ended = progress.wait_for(|progress| progress.end.is_some()).await;
+        let whole = export::End::Done { missing: None };
+        assert_eq!(ended.unwrap().end, Some(whole));
+        path
+    }
+
+    async fn import(&self, path: &Path, table: &[&str]) -> End {
+        let table = table.iter().map(|name| (*name).to_owned()).collect();
+        let table = self.importer.table(table).await.unwrap();
+        let sheet = self.importer.sheet(open(path), None).await.unwrap();
+        let import = self.importer.load(Rows {
+            open: open(path),
+            places: sheet.matches(&table.columns),
+            sheet: Arc::new(sheet),
+            table: Arc::new(table),
+        });
+        let mut progress = import.progress();
+        let ended = progress.wait_for(|progress| progress.end.is_some()).await;
+        ended.unwrap().end.clone().unwrap()
+    }
+
+    async fn script(&self, path: &Path) -> End {
+        let script = self.importer.script(open(path)).await.unwrap();
+        let import = self.importer.run(Arc::new(script));
+        let mut progress = import.progress();
+        let ended = progress.wait_for(|progress| progress.end.is_some()).await;
+        ended.unwrap().end.clone().unwrap()
+    }
+
+    /// Lo que hay en una tabla, como lo escribe la exportación a CSV.
+    async fn content(&self, query: &str) -> String {
+        fs::read_to_string(self.export(query, Format::Csv).await).unwrap()
+    }
+
+    /// Lleva la tabla a los tres formatos y de vuelta: debe quedar igual.
+    async fn round_trip(&self, path: &[&str], written: &str) {
+        let query = format!("select * from {written} order by id");
+        let before = self.content(&query).await;
+        assert!(before.lines().count() > 2, "{before}");
+        let formats = [
+            Format::Csv,
+            Format::Json,
+            Format::Sql {
+                table: "otra".into(),
+            },
+        ];
+        for format in formats {
+            let file = self.export(&query, format.clone()).await;
+            self.run(&format!("delete from {written}")).await;
+            let end = match &format {
+                Format::Sql { .. } => self.script(&file).await,
+                _ => self.import(&file, path).await,
+            };
+            assert_eq!(end, End::Done, "{format:?}");
+            assert_eq!(self.content(&query).await, before, "{format:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita PostgreSQL"]
+async fn postgres_rows_survive_every_format() {
+    let s = postgres();
+    s.run("drop schema if exists importar cascade").await;
+    s.run("create schema importar").await;
+    s.run(
+        "create table importar.\"Tipos\" (id int generated always as identity primary key, \
+         doble int generated always as (1 + 1) stored, texto text, fijo text not null, \
+         si bool, grande numeric, real8 float8, real4 float4, bytes bytea, cuando timestamptz, \
+         dia date, plazo interval, doc jsonb, crudo json, lista int[], textos text[], \
+         uid uuid, red inet, bits bit(3), rango int4range)",
+    )
+    .await;
+    s.run(
+        r#"insert into importar."Tipos" (texto, fijo, si, grande, real8, real4, bytes, cuando,
+           dia, plazo, doc, crudo, lista, textos, uid, red, bits, rango) values
+           (E'a\\b ''c''\n"d";ñ', '', true, 12345678901234567890.1234567890, 1e300, 0.1, '\x00ff5c',
+            '2024-02-29 12:00:00.123456+02', '0044-03-15 BC', '1 mon -3 days 04:05:06.7',
+            '{"a": [1, "x\\y", null]}', '{"z" : 1.10}', '{1,null,3}', '{"a,b","c\"d",null}',
+            'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '10.0.0.1/8', B'101', '[1,5)'),
+           ('', 'NULL', false, 'NaN', 'Infinity', '-Infinity', '', 'infinity', null, null, 'null',
+            '"texto"', '{}', '{}', null, null, null, 'empty'),
+           (null, '\N x', null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null)"#,
+    )
+    .await;
+    // Un null de JSON y un nulo se escriben igual en un archivo.
+    s.run("update importar.\"Tipos\" set doc = null where id = 2")
+        .await;
+    s.round_trip(&["importar", "Tipos"], "importar.\"Tipos\"")
+        .await;
+    s.run("drop schema importar cascade").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita MySQL"]
+async fn mysql_rows_survive_every_format() {
+    let s = mysql("importar_tipos").await;
+    s.run(
+        "create table `Tipos` (id int auto_increment primary key, \
+         doble int generated always as (1 + 1) stored, texto text, fijo varchar(20) not null, \
+         si bool, mucho bigint unsigned, grande decimal(40, 10), real8 double, real4 float, \
+         bytes varbinary(20), cuando datetime(6), sello timestamp null, dia date, hora time, \
+         doc json, bits bit(3), tipo enum('a', 'b''c'), anio year)",
+    )
+    .await;
+    s.run(
+        r#"insert into `Tipos` (texto, fijo, si, mucho, grande, real8, real4, bytes, cuando, sello,
+           dia, hora, doc, bits, tipo, anio) values
+           ('a\\b ''c''\n"d";ñ😀', '', true, 18446744073709551615, 12345678901234567890.123456789,
+            1e300, 0.1, x'00ff5c27', '2024-02-29 12:00:00.123456', '2024-01-01 00:00:00',
+            '2024-02-29', '-838:59:59', '{"a": [1, "x\\\\y", null]}', b'101', 'b''c', 2024),
+           ('', 'NULL', false, 0, 0, 0, 0, '', null, null, null, null, '"texto"', null, null, null),
+           (null, 'x', null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null)"#,
+    )
+    .await;
+    s.round_trip(&["importar_tipos", "Tipos"], "`Tipos`").await;
+    s.run("drop database importar_tipos").await;
+}
+
+/// Un lote con un fallo, para comprobar que se señala y que no queda nada.
+async fn rejects(s: &Server, path: &[&str], written: &str, problem: &str) {
+    let rows: String = (1..=1_500)
+        .map(|n| format!("{},{n}\n", if n == 1_203 { 7 } else { n }))
+        .collect();
+    let file = s.directory.path().join("repetida.csv");
+    fs::write(&file, format!("id,valor\n{rows}")).unwrap();
+    let End::Failed(message) = s.import(&file, path).await else {
+        panic!("se importó");
+    };
+    assert!(message.starts_with("Línea 1204: "), "{message}");
+    assert!(message.contains(problem), "{message}");
+    let left = s.content(&format!("select count(*) from {written}")).await;
+    assert!(left.ends_with("\r\n0\r\n"), "{left}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita PostgreSQL"]
+async fn postgres_keeps_nothing_after_a_failure() {
+    let s = postgres();
+    s.run("drop table if exists importar_fallo, importar_script")
+        .await;
+    s.run("create table importar_fallo (id int primary key, valor int)")
+        .await;
+    let path = ["public", "importar_fallo"];
+    rejects(&s, &path, "importar_fallo", "duplicate key").await;
+
+    let file = s.directory.path().join("script.sql");
+    let text =
+        "create table importar_script (a int);\n\ninsert into importar_script\nvalues ('x');";
+    fs::write(&file, text).unwrap();
+    let End::Failed(message) = s.script(&file).await else {
+        panic!("se ejecutó");
+    };
+    assert!(message.starts_with("Línea 4: "), "{message}");
+    // No se creó la tabla.
+    s.run("create table importar_script (a int)").await;
+    s.run("drop table importar_script, importar_fallo").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita MySQL"]
+async fn mysql_keeps_nothing_after_a_failure() {
+    let s = mysql("importar_fallo").await;
+    s.run("create table t (id int primary key, valor int)")
+        .await;
+    rejects(&s, &["importar_fallo", "t"], "t", "Duplicate entry").await;
+    s.run("drop database importar_fallo").await;
+}
+
+/// Un script largo se cancela en el servidor y no deja nada.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita PostgreSQL"]
+async fn a_running_script_is_cancelled() {
+    let s = postgres();
+    s.run("drop table if exists importar_cancelado").await;
+    let file = s.directory.path().join("lento.sql");
+    fs::write(
+        &file,
+        "create table importar_cancelado (a int); select pg_sleep(600)",
+    )
+    .unwrap();
+    let script = s.importer.script(open(&file)).await.unwrap();
+    let import = s.importer.run(Arc::new(script));
+    let mut progress = import.progress();
+    progress
+        .wait_for(|progress| progress.done == 1)
+        .await
+        .unwrap();
+    import.cancel();
+    let ended = progress.wait_for(|progress| progress.end.is_some());
+    let ended = timeout(Duration::from_secs(4), ended).await.unwrap();
+    let cancelled = End::Cancelled { partial: false };
+    assert_eq!(ended.unwrap().end, Some(cancelled));
+    s.run("create table importar_cancelado (a int)").await;
+    s.run("drop table importar_cancelado").await;
+}
+
+/// Los volcados de las herramientas de cada motor se ejecutan tal como salen.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita PostgreSQL, MySQL, pg_dump y mysqldump"]
+async fn dumps_are_run() {
+    let s = postgres();
+    s.run("drop schema if exists importar_volcado cascade")
+        .await;
+    s.run("create schema importar_volcado").await;
+    s.run("create table importar_volcado.t (id serial primary key, a text)")
+        .await;
+    s.run("insert into importar_volcado.t (a) values ('uno;'), (E'dos\\n\\\\.')")
+        .await;
+    let before = s.content("select * from importar_volcado.t").await;
+    let url = "postgres://postgres:postgres@localhost/postgres";
+    let dump = |extra: &[&str]| {
+        let mut command = Command::new("pg_dump");
+        command.args([url, "-n", "importar_volcado"]).args(extra);
+        dumped(&mut command, &s)
+    };
+    let file = dump(&["--inserts"]);
+    s.run("drop schema importar_volcado cascade").await;
+    assert_eq!(s.script(&file).await, End::Done);
+    assert_eq!(s.content("select * from importar_volcado.t").await, before);
+    // Con `copy` no se puede, y se dice antes de ejecutar nada.
+    let refused = s.importer.script(open(&dump(&[]))).await.unwrap_err();
+    assert!(refused.contains("--inserts"), "{refused}");
+    s.run("drop schema importar_volcado cascade").await;
+
+    let s = mysql("importar_volcado").await;
+    s.run("create table t (id int auto_increment primary key, a text)")
+        .await;
+    s.run("insert into t (a) values ('uno;'), ('dos')").await;
+    let before = s.content("select * from t").await;
+    let mut command = Command::new("mysqldump");
+    command.args(["-uroot", "-proot", "-h127.0.0.1", "importar_volcado"]);
+    let file = dumped(&mut command, &s);
+    s.run("drop table t").await;
+    assert_eq!(s.script(&file).await, End::Done);
+    assert_eq!(s.content("select * from t").await, before);
+    s.run("drop database importar_volcado").await;
+}
+
+fn dumped(command: &mut Command, server: &Server) -> PathBuf {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let path = server.directory.path().join("volcado.sql");
+    fs::write(&path, output.stdout).unwrap();
+    path
+}

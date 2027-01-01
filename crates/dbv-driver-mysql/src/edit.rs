@@ -73,7 +73,7 @@ impl ChangeSql for MyChanges {
 pub(crate) async fn table(session: &mut MySession, origin: &[String]) -> DbResult<Table> {
     let found = session.rows(RELATION, origin.to_vec()).await?;
     let problem = match found.first().map(|row| row.each_ref().map(String::as_str)) {
-        None => "No se encuentra la tabla de la que salieron estas filas.",
+        None => "No se encuentra la tabla.",
         Some([kind, ..]) if kind != "BASE TABLE" => "Es una vista: cambia los datos en sus tablas.",
         Some([_, transactions, _]) if transactions != "YES" => {
             "El motor de esta tabla no admite transacciones, así que un error dejaría los \
@@ -112,6 +112,7 @@ pub(crate) async fn table(session: &mut MySession, origin: &[String]) -> DbResul
                     false => logical_type,
                 },
                 native_type,
+                numbered: false,
             }
         })
         .collect();

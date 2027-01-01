@@ -67,16 +67,24 @@ impl ChangeSql for PgChanges {
     fn defaults(&self) -> &'static str {
         "default values"
     }
+
+    fn overriding(&self) -> &'static str {
+        "overriding system value "
+    }
 }
 
 pub(crate) async fn table(session: &mut PgSession, origin: &[String]) -> DbResult<Table> {
     let oid = match origin {
         [oid] => oid.parse::<u32>().unwrap_or(0),
+        [schema, table] => {
+            let found = session.query(NAMED, &[schema, table]).await?;
+            found.first().map_or(0, |row| row.get(0))
+        }
         _ => 0,
     };
     let found = session.query(RELATION, &[&oid]).await?;
     let problem = match found.first().map(|row| row.get::<_, &str>(2)) {
-        None => "No se encuentra la tabla de la que salieron estas filas.",
+        None => "No se encuentra la tabla.",
         Some("r" | "p") => "",
         Some("v" | "m") => "Es una vista: cambia los datos en sus tablas.",
         Some(_) => "No es una tabla de esta base de datos.",
@@ -99,6 +107,7 @@ pub(crate) async fn table(session: &mut PgSession, origin: &[String]) -> DbResul
             logical_type: logical_type(row.get(3), row.get(4)),
             nullable: row.get(5),
             writable: row.get(6),
+            numbered: row.get(7),
         })
         .collect();
     let place = |id: &str| {
@@ -117,6 +126,12 @@ pub(crate) async fn table(session: &mut PgSession, origin: &[String]) -> DbResul
     })
 }
 
+const NAMED: &str = "\
+select c.oid
+from pg_catalog.pg_class c
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+where n.nspname = $1::text::name and c.relname = $2::text::name";
+
 const RELATION: &str = "\
 select n.nspname::text, c.relname::text, c.relkind::text
 from pg_catalog.pg_class c
@@ -126,7 +141,7 @@ where c.oid = $1";
 const COLUMNS: &str = "\
 select a.attnum::text, a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), t.oid,
   case when t.typtype = 'e' then 'enum' else t.typname::text end,
-  not a.attnotnull, a.attgenerated = '' and a.attidentity <> 'a'
+  not a.attnotnull, a.attgenerated = '' and a.attidentity <> 'a', a.attidentity = 'a'
 from pg_catalog.pg_attribute a
 join pg_catalog.pg_type t
   on t.oid = (select coalesce(nullif(d.typbasetype, 0), d.oid)

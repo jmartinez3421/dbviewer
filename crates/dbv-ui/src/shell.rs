@@ -366,7 +366,7 @@ impl Shell {
         if self.deleting == Some(index) {
             return actions
                 .text_sm()
-                .child("¿Borrar también su contraseña?")
+                .child("¿Borrar también su contraseña y sus favoritos?")
                 .child(
                     Button::new("confirm-delete")
                         .danger()

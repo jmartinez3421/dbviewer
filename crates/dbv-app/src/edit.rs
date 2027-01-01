@@ -400,6 +400,7 @@ mod tests {
             logical_type,
             nullable: name != "id",
             writable: name != "total",
+            numbered: false,
         };
         Table {
             path: vec!["app".into(), "t".into()],

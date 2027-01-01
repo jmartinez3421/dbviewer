@@ -19,6 +19,7 @@ mod connect;
 mod ddl;
 mod edit;
 mod error;
+mod programs;
 mod session;
 mod status;
 mod stream;

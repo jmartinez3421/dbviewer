@@ -364,9 +364,12 @@ impl Session for MongoSession {
                     })
                     .await
                 }
-                (Transaction::Savepoint(_) | Transaction::RollbackTo(_), _) => {
-                    Err(unsupported("MongoDB no tiene puntos de guardado.", state))
-                }
+                (
+                    Transaction::Savepoint(_)
+                    | Transaction::RollbackTo(_)
+                    | Transaction::Release(_),
+                    _,
+                ) => Err(unsupported("MongoDB no tiene puntos de guardado.", state)),
             }
         })
     }

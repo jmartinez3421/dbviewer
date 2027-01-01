@@ -19,6 +19,7 @@ icon_assets!(
         Code,
         Database,
         Download,
+        FileUp,
         Files,
         Info,
         KeyRound,
@@ -35,6 +36,7 @@ icon_assets!(
         ScrollText,
         Search,
         Server,
+        SquareFunction,
         SquareTerminal,
         Sun,
         Table,
@@ -43,7 +45,9 @@ icon_assets!(
         Trash,
         TriangleAlert,
         Undo2,
-        X
+        Upload,
+        X,
+        Zap,
     ]
 );
 
@@ -84,6 +88,7 @@ mod tests {
             IconName::Database,
             IconName::Download,
             IconName::Eye,
+            IconName::FileUp,
             IconName::Files,
             IconName::Folder,
             IconName::Info,
@@ -104,14 +109,18 @@ mod tests {
             IconName::ScrollText,
             IconName::Search,
             IconName::Server,
+            IconName::SquareFunction,
             IconName::SquareTerminal,
+            IconName::Star,
             IconName::Table,
             IconName::Table2,
             IconName::TextAlignStart,
             IconName::Trash,
             IconName::TriangleAlert,
             IconName::Undo2,
+            IconName::Upload,
             IconName::X,
+            IconName::Zap,
         ] {
             let path = icon.path();
             assert!(matches!(Icons.load(&path), Ok(Some(_))), "{path}");

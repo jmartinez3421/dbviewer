@@ -3,10 +3,13 @@
 use std::{
     collections::HashSet,
     io::{self, BufWriter, Write},
+    mem,
     sync::Arc,
 };
 
 use dbv_core::{
+    connector::BoxFuture,
+    edit::{ChangeSql, Insert, Table, written},
     export::Output,
     page::ValueRef,
     results::{Cell, ResultSet, Status, Window},
@@ -21,23 +24,32 @@ use crate::{arrange::load, tab::Snapshot};
 /// Filas que se escriben de una vez.
 const CHUNK: u64 = 500;
 
+/// Filas y bytes que caben en cada `insert`. Los servidores limitan el tamaño de una
+/// sentencia.
+pub(crate) const INSERT_ROWS: usize = 500;
+pub(crate) const INSERT_BYTES: usize = 512 * 1024;
+
 const REPLACED: &str = "Se ejecutó otra cosa antes de leerlo entero.";
 const SHORTENED: &str = "Algún valor era demasiado largo y está recortado.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Format {
     /// Separado por comas, con cabecera y en UTF-8. Un nulo queda vacío; un texto
     /// vacío, entre comillas.
     Csv,
     /// Una lista con un objeto por fila.
     Json,
+    /// Sentencias `insert` para la tabla de la que salieron las filas. Si no salieron de
+    /// una sola, para una que se llame `table`.
+    Sql { table: String },
 }
 
 impl Format {
-    pub fn extension(self) -> &'static str {
+    pub fn extension(&self) -> &'static str {
         match self {
             Self::Csv => "csv",
             Self::Json => "json",
+            Self::Sql { .. } => "sql",
         }
     }
 }
@@ -45,6 +57,8 @@ impl Format {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
     pub rows: u64,
+    /// Tabla a la que irían las filas, si son sentencias.
+    pub table: Option<String>,
     pub end: Option<End>,
 }
 
@@ -68,7 +82,7 @@ impl Export {
         runtime: &Handle,
         set: Arc<ResultSet>,
         changes: watch::Receiver<Snapshot>,
-        format: Format,
+        layout: BoxFuture<'static, Result<Layout, String>>,
         open: impl FnOnce() -> io::Result<Box<dyn Output>> + Send + 'static,
         release: T,
     ) -> Self {
@@ -82,7 +96,13 @@ impl Export {
             progress: sender,
         };
         runtime.spawn_blocking(move || {
-            let end = match open().and_then(|output| job.write(output, format)) {
+            let Some(layout) = job.prepare(layout) else {
+                return;
+            };
+            let written = layout
+                .map_err(io::Error::other)
+                .and_then(|layout| job.write(open()?, layout));
+            let end = match written {
                 Ok(Some(missing)) => End::Done { missing },
                 Ok(None) => return,
                 Err(error) => End::Failed(format!("No se pudo exportar: {error}")),
@@ -111,9 +131,28 @@ struct Job {
 }
 
 impl Job {
+    /// `None` si se abandonó.
+    fn prepare(
+        &self,
+        layout: BoxFuture<'static, Result<Layout, String>>,
+    ) -> Option<Result<Layout, String>> {
+        let layout = self.runtime.block_on(async {
+            tokio::select! {
+                layout = layout => Some(layout),
+                () = self.cancel.cancelled() => None,
+            }
+        })?;
+        if let Ok(Layout::Sql(rows)) = &layout {
+            let table = Some(rows.table.clone());
+            self.progress.send_modify(|progress| progress.table = table);
+        }
+        Some(layout)
+    }
+
     /// Devuelve lo que falta en el archivo, o `None` si se abandonó.
-    fn write(&self, output: Box<dyn Output>, format: Format) -> io::Result<Option<Option<String>>> {
-        let mut writer = Writer::new(BufWriter::new(output), format, self.set.columns());
+    fn write(&self, output: Box<dyn Output>, layout: Layout) -> io::Result<Option<Option<String>>> {
+        let columns = self.set.columns().len();
+        let mut writer = Writer::new(BufWriter::new(output), layout, columns);
         writer.start()?;
         let mut changes = self.changes.clone();
         let mut written = 0;
@@ -166,74 +205,185 @@ impl Job {
     }
 }
 
+/// Cómo se escribe cada fila, con los nombres ya como van en el archivo.
+pub(crate) enum Layout {
+    Csv(Vec<String>),
+    Json(Vec<String>),
+    Sql(Inserts),
+}
+
+impl Layout {
+    pub(crate) fn csv(columns: &[Column]) -> Self {
+        Self::Csv(names(columns).map(quoted).collect())
+    }
+
+    pub(crate) fn json(columns: &[Column]) -> Self {
+        Self::Json(unique(names(columns)).into_iter().map(text).collect())
+    }
+}
+
+fn names(columns: &[Column]) -> impl Iterator<Item = &str> {
+    columns.iter().map(|column| column.name.as_str())
+}
+
+pub(crate) struct Inserts {
+    sql: &'static dyn ChangeSql,
+    insert: Insert,
+    table: String,
+    /// Columnas del resultado que se escriben.
+    places: Vec<usize>,
+    /// Filas y bytes de la sentencia que se está escribiendo.
+    rows: usize,
+    bytes: usize,
+}
+
+impl Inserts {
+    /// Sin `table`, los nombres son los del resultado. `namespace` es donde se buscan las
+    /// tablas que se escriben sin decir de qué esquema son.
+    pub(crate) fn new(
+        sql: &'static dyn ChangeSql,
+        columns: &[Column],
+        table: Option<&Table>,
+        fallback: &str,
+        namespace: &[String],
+    ) -> Result<Self, String> {
+        let mut overriding = false;
+        let mut used = HashSet::new();
+        let mut chosen = Vec::new();
+        for (place, column) in columns.iter().enumerate() {
+            let source = table
+                .zip(column.origin.as_ref())
+                .and_then(|(table, origin)| {
+                    let mut all = table.columns.iter();
+                    all.find(|column| column.id == origin.column)
+                });
+            match source {
+                // Repetida, o la calcula el servidor.
+                Some(source) if !source.loadable() || !used.insert(&source.id) => {}
+                Some(source) => {
+                    overriding |= source.numbered;
+                    chosen.push((place, source.name.as_str()));
+                }
+                None => chosen.push((place, column.name.as_str())),
+            }
+        }
+        if chosen.is_empty() {
+            return Err("el servidor calcula todas las columnas".into());
+        }
+        let fallback = [fallback.to_owned()];
+        let path = table.map_or(&fallback[..], |table| &table.path);
+        // Así las filas se pueden llevar a otra base de datos.
+        let path = match path.strip_prefix(namespace) {
+            Some(rest) if !rest.is_empty() => rest,
+            _ => path,
+        };
+        let names = unique(chosen.iter().map(|(_, name)| *name));
+        let names = names.iter().map(String::as_str);
+        Ok(Self {
+            sql,
+            insert: Insert::new(sql, path, names, overriding),
+            table: path.join("."),
+            places: chosen.iter().map(|(place, _)| *place).collect(),
+            rows: 0,
+            bytes: 0,
+        })
+    }
+
+    /// Lo que va delante de una fila.
+    fn open(&mut self, row: &str) -> &str {
+        self.rows += 1;
+        self.bytes += row.len();
+        match self.rows {
+            1 => self.insert.head(),
+            _ => ",\n",
+        }
+    }
+
+    /// Lo que va detrás de una fila, o de la última.
+    fn close(&mut self, last: bool) -> &'static str {
+        let full = self.rows >= INSERT_ROWS || self.bytes >= INSERT_BYTES;
+        if self.rows == 0 || !(full || last) {
+            return "";
+        }
+        (self.rows, self.bytes) = (0, 0);
+        ";\n"
+    }
+}
+
 struct Writer<W> {
     out: W,
-    format: Format,
-    /// Ya escritos como van en el archivo.
-    names: Vec<String>,
+    layout: Layout,
+    columns: usize,
     first: bool,
     /// Algún valor llegó recortado del conector.
     shortened: bool,
 }
 
 impl<W: Write> Writer<W> {
-    fn new(out: W, format: Format, columns: &[Column]) -> Self {
-        let names = columns.iter().map(|column| column.name.as_str());
-        let names = match format {
-            Format::Csv => names.map(quoted).collect(),
-            Format::Json => unique(names).into_iter().map(text).collect(),
-        };
+    fn new(out: W, layout: Layout, columns: usize) -> Self {
         Self {
             out,
-            format,
-            names,
+            layout,
+            columns,
             first: true,
             shortened: false,
         }
     }
 
     fn start(&mut self) -> io::Result<()> {
-        match self.format {
-            Format::Csv => write!(self.out, "{}\r\n", self.names.join(",")),
-            Format::Json => self.out.write_all(b"["),
+        match &self.layout {
+            Layout::Csv(names) => write!(self.out, "{}\r\n", names.join(",")),
+            Layout::Json(_) => self.out.write_all(b"["),
+            Layout::Sql(_) => Ok(()),
         }
     }
 
     fn end(&mut self) -> io::Result<()> {
-        match self.format {
-            Format::Csv => Ok(()),
-            Format::Json => self.out.write_all(b"\n]\n"),
+        match &mut self.layout {
+            Layout::Csv(_) => Ok(()),
+            Layout::Json(_) => self.out.write_all(b"\n]\n"),
+            Layout::Sql(rows) => self.out.write_all(rows.close(true).as_bytes()),
         }
     }
 
     fn row(&mut self, row: u64, window: &Window) -> io::Result<()> {
-        if self.format == Format::Json {
-            let separator: &[u8] = if self.first { b"\n{" } else { b",\n{" };
-            self.out.write_all(separator)?;
-        }
-        self.first = false;
-        let mut first = true;
-        for column in 0..self.names.len() {
+        let mut values = Vec::with_capacity(self.columns);
+        for column in 0..self.columns {
             let Some(Cell::Loaded(value)) = window.get(row, column) else {
                 return Err(io::Error::other("falta una página del resultado"));
             };
-            if matches!(value, ValueRef::Other(Value::Large { .. })) {
-                self.shortened = true;
-            }
-            if self.format == Format::Json && value == ValueRef::Missing {
-                continue;
-            }
-            if !std::mem::replace(&mut first, false) {
-                self.out.write_all(b",")?;
-            }
-            match self.format {
-                Format::Csv => self.out.write_all(field(value).as_bytes())?,
-                Format::Json => write!(self.out, "{}:{}", self.names[column], json(value))?,
-            }
+            self.shortened |= matches!(value, ValueRef::Other(Value::Large { .. }));
+            values.push(value);
         }
-        match self.format {
-            Format::Csv => self.out.write_all(b"\r\n"),
-            Format::Json => self.out.write_all(b"}"),
+        let first = mem::take(&mut self.first);
+        match &mut self.layout {
+            Layout::Csv(_) => {
+                let fields: Vec<_> = values.into_iter().map(field).collect();
+                write!(self.out, "{}\r\n", fields.join(","))
+            }
+            Layout::Json(names) => {
+                let fields = names.iter().zip(values);
+                let fields: Vec<_> = fields
+                    .filter(|(_, value)| *value != ValueRef::Missing)
+                    .map(|(name, value)| format!("{name}:{}", json(value)))
+                    .collect();
+                let separator = if first { "\n" } else { ",\n" };
+                write!(self.out, "{separator}{{{}}}", fields.join(","))
+            }
+            Layout::Sql(rows) => {
+                let fields = rows.places.iter();
+                let fields: Vec<_> = fields
+                    .map(|place| {
+                        written(rows.sql, values[*place], |value| {
+                            plain(value).unwrap_or_else(|| nested(value))
+                        })
+                    })
+                    .collect();
+                let row = format!("({})", fields.join(", "));
+                self.out.write_all(rows.open(&row).as_bytes())?;
+                self.out.write_all(row.as_bytes())?;
+                self.out.write_all(rows.close(false).as_bytes())
+            }
         }
     }
 }

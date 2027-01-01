@@ -1,6 +1,6 @@
 //! Panel con el valor entero de una celda.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, ops::Range};
 
 use dbv_app::export::full_text;
 use dbv_core::{
@@ -8,20 +8,28 @@ use dbv_core::{
     value::{Column, Value},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState},
     },
     div,
+    prelude::FluentBuilder as _,
+    px, relative, uniform_list,
 };
 
-use crate::style;
+use crate::{
+    style,
+    tree::{Row, Tree},
+};
+
+const ROW_HEIGHT: f32 = 24.;
+const INDENT: f32 = 14.;
 
 /// Más allá solo se ve el principio, para no retrasar la interfaz.
 const MAX_TEXT: usize = 1024 * 1024;
@@ -44,6 +52,10 @@ pub struct Inspector {
     pub editable: bool,
     /// Lo que se enseña.
     shown: Entity<EditorState>,
+    /// Las partes de un documento o una lista.
+    tree: Option<Tree>,
+    /// Ver el texto aunque haya árbol.
+    as_text: bool,
 }
 
 impl Inspector {
@@ -54,6 +66,8 @@ impl Inspector {
             full: None,
             editable: false,
             shown: cx.new(|cx| EditorState::new(window, cx).language("json")),
+            tree: None,
+            as_text: false,
         }
     }
 
@@ -70,6 +84,7 @@ impl Inspector {
         self.title = format!("{}, {row}", column.name).into();
         self.note = format!("{}. {note}", column.native_type).into();
         self.full = full;
+        self.tree = Tree::new(value);
         self.shown
             .update(cx, |editor, cx| editor.set_value(text, window, cx));
         cx.notify();
@@ -79,6 +94,7 @@ impl Inspector {
         self.title = "Inspector".into();
         self.note = note.into();
         self.full = None;
+        self.tree = None;
         self.shown
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         cx.notify();
@@ -90,10 +106,94 @@ impl Inspector {
     }
 }
 
+impl Inspector {
+    fn render_part(&self, index: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, hover, name) = (theme.muted_foreground, theme.list_hover, theme.cyan);
+        let arrow = row.open.map(|open| match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        });
+        let depth = row.path.len();
+        let line = div()
+            .id(("part", index))
+            .role(Role::TreeItem)
+            .aria_level(depth)
+            .aria_label(SharedString::from(format!("{}: {}", row.name, row.text)))
+            .test_support()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(INDENT * (depth - 1) as f32 + 8.))
+            .pr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_sm()
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .children(arrow.map(|arrow| Icon::new(arrow).xsmall().text_color(muted))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .text_color(name)
+                    .child(row.name),
+            )
+            // Abierto, su contenido ya se ve debajo.
+            .when(row.open != Some(true), |line| {
+                let text = div().min_w_0().truncate().child(row.text);
+                line.child(text.when(row.open.is_some(), |text| text.text_color(muted)))
+            })
+            .children(row.kind.map(|kind| {
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(kind)
+            }));
+        let Some(open) = row.open else {
+            return line.into_any_element();
+        };
+        line.aria_expanded(open)
+            .cursor_pointer()
+            .hover(|line| line.bg(hover))
+            .on_click(cx.listener(move |inspector, _, _, cx| {
+                if let Some(tree) = &mut inspector.tree {
+                    tree.toggle(&row.path);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_tree(&self, parts: usize, cx: &mut Context<Self>) -> AnyElement {
+        let list = uniform_list(
+            "parts",
+            parts,
+            cx.processor(|inspector, range: Range<usize>, _, cx| {
+                let first = range.start;
+                let rows = inspector.tree.as_ref().map(|tree| tree.rows(range));
+                let rows = rows.into_iter().flatten().enumerate();
+                rows.map(|(index, row)| inspector.render_part(first + index, row, cx))
+                    .collect()
+            }),
+        );
+        list.size_full().into_any_element()
+    }
+}
+
 /// Texto para leer y una nota sobre él.
 fn describe(value: ValueRef<'_>, full: Option<&str>) -> (String, String) {
     let Some(full) = full else {
-        return (String::new(), "Es nulo".into());
+        let note = match value {
+            ValueRef::Missing => "El documento no tiene este campo",
+            _ => "Es nulo",
+        };
+        return (String::new(), note.into());
     };
     if let ValueRef::Other(Value::Bytes(bytes)) = value {
         let cut = match bytes.len() > MAX_BYTES {
@@ -187,6 +287,7 @@ impl Render for Inspector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
+        let parts = self.tree.as_ref().map(Tree::len);
         div()
             .size_full()
             .flex()
@@ -204,6 +305,18 @@ impl Render for Inspector {
                             .font_weight(FontWeight::MEDIUM)
                             .child(self.title.clone()),
                     )
+                    .children(parts.map(|_| {
+                        Button::new("as-text")
+                            .ghost()
+                            .xsmall()
+                            .label("Texto")
+                            .tooltip("Ver el texto en lugar del árbol")
+                            .selected(self.as_text)
+                            .on_click(cx.listener(|inspector, _, _, cx| {
+                                inspector.as_text = !inspector.as_text;
+                                cx.notify();
+                            }))
+                    }))
                     .children(self.editable.then(|| {
                         Button::new("edit-value")
                             .ghost()
@@ -243,13 +356,15 @@ impl Render for Inspector {
                     .child(self.note.clone()),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    Editor::new(&self.shown)
+                div().flex_1().min_h_0().child(match parts {
+                    Some(parts) if !self.as_text => self.render_tree(parts, cx),
+                    _ => Editor::new(&self.shown)
                         .aria_label("Valor")
                         .bordered(false)
                         .readonly(true)
-                        .h_full(),
-                ),
+                        .h_full()
+                        .into_any_element(),
+                }),
             )
     }
 }
@@ -295,6 +410,7 @@ mod tests {
             format!("{MAX_TEXT} caracteres, se ve el primer megabyte")
         );
         assert_eq!(shown(ValueRef::Null).1, "Es nulo");
+        assert!(shown(ValueRef::Missing).1.contains("no tiene"));
         assert_eq!(shown(ValueRef::Text("")).1, "0 caracteres");
     }
 }

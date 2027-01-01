@@ -11,7 +11,7 @@ use std::{
 use dbv_app::explorer::{Content, Explorer, Row};
 use dbv_core::capabilities::Syntax;
 use dbv_core::connector::{
-    BoxFuture, Connector, Credentials, DbResult, Session, Stage, Target, TestReport,
+    BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, Stage, Target, TestReport,
 };
 use dbv_driver_mock::{MockConnector, Profile};
 use tokio::{runtime::Handle, time::timeout};
@@ -83,6 +83,10 @@ fn draw(rows: &[Row]) -> Vec<String> {
             Content::Key {
                 name, definition, ..
             } => format!("{name} {definition}"),
+            Content::Folder { kind, count, open } => {
+                format!("{}{kind:?} {count}", if *open { "-" } else { "+" })
+            }
+            Content::Program(program) => format!("{} {}", program.name, program.detail),
             Content::Loading => "…".into(),
             Content::Empty => "(vacío)".into(),
             Content::Failed(message) => format!("! {message}"),
@@ -282,4 +286,74 @@ async fn a_definition_that_cannot_be_read_is_an_error() {
     let definition = explorer.definition(&path(&["principal", "coleccion_000"]));
     drop(explorer);
     assert!(definition.await.is_err());
+}
+
+/// Una función, un procedimiento y un disparador, además de una tabla.
+fn programs() -> MockConnector {
+    mock()
+        .with_tables(1)
+        .with_program(ProgramKind::Function, "total(integer)", "numeric")
+        .with_program(ProgramKind::Function, "total(text)", "numeric")
+        .with_program(ProgramKind::Procedure, "cerrar()", "")
+        .with_program(ProgramKind::Trigger, "avisar", "after insert")
+}
+
+#[tokio::test]
+async fn routines_are_grouped_after_the_tables() {
+    let (explorer, _) = explore(programs(), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    let rows = settled(&explorer).await;
+    let closed = [
+        "-principal",
+        "  +tabla_000",
+        "  +Function 2",
+        "  +Procedure 1",
+    ];
+    assert_eq!(draw(&rows), closed);
+
+    explorer.toggle(&rows[2].path);
+    let opened = [
+        "-principal",
+        "  +tabla_000",
+        "  -Function 2",
+        "    total(integer) numeric",
+        "    total(text) numeric",
+        "  +Procedure 1",
+    ];
+    let rows = explorer.rows();
+    assert_eq!(draw(&rows), opened);
+    assert_eq!(rows[4].path, path(&["principal", "total(text)"]));
+    let source = explorer.source(&rows[4].path, ProgramKind::Function);
+    assert_eq!(
+        source.await.unwrap(),
+        "create function principal.total(text)"
+    );
+
+    // La carpeta sigue abierta después de actualizar.
+    explorer.refresh();
+    assert_eq!(draw(&settled(&explorer).await), opened);
+}
+
+#[tokio::test]
+async fn triggers_are_part_of_their_table() {
+    let (explorer, _) = explore(programs(), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal", "tabla_000"]));
+    let rows = settled(&explorer).await;
+    assert_eq!(draw(&rows)[5], "    avisar after insert");
+    assert_eq!(rows[5].path, path(&["principal", "tabla_000", "avisar"]));
+}
+
+#[tokio::test]
+async fn the_filter_finds_routines_in_closed_folders() {
+    let (explorer, _) = explore(programs(), 0);
+    settled(&explorer).await;
+    explorer.toggle(&path(&["principal"]));
+    settled(&explorer).await;
+    explorer.filter("TOTAL(T");
+    let found = ["-principal", "  -Function 2", "    total(text) numeric"];
+    assert_eq!(draw(&explorer.rows()), found);
 }
