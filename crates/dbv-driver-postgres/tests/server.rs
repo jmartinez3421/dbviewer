@@ -11,8 +11,9 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Request, ResultStream,
-        Secret, Session, SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, KeyKind, ObjectKind, Program, ProgramKind,
+        Request, ResultStream, Secret, Session, SessionState, Stage, StreamEvent, Target,
+        Transaction,
     },
     edit::{Change, NewValue, statement},
     error::{DbError, ErrorKind},
@@ -758,4 +759,91 @@ async fn only_tables_with_a_safe_key_can_be_edited() {
     assert_eq!(error.kind, ErrorKind::Unsupported);
     let error = s.table(&["1".to_owned()]).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
+}
+
+fn described(programs: &[Program]) -> Vec<(&str, ProgramKind, &str, bool)> {
+    programs
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.detail.as_str(), p.enabled))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "necesita PostgreSQL"]
+async fn routines_and_triggers_are_read_and_recreated() {
+    let mut session = open().await;
+    let s = &mut *session;
+    for text in [
+        "drop schema if exists dbv_programas cascade",
+        "create schema dbv_programas",
+        r#"create table dbv_programas."Pedidos" (id int primary key references dbv_programas."Pedidos", n int)"#,
+        r#"create view dbv_programas.v as select * from dbv_programas."Pedidos""#,
+        "create function dbv_programas.total(a int) returns int language sql as 'select a'",
+        "create function dbv_programas.total(a text, out b int) language sql as 'select 1'",
+        "create function dbv_programas.tocar() returns trigger language plpgsql as \
+         $$ begin return new; end; $$",
+        "create procedure dbv_programas.cerrar(dia date) language sql as 'select 1'",
+        "create aggregate dbv_programas.suma(int) (sfunc = int4pl, stype = int)",
+        r#"create trigger "Antes" before insert or update of n on dbv_programas."Pedidos"
+           for each row when (new.n > 0) execute function dbv_programas.tocar()"#,
+        r#"create trigger despues after delete on dbv_programas."Pedidos"
+           execute function dbv_programas.tocar()"#,
+        r#"alter table dbv_programas."Pedidos" disable trigger despues"#,
+        "create trigger en_vista instead of update on dbv_programas.v
+           for each row execute function dbv_programas.tocar()",
+    ] {
+        run(s, text).await.unwrap();
+    }
+    let schema = ["dbv_programas".to_owned()];
+    let routines = s.routines(&schema).await.unwrap();
+    let (function, procedure) = (ProgramKind::Function, ProgramKind::Procedure);
+    assert_eq!(
+        described(&routines),
+        [
+            ("cerrar(IN dia date)", procedure, "", true),
+            ("suma(integer)", function, "integer", true),
+            ("tocar()", function, "trigger", true),
+            ("total(a integer)", function, "integer", true),
+            ("total(a text, OUT b integer)", function, "integer", true),
+        ]
+    );
+    let table = ["dbv_programas".to_owned(), "Pedidos".to_owned()];
+    let triggers = s.triggers(&table).await.unwrap();
+    let trigger = ProgramKind::Trigger;
+    let before = "before insert or update execute dbv_programas.tocar";
+    let after = "after delete execute dbv_programas.tocar";
+    assert_eq!(
+        described(&triggers),
+        [
+            ("Antes", trigger, before, true),
+            ("despues", trigger, after, false)
+        ]
+    );
+    let view = ["dbv_programas".to_owned(), "v".to_owned()];
+    let on_view = s.triggers(&view).await.unwrap();
+    assert!(on_view[0].detail.starts_with("instead of update"));
+
+    // El texto vuelve a crear lo mismo.
+    for routine in routines.iter().filter(|r| !r.name.starts_with("suma")) {
+        let path = [schema[0].clone(), routine.name.clone()];
+        let source = s.source(routine.kind, &path).await.unwrap();
+        let text = source.strip_suffix(";\n").unwrap();
+        run(s, text).await.unwrap();
+        assert_eq!(s.source(routine.kind, &path).await.unwrap(), source);
+    }
+    for name in ["Antes", "despues"] {
+        let path = [table.as_slice(), &[name.to_owned()]].concat();
+        let source = s.source(trigger, &path).await.unwrap();
+        let drop = format!(r#"drop trigger "{name}" on dbv_programas."Pedidos""#);
+        run(s, &drop).await.unwrap();
+        for statement in source.split(";\n").filter(|text| !text.trim().is_empty()) {
+            run(s, statement).await.unwrap();
+        }
+        assert_eq!(s.source(trigger, &path).await.unwrap(), source);
+    }
+    let aggregate = [schema[0].clone(), "suma(integer)".to_owned()];
+    let error = s.source(function, &aggregate).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    let missing = [schema[0].clone(), "nada()".to_owned()];
+    assert!(s.source(function, &missing).await.is_err());
 }

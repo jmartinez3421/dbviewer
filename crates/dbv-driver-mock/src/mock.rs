@@ -7,8 +7,9 @@ use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Syntax, Transactions},
     connector::{
         BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Cursor, DbResult, Demand,
-        ExecutionId, Field, Key, KeyKind, Listing, Object, ObjectKind, Request, ResultStream,
-        Session, SessionState, Stage, StreamEvent, Target, TestReport, Transaction,
+        ExecutionId, Field, Key, KeyKind, Listing, Object, ObjectKind, Program, ProgramKind,
+        Request, ResultStream, Session, SessionState, Stage, StreamEvent, Target, TestReport,
+        Transaction,
     },
     edit::{ChangeSql, Table, TableColumn},
     error::{DbError, ErrorKind},
@@ -52,6 +53,7 @@ pub struct MockConnector {
     tables: usize,
     listings: usize,
     own: Vec<OwnTable>,
+    programs: Vec<Program>,
 }
 
 /// Una tabla con sus columnas y sus claves foráneas.
@@ -67,6 +69,7 @@ impl MockConnector {
             tables: 250,
             listings: usize::MAX,
             own: Vec::new(),
+            programs: Vec::new(),
         }
     }
 
@@ -92,6 +95,17 @@ impl MockConnector {
     pub fn with_table(mut self, name: &str, columns: &[&str], foreign: &[&str]) -> Self {
         let own = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         self.own.push((name.to_owned(), own(columns), own(foreign)));
+        self
+    }
+
+    /// Enseña también este programa. Un disparador sale en todas las tablas.
+    pub fn with_program(mut self, kind: ProgramKind, name: &str, detail: &str) -> Self {
+        self.programs.push(Program {
+            name: name.to_owned(),
+            kind,
+            detail: detail.to_owned(),
+            enabled: true,
+        });
         self
     }
 
@@ -166,6 +180,7 @@ impl Connector for MockConnector {
                 tables: self.tables,
                 listings: self.listings,
                 own: self.own.clone(),
+                programs: self.programs.clone(),
                 capabilities: capabilities(self.profile),
                 state: SessionState::Ready,
                 active: Arc::default(),
@@ -223,6 +238,7 @@ struct MockSession {
     /// Páginas de objetos que enseñará antes de cortarse.
     listings: usize,
     own: Vec<OwnTable>,
+    programs: Vec<Program>,
     capabilities: Capabilities,
     state: SessionState,
     active: Arc<Active>,
@@ -479,6 +495,35 @@ impl Session for MockSession {
                 Profile::Relational => Ok(format!("create table {}", object.join("."))),
                 Profile::Document => Err(self.unsupported("Una colección no tiene DDL.")),
             }
+        })
+    }
+
+    fn routines<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async {
+            self.check_alive()?;
+            let routines = self.programs.iter();
+            let routines = routines.filter(|program| program.kind != ProgramKind::Trigger);
+            Ok(routines.cloned().collect())
+        })
+    }
+
+    fn triggers<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, DbResult<Vec<Program>>> {
+        Box::pin(async {
+            self.check_alive()?;
+            let triggers = self.programs.iter();
+            let triggers = triggers.filter(|program| program.kind == ProgramKind::Trigger);
+            Ok(triggers.cloned().collect())
+        })
+    }
+
+    fn source<'a>(
+        &'a mut self,
+        kind: ProgramKind,
+        path: &'a [String],
+    ) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move {
+            self.check_alive()?;
+            Ok(format!("create {kind:?} {}", path.join(".")).to_lowercase())
         })
     }
 

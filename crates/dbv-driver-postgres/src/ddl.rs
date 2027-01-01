@@ -70,7 +70,7 @@ fn create_table(name: &str, relation: &Row, parts: &[Row]) -> String {
     format!("create {unlogged}table {name} {body}{partitioned};\n")
 }
 
-fn missing(session: &PgSession) -> DbError {
+pub(crate) fn missing(session: &PgSession) -> DbError {
     let message = "El objeto ya no existe. Actualiza el árbol.";
     DbError::new(ErrorKind::Server, message, session.state())
 }

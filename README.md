@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, transacciones manuales y exportación a CSV y JSON.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, funciones, procedimientos y disparadores, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, transacciones manuales y exportación a CSV y JSON.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -38,6 +38,12 @@ Al abrir una consulta con su dirección, la contraseña se lee de la variable `D
 - El historial de consultas está en el mismo archivo que las conexiones, sin cifrar. Las sentencias que definen contraseñas, como `create role … password`, no se apuntan, pero sí cualquier otro dato que escribas en el SQL. Se puede desactivar al editar la conexión.
 - El texto de las pestañas se guarda ahí mientras escribes, con la misma excepción para las contraseñas. Una pestaña cerrada se puede recuperar durante 7 días.
 - Fuera de macOS las contraseñas no se guardan: hay que desmarcar la casilla y se piden al abrir.
+
+## Funciones, procedimientos y disparadores
+
+- Las funciones y los procedimientos están en dos carpetas al final de cada esquema, o de cada base de datos en MySQL. Si no hay, la carpeta no aparece.
+- Los disparadores están dentro de su tabla o vista, detrás de los índices.
+- Doble clic, o el botón «Ver el DDL», abre en una pestaña el código que los crea. En PostgreSQL, el de las funciones de agregado todavía no.
 
 ## Editar filas
 

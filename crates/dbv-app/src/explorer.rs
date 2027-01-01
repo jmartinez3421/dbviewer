@@ -13,8 +13,8 @@ use std::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, Cursor, DbResult, KeyKind, ObjectKind, Session,
-        SessionState, Target,
+        BoxFuture, Connector, Credentials, Cursor, DbResult, KeyKind, ObjectKind, Program,
+        ProgramKind, Session, SessionState, Target,
     },
     error::DbError,
 };
@@ -61,6 +61,13 @@ pub enum Content {
         kind: KeyKind,
         definition: String,
     },
+    /// Agrupa las funciones o los procedimientos de un esquema.
+    Folder {
+        kind: ProgramKind,
+        count: usize,
+        open: bool,
+    },
+    Program(Program),
     Loading,
     Empty,
     Failed(String),
@@ -106,6 +113,9 @@ enum Item {
         name: String,
         kind: ObjectKind,
     },
+    /// Su contenido está en el nivel de [`folder`], que se lee a la vez.
+    Folder(ProgramKind),
+    Program(Program),
     /// Línea sin nada dentro: una columna, una clave o un índice.
     Detail(Content),
 }
@@ -120,6 +130,8 @@ enum Job {
     Load(Load),
     Definition {
         path: Path,
+        /// `None` si es una tabla, una vista o similar.
+        program: Option<ProgramKind>,
         reply: oneshot::Sender<DbResult<String>>,
     },
 }
@@ -128,7 +140,7 @@ enum Job {
 #[derive(Clone, Copy)]
 enum Question<'a> {
     Page(&'a Load),
-    Definition(&'a [String]),
+    Definition(&'a [String], Option<ProgramKind>),
 }
 
 enum Answer {
@@ -140,9 +152,24 @@ enum Answer {
 struct Load {
     generation: u64,
     path: Path,
-    /// El nivel detalla una tabla o similar, y no contiene otros objetos.
-    details: bool,
+    part: Part,
     cursor: Option<Cursor>,
+}
+
+/// Lo que se lee de un nivel.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Objects,
+    /// Funciones y procedimientos, después de los objetos.
+    Routines,
+    /// El nivel detalla una tabla o similar, y no contiene otros objetos.
+    Details,
+}
+
+/// Nombre interno del nivel que agrupa una clase de programas. Ningún motor admite el
+/// carácter nulo en un nombre, así que no coincide con el de una tabla.
+fn folder(kind: ProgramKind) -> String {
+    format!("\0{kind:?}")
 }
 
 impl Explorer {
@@ -227,9 +254,30 @@ impl Explorer {
 
     /// Lee el texto que crea un objeto.
     pub fn definition(&self, path: &[String]) -> BoxFuture<'static, DbResult<String>> {
+        self.define(path, None)
+    }
+
+    /// Lee el texto que crea una función, un procedimiento o un disparador.
+    pub fn source(
+        &self,
+        path: &[String],
+        kind: ProgramKind,
+    ) -> BoxFuture<'static, DbResult<String>> {
+        self.define(path, Some(kind))
+    }
+
+    fn define(
+        &self,
+        path: &[String],
+        program: Option<ProgramKind>,
+    ) -> BoxFuture<'static, DbResult<String>> {
         let (reply, answer) = oneshot::channel();
         let path = path.to_vec();
-        let _ = self.jobs.send(Job::Definition { path, reply });
+        let _ = self.jobs.send(Job::Definition {
+            path,
+            program,
+            reply,
+        });
         Box::pin(async move {
             answer
                 .await
@@ -270,7 +318,7 @@ impl Catalog {
     pub(crate) async fn objects(&self, path: &[String]) -> Vec<(String, ObjectKind)> {
         let object = |item: &Item| match item {
             Item::Object { name, kind } => Some((name.clone(), *kind)),
-            Item::Detail(_) => None,
+            _ => None,
         };
         self.level(path, object).await
     }
@@ -348,7 +396,10 @@ impl Tree {
         if level.is_some_and(|level| !matches!(level.status, Status::Failed(_))) {
             return None;
         }
-        let details = self.kind(path).is_some_and(|kind| !kind.is_container());
+        let part = match self.kind(path) {
+            Some(kind) if !kind.is_container() => Part::Details,
+            _ => Part::Objects,
+        };
         let level = Level {
             items: Vec::new(),
             status: Status::Loading,
@@ -357,7 +408,7 @@ impl Tree {
         Some(Load {
             generation: self.generation,
             path: path.to_vec(),
-            details,
+            part,
             cursor: None,
         })
     }
@@ -390,6 +441,25 @@ impl Tree {
                     self.draw_object(path, name, *kind, rows);
                     path.pop();
                 }
+                Item::Folder(kind) => {
+                    path.push(folder(*kind));
+                    self.draw_folder(path, *kind, rows);
+                    path.pop();
+                }
+                Item::Program(program) => {
+                    // Las columnas tampoco se filtran: un disparador es parte de su tabla.
+                    let searched = program.kind != ProgramKind::Trigger;
+                    if searched && !self.matches(&program.name) {
+                        continue;
+                    }
+                    let parents = path.iter().filter(|name| !name.starts_with('\0'));
+                    let name = std::iter::once(&program.name);
+                    rows.push(Row {
+                        path: parents.chain(name).cloned().collect(),
+                        depth: path.len(),
+                        content: Content::Program(program.clone()),
+                    });
+                }
             }
         }
         match &level.status {
@@ -402,10 +472,34 @@ impl Tree {
         }
     }
 
+    fn matches(&self, name: &str) -> bool {
+        self.filter.is_empty() || name.to_lowercase().contains(&self.filter)
+    }
+
+    /// Al filtrar solo aparece si dentro hay algo que coincide.
+    fn draw_folder(&self, path: &mut Path, kind: ProgramKind, rows: &mut Vec<Row>) {
+        let at = rows.len();
+        let filtering = !self.filter.is_empty();
+        let open = filtering || self.open.contains(path);
+        if open {
+            self.draw(path, rows);
+        }
+        if filtering && rows.len() == at {
+            return;
+        }
+        let count = self.levels.get(path).map_or(0, |level| level.items.len());
+        let row = Row {
+            path: path.clone(),
+            depth: path.len() - 1,
+            content: Content::Folder { kind, count, open },
+        };
+        rows.insert(at, row);
+    }
+
     fn draw_object(&self, path: &mut Path, name: &str, kind: ObjectKind, rows: &mut Vec<Row>) {
         let at = rows.len();
         let mut open = self.open.contains(path);
-        let matches = self.filter.is_empty() || name.to_lowercase().contains(&self.filter);
+        let matches = self.matches(name);
         let read = self.levels.contains_key(path);
         // Al filtrar se abren los niveles leídos, para enseñar lo que coincide.
         let searched = !self.filter.is_empty() && kind.is_container() && read;
@@ -463,8 +557,13 @@ impl Worker {
                     pending.push_back(load);
                     continue;
                 }
-                Some(Job::Definition { path, reply }) => {
-                    let answer = self.ask(session, Question::Definition(&path)).await;
+                Some(Job::Definition {
+                    path,
+                    program,
+                    reply,
+                }) => {
+                    let question = Question::Definition(&path, program);
+                    let answer = self.ask(session, question).await;
                     let _ = reply.send(answer.map(|answer| match answer {
                         Answer::Definition(text) => text,
                         Answer::Page(..) => unreachable!("se pidió el DDL"),
@@ -522,6 +621,28 @@ impl Worker {
         let Some(level) = tree.levels.get_mut(&load.path) else {
             return Vec::new();
         };
+        if load.part == Part::Routines {
+            // Si no se pueden leer, los objetos ya leídos siguen valiendo.
+            level.status = Status::Complete;
+            let folders = match answer {
+                Ok(Answer::Page(items, _)) => folders(items),
+                Ok(Answer::Definition(_)) => unreachable!("se pidió una página"),
+                Err(error) => {
+                    let failed = Content::Failed(error.to_string());
+                    level.items.push(Item::Detail(failed));
+                    return Vec::new();
+                }
+            };
+            level
+                .items
+                .extend(folders.iter().map(|(kind, _)| Item::Folder(*kind)));
+            for (kind, items) in folders {
+                let status = Status::Complete;
+                let path = [load.path.as_slice(), &[folder(kind)]].concat();
+                tree.levels.insert(path, Level { items, status });
+            }
+            return Vec::new();
+        }
         let (items, next) = match answer {
             Ok(Answer::Page(items, next)) => (items, next),
             Ok(Answer::Definition(_)) => unreachable!("se pidió una página"),
@@ -534,11 +655,12 @@ impl Worker {
             Item::Object { name, .. } => {
                 Some([load.path.as_slice(), std::slice::from_ref(name)].concat())
             }
-            Item::Detail(_) => None,
+            _ => None,
         });
         let children: Vec<Path> = names.collect();
         level.items.extend(items);
-        if next.is_none() {
+        let routines = next.is_none() && load.part == Part::Objects && !load.path.is_empty();
+        if next.is_none() && !routines {
             level.status = Status::Complete;
         }
         // Tras actualizar, los objetos que siguen abiertos se leen al reaparecer.
@@ -553,21 +675,50 @@ impl Worker {
                 cursor: next,
                 ..load
             });
+        } else if routines {
+            loads.push(Load {
+                part: Part::Routines,
+                cursor: None,
+                ..load
+            });
         }
         loads
     }
 }
 
+/// Separa los programas por clases. Las que no tienen ninguno no aparecen.
+fn folders(items: Vec<Item>) -> Vec<(ProgramKind, Vec<Item>)> {
+    let (functions, procedures) = items.into_iter().partition(
+        |item| matches!(item, Item::Program(program) if program.kind == ProgramKind::Function),
+    );
+    let mut folders = vec![
+        (ProgramKind::Function, functions),
+        (ProgramKind::Procedure, procedures),
+    ];
+    folders.retain(|(_, items): &(_, Vec<_>)| !items.is_empty());
+    folders
+}
+
 async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<Answer> {
     let load = match question {
         Question::Page(load) => load,
-        Question::Definition(path) => {
-            return session.definition(path).await.map(Answer::Definition);
+        Question::Definition(path, program) => {
+            let text = match program {
+                Some(kind) => session.source(kind, path).await,
+                None => session.definition(path).await,
+            };
+            return text.map(Answer::Definition);
         }
     };
-    if load.details {
+    if load.part == Part::Routines {
+        let routines = session.routines(&load.path).await?;
+        let items = routines.into_iter().map(Item::Program).collect();
+        return Ok(Answer::Page(items, None));
+    }
+    if load.part == Part::Details {
         let fields = session.fields(&load.path).await?;
         let keys = session.keys(&load.path).await?;
+        let triggers = session.triggers(&load.path).await?;
         let fields = fields.into_iter().map(|field| Content::Field {
             name: field.name,
             native_type: field.native_type,
@@ -578,7 +729,11 @@ async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<A
             definition: key.definition,
         });
         return Ok(Answer::Page(
-            fields.chain(keys).map(Item::Detail).collect(),
+            fields
+                .chain(keys)
+                .map(Item::Detail)
+                .chain(triggers.into_iter().map(Item::Program))
+                .collect(),
             None,
         ));
     }

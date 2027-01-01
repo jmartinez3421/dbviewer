@@ -9,8 +9,8 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, SessionState, Stage,
+        Target, TestReport, TunnelAuth,
     },
     error::{DbError, ErrorKind},
     panes::PaneStore as _,
@@ -85,12 +85,16 @@ struct Stores {
 }
 
 fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
+    open_with(cx, MockConnector::new(Profile::Relational))
+}
+
+fn open_with(cx: &mut TestAppContext, engine: MockConnector) -> (Fixture<'_>, Stores) {
     let stores = Stores {
         workspace: Arc::new(Workspace::in_memory()),
         secrets: Arc::default(),
     };
     let fixture = common::open(cx, |runtime, window, cx| {
-        let engine = FakePostgres(MockConnector::new(Profile::Relational));
+        let engine = FakePostgres(engine);
         let connections = Connections::new(
             runtime.clone(),
             vec![Arc::new(engine)],
@@ -425,6 +429,28 @@ fn the_definition_opens_in_its_own_tab(cx: &mut TestAppContext) {
     f.wait_status("Sin ejecutar");
     f.click("run");
     f.wait_status("Orden desconocida");
+}
+
+#[gpui_kit::test]
+fn routines_and_triggers_open_their_code(cx: &mut TestAppContext) {
+    let engine = MockConnector::new(Profile::Relational)
+        .with_tables(1)
+        .with_program(ProgramKind::Function, "total()", "integer")
+        .with_program(ProgramKind::Trigger, "avisar", "after insert");
+    let (mut f, _stores) = open_with(cx, engine);
+    enter(&mut f);
+    f.click(("node", 0_usize));
+    f.wait("la carpeta", |f| f.shows("Funciones, 1"));
+    f.click(("node", 2_usize));
+    f.wait("la función", |f| f.shows("total(), función integer"));
+    f.click(("source", 3_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de total()"));
+    f.click(("node", 1_usize));
+    f.wait("el disparador", |f| {
+        f.shows("avisar, disparador after insert")
+    });
+    f.click(("source", 5_usize));
+    f.wait("la pestaña", |f| f.shows("DDL de avisar"));
 }
 
 #[gpui_kit::test]
