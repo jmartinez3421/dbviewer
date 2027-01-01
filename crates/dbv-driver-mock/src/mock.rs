@@ -6,9 +6,9 @@ use std::{
 use dbv_core::{
     capabilities::{Cancellation, Capabilities, Level, Transactions},
     connector::{
-        BoxFuture, CancelOutcome, Canceller, Connector, Cursor, DbResult, Demand, ExecutionId,
-        Field, Listing, Object, ObjectKind, Request, ResultStream, Secret, Session, SessionState,
-        Stage, StreamEvent, Target, TestReport, Transaction,
+        BoxFuture, CancelOutcome, Canceller, Connector, Credentials, Cursor, DbResult, Demand,
+        ExecutionId, Field, Listing, Object, ObjectKind, Request, ResultStream, Session,
+        SessionState, Stage, StreamEvent, Target, TestReport, Transaction,
     },
     error::{DbError, ErrorKind},
     page::PageBuilder,
@@ -90,14 +90,14 @@ impl Connector for MockConnector {
         "mock"
     }
 
-    fn test<'a>(&'a self, _: &'a Target, _: &'a Secret) -> BoxFuture<'a, TestReport> {
+    fn test<'a>(&'a self, _: &'a Target, _: &'a Credentials) -> BoxFuture<'a, TestReport> {
         Box::pin(self.connect())
     }
 
     fn open<'a>(
         &'a self,
         _: &'a Target,
-        _: &'a Secret,
+        _: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
         Box::pin(async {
             for (_, result) in self.connect().await.stages {
@@ -509,11 +509,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_stage_ends_the_report() {
         let connector = MockConnector::new(Profile::Relational).failing_at(Stage::Authentication);
-        let report = connector.test(&Target::default(), &Secret::default()).await;
+        let report = connector
+            .test(&Target::default(), &Credentials::default())
+            .await;
         assert!(!report.is_ok());
         let stages: Vec<_> = report.stages.iter().map(|(stage, _)| *stage).collect();
         assert_eq!(stages, [Stage::Network, Stage::Authentication]);
-        let opened = connector.open(&Target::default(), &Secret::default()).await;
+        let opened = connector
+            .open(&Target::default(), &Credentials::default())
+            .await;
         assert_eq!(
             opened.err().map(|error| error.kind),
             Some(ErrorKind::Connect(Stage::Authentication))
@@ -525,7 +529,7 @@ mod tests {
         let connector =
             MockConnector::new(Profile::Relational).with_latency(Duration::from_secs(1));
         let mut session = connector
-            .open(&Target::default(), &Secret::default())
+            .open(&Target::default(), &Credentials::default())
             .await
             .unwrap();
         session.transaction(Transaction::Begin).await.unwrap();

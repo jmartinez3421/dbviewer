@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use dbv_core::connector::{
-    Connector, Demand, ExecutionId, Request, Secret, Session, StreamEvent, Target,
+    Connector, Credentials, Demand, ExecutionId, Request, Secret, Session, StreamEvent, Target,
 };
 use dbv_driver_postgres::PostgresConnector;
 
@@ -47,9 +47,13 @@ async fn main() {
         port: 5432,
         user: "postgres".into(),
         database: "postgres".into(),
+        tunnel: None,
         options: [("tls".to_owned(), "disable".to_owned())].into(),
     };
-    let secret = Secret::new("postgres");
+    let secret = Credentials {
+        password: Secret::new("postgres"),
+        ..Credentials::default()
+    };
     let mut session = PostgresConnector.open(&target, &secret).await.unwrap();
     let group = "n, n * 1.01, 'cliente_' || n, now(), n::float8 / 7";
     let text = format!(

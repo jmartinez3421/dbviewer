@@ -2,7 +2,8 @@ use std::io;
 
 use dbv_core::{
     connector::{
-        BoxFuture, Connector, DbResult, Secret, Session, SessionState, Stage, Target, TestReport,
+        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
+        TestReport,
     },
     error::{DbError, ErrorKind},
 };
@@ -27,10 +28,17 @@ impl Connector for PostgresConnector {
         "postgres"
     }
 
-    fn test<'a>(&'a self, target: &'a Target, secret: &'a Secret) -> BoxFuture<'a, TestReport> {
+    fn test<'a>(
+        &'a self,
+        target: &'a Target,
+        credentials: &'a Credentials,
+    ) -> BoxFuture<'a, TestReport> {
         Box::pin(async {
             let mut stages = Vec::new();
-            let opened = open(target, secret, &mut |stage| stages.push((stage, Ok(())))).await;
+            let opened = open(target, credentials, &mut |stage| {
+                stages.push((stage, Ok(())))
+            })
+            .await;
             match opened {
                 Ok(session) => Box::new(session).close().await,
                 Err((stage, error)) => stages.push((stage, Err(error))),
@@ -42,10 +50,10 @@ impl Connector for PostgresConnector {
     fn open<'a>(
         &'a self,
         target: &'a Target,
-        secret: &'a Secret,
+        credentials: &'a Credentials,
     ) -> BoxFuture<'a, DbResult<Box<dyn Session>>> {
         Box::pin(async {
-            match open(target, secret, &mut |_| {}).await {
+            match open(target, credentials, &mut |_| {}).await {
                 Ok(session) => Ok(Box::new(session) as Box<dyn Session>),
                 Err((_, error)) => Err(error),
             }
@@ -58,7 +66,7 @@ type StageResult<T> = Result<T, (Stage, DbError)>;
 /// Abre una sesión y avisa de cada etapa superada.
 async fn open(
     target: &Target,
-    secret: &Secret,
+    credentials: &Credentials,
     passed: &mut (dyn FnMut(Stage) + Send),
 ) -> StageResult<PgSession> {
     let endpoint = Endpoint::new(target).await?;
@@ -67,7 +75,7 @@ async fn open(
     let mut config = Config::new();
     config
         .user(&target.user)
-        .password(secret.expose())
+        .password(credentials.password.expose())
         .dbname(&target.database)
         .application_name("DBViewer")
         // El cifrado ya está resuelto por debajo.

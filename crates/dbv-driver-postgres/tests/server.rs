@@ -11,8 +11,8 @@ use std::{
 
 use dbv_core::{
     connector::{
-        Connector, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret, Session,
-        SessionState, Stage, StreamEvent, Target, Transaction,
+        Connector, Credentials, Demand, ExecutionId, ObjectKind, Request, ResultStream, Secret,
+        Session, SessionState, Stage, StreamEvent, Target, Transaction,
     },
     error::{DbError, ErrorKind},
     page::ValueRef,
@@ -32,12 +32,20 @@ fn target(tls: &str) -> Target {
         port: 5432,
         user: "postgres".into(),
         database: "postgres".into(),
+        tunnel: None,
         options: [("tls".to_owned(), tls.to_owned())].into(),
     }
 }
 
-fn secret() -> Secret {
-    Secret::new("postgres")
+fn secret() -> Credentials {
+    password("postgres")
+}
+
+fn password(password: &str) -> Credentials {
+    Credentials {
+        password: Secret::new(password),
+        ..Credentials::default()
+    }
 }
 
 async fn open() -> Box<dyn Session> {
@@ -108,7 +116,7 @@ async fn conformance_suite() {
         conformance::run(&Harness {
             connector: Box::new(PostgresConnector),
             target: target(tls),
-            secret: secret(),
+            credentials: secret(),
             queries: Queries {
                 rows: |n| {
                     format!("select n, 'fila ' || n as nombre from generate_series(1, {n}) n")
@@ -125,7 +133,7 @@ async fn conformance_suite() {
 #[tokio::test]
 #[ignore = "necesita PostgreSQL"]
 async fn connection_failures_name_their_stage() {
-    async fn failed_stage(target: Target, secret: Secret) -> (Stage, DbError) {
+    async fn failed_stage(target: Target, secret: Credentials) -> (Stage, DbError) {
         let report = PostgresConnector.test(&target, &secret).await;
         let (stage, result) = report.stages.last().cloned().unwrap();
         let error = result.unwrap_err();
@@ -149,7 +157,7 @@ async fn connection_failures_name_their_stage() {
         ..target("verify-full")
     };
     assert_eq!(failed_stage(other_name, secret()).await.0, Stage::Tls);
-    let wrong = Secret::new("mala");
+    let wrong = password("mala");
     assert_eq!(
         failed_stage(target("disable"), wrong).await.0,
         Stage::Authentication

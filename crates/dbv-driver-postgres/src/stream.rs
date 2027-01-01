@@ -1,9 +1,9 @@
-use std::{collections::VecDeque, mem, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::VecDeque, pin::Pin, sync::Arc};
 
 use dbv_core::{
     connector::{BoxFuture, DbResult, Demand, ResultStream, Session, SessionState, StreamEvent},
     error::{DbError, ErrorKind},
-    page::PageBuilder,
+    page::Pager,
     value::{Column, LogicalType, Value},
 };
 use futures_util::{FutureExt, StreamExt};
@@ -11,9 +11,6 @@ use tokio::time::{Instant, sleep_until};
 use tokio_postgres::{SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream};
 
 use crate::{cancel::Running, session::PgSession, values};
-
-/// Una página incompleta se entrega si la siguiente fila tarda más que esto.
-const PATIENCE: Duration = Duration::from_millis(50);
 
 pub(crate) struct PgStream<'a> {
     session: &'a mut PgSession,
@@ -35,63 +32,18 @@ pub(crate) struct PgStream<'a> {
 /// Conjunto de resultados que se está leyendo.
 struct Set {
     columns: Arc<[Column]>,
-    page: PageBuilder,
-    page_bytes: usize,
-    page_started: Instant,
-    rows: u64,
+    pager: Pager,
 }
 
 impl Set {
-    fn new(columns: Arc<[Column]>) -> Self {
-        Self {
-            page: PageBuilder::new(0, columns.len()),
-            columns,
-            page_bytes: 0,
-            page_started: Instant::now(),
-            rows: 0,
-        }
-    }
-
-    fn take_page(&mut self) -> Option<StreamEvent> {
-        if self.page.is_empty() {
-            return None;
-        }
-        let next = PageBuilder::new(self.rows, self.columns.len());
-        self.page_bytes = 0;
-        Some(StreamEvent::Page(
-            mem::replace(&mut self.page, next).finish(),
-        ))
-    }
-
-    /// Añade una fila y devuelve la página que haya quedado completa.
-    fn push(&mut self, row: &SimpleQueryRow, demand: Demand) -> [Option<StreamEvent>; 2] {
-        let values: Vec<_> = self
-            .columns
-            .iter()
-            .enumerate()
+    fn values(&self, row: &SimpleQueryRow) -> Vec<Value> {
+        let columns = self.columns.iter().enumerate();
+        columns
             .map(|(index, column)| match row.get(index) {
                 Some(text) => values::parse(column.logical_type, &column.native_type, text),
                 None => Value::Null,
             })
-            .collect();
-        let bytes: usize = values.iter().map(Value::byte_size).sum();
-        let before = if self.page_bytes + bytes > demand.max_bytes {
-            self.take_page()
-        } else {
-            None
-        };
-        if self.page.is_empty() {
-            self.page_started = Instant::now();
-        }
-        self.page.push_row(values);
-        self.page_bytes += bytes;
-        self.rows += 1;
-        let after = if self.page.rows() >= demand.max_rows {
-            self.take_page()
-        } else {
-            None
-        };
-        [before, after]
+            .collect()
     }
 }
 
@@ -133,13 +85,13 @@ impl<'a> PgStream<'a> {
         if let Some(message) = self.rows.next().now_or_never() {
             return Input::Message(message);
         }
-        let partial = self.set.as_ref().filter(|set| !set.page.is_empty());
-        let deadline = partial.map(|set| set.page_started + PATIENCE);
+        let due = self.set.as_ref().and_then(|set| set.pager.due());
+        let due = due.map(Instant::from_std);
         tokio::select! {
             biased;
             Some(notice) = self.session.notices.recv() => Input::Notice(notice),
             message = self.rows.next() => Input::Message(message),
-            () = sleep_until(deadline.unwrap_or(self.started)), if deadline.is_some() => Input::Late,
+            () = sleep_until(due.unwrap_or(self.started)), if due.is_some() => Input::Late,
         }
     }
 
@@ -166,28 +118,36 @@ impl<'a> PgStream<'a> {
     }
 
     fn flush(&mut self) {
-        let page = self.set.as_mut().and_then(Set::take_page);
-        self.events.extend(page.map(Ok));
+        let page = self.set.as_mut().and_then(|set| set.pager.flush());
+        self.events
+            .extend(page.map(|page| Ok(StreamEvent::Page(page))));
     }
 
     fn message(&mut self, message: SimpleQueryMessage, demand: Demand) {
         match message {
             SimpleQueryMessage::RowDescription(names) => {
                 let columns = self.columns(&names);
-                self.set = Some(Set::new(columns.clone()));
+                self.set = Some(Set {
+                    pager: Pager::new(columns.len()),
+                    columns: columns.clone(),
+                });
                 self.emit(StreamEvent::SetStart { columns });
             }
             SimpleQueryMessage::Row(row) => {
                 if let Some(set) = &mut self.set {
-                    let pages = set.push(&row, demand);
-                    self.events.extend(pages.into_iter().flatten().map(Ok));
+                    let values = set.values(&row);
+                    let pages = set.pager.push(values, demand);
+                    self.events
+                        .extend(pages.map(|page| Ok(StreamEvent::Page(page))));
                 }
             }
             SimpleQueryMessage::CommandComplete(rows) => {
                 self.flush();
                 let affected = match self.set.take() {
                     Some(set) => {
-                        self.emit(StreamEvent::SetEnd { rows: set.rows });
+                        self.emit(StreamEvent::SetEnd {
+                            rows: set.pager.rows(),
+                        });
                         None
                     }
                     None => Some(rows),
