@@ -22,11 +22,11 @@ use dbv_ui::{
     connection::{self, Connection},
     icons::Icons,
     query::{self, QueryView},
-    shell::Shell,
+    shell::{self, Quit, Shell},
     workbench,
 };
 use directories::ProjectDirs;
-use gpui_kit::{App, AppContext as _, TaskExt as _, WindowOptions};
+use gpui_kit::{App, AppContext as _, Menu, MenuItem, QuitMode, TaskExt as _, WindowOptions};
 use tokio::runtime::Handle;
 
 /// Conexión indicada en la línea de órdenes, si la hay.
@@ -69,10 +69,14 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
     );
     let pending = connections.clone();
     cx.on_app_quit(move |_| pending.flush()).detach();
-    gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
-        cx.new(|cx| Shell::new(connections, warning, cx))
+    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+        let shell = cx.new(|cx| Shell::new(connections, warning, cx));
+        shell::guard(&shell, window, cx);
+        shell
     })
     .detach_and_log_err(cx);
+    let quit = MenuItem::action("Salir de DBViewer", Quit);
+    cx.set_menus([Menu::new("DBViewer").items([quit])]);
 }
 
 fn open_query(runtime: &Handle, results: Arc<ResultStore>, connection: Connection, cx: &mut App) {
@@ -108,6 +112,8 @@ fn main() -> ExitCode {
         gpui_kit::init(cx);
         query::init(cx);
         workbench::init(cx);
+        // Solo hay una ventana: sin ella no queda nada que hacer.
+        cx.set_quit_mode(QuitMode::LastWindowClosed);
         match requested {
             Some(connection) => open_query(&handle, results, connection, cx),
             None => open_shell(&handle, results, cx),

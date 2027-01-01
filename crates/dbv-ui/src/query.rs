@@ -4,10 +4,10 @@ use std::{ops::Range, rc::Rc};
 
 use dbv_app::{
     complete::Completer,
-    tab::{Outcome, Phase, Snapshot, Tab},
+    tab::{End, Outcome, Phase, Snapshot, Tab},
 };
 use dbv_core::connector::SessionState;
-use dbv_sql::{format::format, split};
+use dbv_sql::{effect::commits_silently, format::format, split};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -79,6 +79,12 @@ struct Script {
 impl Script {
     /// Línea de una posición dentro de una sentencia. En un texto de una sola línea
     /// no aporta nada.
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        self.statements
+            .iter()
+            .map(|range| &self.text[range.clone()])
+    }
+
     fn line(&self, statement: usize, position: Option<usize>) -> Option<usize> {
         let start = self.statements.get(statement)?.start;
         // Sin posición solo sirve para saber qué sentencia falló.
@@ -112,6 +118,8 @@ pub struct QueryView {
     /// Texto en el que alguna sentencia se quedó sin formato. Se avisa hasta que cambie.
     unformatted: Option<SharedString>,
     formatting: Option<Task<()>>,
+    /// Lo que se pidió ejecutar y espera confirmación.
+    pending: Option<(Range<usize>, Script)>,
     _changes: Task<()>,
     _edits: Subscription,
 }
@@ -125,6 +133,7 @@ impl QueryView {
             InputEvent::Change => {
                 let text = editor.read(cx).value();
                 view.unformatted.take_if(|noted| *noted != text);
+                view.pending = None;
                 cx.emit(EditorEvent::Edited);
             }
             InputEvent::Blur => cx.emit(EditorEvent::Blurred),
@@ -151,6 +160,7 @@ impl QueryView {
             table,
             unformatted: None,
             formatting: None,
+            pending: None,
             _changes: listen,
             _edits: edits,
         }
@@ -216,7 +226,7 @@ impl QueryView {
                 (chosen.clone(), vec![chosen])
             }
         };
-        self.start(source, Script { text, statements }, cx);
+        self.ask(source, Script { text, statements }, cx);
     }
 
     /// Da formato a lo seleccionado o a todo el texto. Se puede deshacer.
@@ -259,15 +269,28 @@ impl QueryView {
     fn run_all(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         let statements = split::statements(&text, self.tab.syntax());
-        self.start(0..text.len(), Script { text, statements }, cx);
+        self.ask(0..text.len(), Script { text, statements }, cx);
     }
 
-    /// `source` es la parte del texto que se pidió ejecutar.
+    /// Ejecuta, salvo que antes haya algo que confirmar. `source` es la parte del texto
+    /// que se pidió ejecutar.
+    fn ask(&mut self, source: Range<usize>, script: Script, cx: &mut Context<Self>) {
+        let snapshot = self.tab.snapshot();
+        if !snapshot.phase.is_runnable() {
+            return;
+        }
+        let (open, manual) = (snapshot.in_transaction(), self.tab.is_manual());
+        if commits_silently(script.texts(), open, manual, self.tab.syntax()) {
+            self.pending = Some((source, script));
+            cx.notify();
+        } else {
+            self.start(source, script, cx);
+        }
+    }
+
     fn start(&mut self, source: Range<usize>, script: Script, cx: &mut Context<Self>) {
-        let statements = script.statements.iter();
-        let statements: Vec<_> = statements
-            .map(|range| script.text[range.clone()].to_owned())
-            .collect();
+        self.pending = None;
+        let statements: Vec<_> = script.texts().map(str::to_owned).collect();
         if !statements.is_empty() && self.tab.run_script(&script.text[source], statements) {
             self.script = script;
             self.shown = 0;
@@ -282,10 +305,23 @@ impl QueryView {
 
     /// Hay una transacción que se revertiría al cerrar.
     pub fn in_transaction(&self) -> bool {
-        matches!(
-            self.tab.snapshot().session,
-            Some(SessionState::InTransaction | SessionState::FailedTransaction)
-        )
+        self.tab.snapshot().in_transaction()
+    }
+
+    /// Cierra la transacción. Devuelve `false` si ahora no se puede.
+    pub fn end(&mut self, end: End, cx: &mut Context<Self>) -> bool {
+        let ended = self.tab.end(end);
+        if ended {
+            self.pending = None;
+            self.script = Script::default();
+            self.sync(cx);
+        }
+        ended
+    }
+
+    fn toggle_manual(&mut self, cx: &mut Context<Self>) {
+        self.tab.set_manual(!self.tab.is_manual());
+        cx.notify();
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -312,6 +348,12 @@ impl QueryView {
             }
             Phase::Paused => format!("{received}, hay más"),
             Phase::Cancelling => "Cancelando…".into(),
+            Phase::Ending(End::Commit) => join("Confirmando los cambios…", &received),
+            Phase::Ending(End::Rollback) => join("Revirtiendo los cambios…", &received),
+            Phase::Finished(Outcome::Ended(End::Commit)) => join("Cambios confirmados.", &received),
+            Phase::Finished(Outcome::Ended(End::Rollback)) => {
+                join("Cambios revertidos.", &received)
+            }
             Phase::Finished(Outcome::Done { duration, .. }) if statements > 1 => {
                 let ms = duration.as_millis();
                 join(&format!("{statements} sentencias en {ms} ms."), &received)
@@ -357,6 +399,80 @@ fn count(n: u64, one: &str, many: &str) -> String {
 }
 
 impl QueryView {
+    /// Modo de la pestaña y, si hay una transacción abierta, cómo cerrarla.
+    fn render_transaction(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let manual = self.tab.is_manual();
+        let end = |id: &'static str, label: &'static str, end: End| {
+            Button::new(id)
+                .label(label)
+                .disabled(!self.snapshot.can_end(end))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.end(end, cx);
+                }))
+        };
+        let open = self.snapshot.in_transaction();
+        let buttons = (open || manual).then(|| {
+            [
+                end("commit", "Confirmar", End::Commit),
+                end("rollback", "Revertir", End::Rollback),
+            ]
+        });
+        div()
+            .flex()
+            .gap_2()
+            .children(buttons.into_iter().flatten())
+            .child(
+                Button::new("manual")
+                    .ghost()
+                    .label("Modo manual")
+                    .tooltip("Los cambios no se guardan hasta que los confirmes")
+                    .selected(manual)
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_manual(cx))),
+            )
+    }
+
+    /// Aviso de que lo pedido tiene una consecuencia que quizá no se espera.
+    fn render_pending(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.pending.as_ref()?;
+        let question = "Cambiar la estructura o empezar otra transacción confirma la que está \
+                        abierta: sus cambios ya no se podrán revertir.";
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .pb_2()
+                .child(
+                    div()
+                        .id("question")
+                        .role(Role::Status)
+                        .aria_label(question)
+                        .test_support()
+                        .min_w_0()
+                        .child(question),
+                )
+                .child(
+                    Button::new("run-anyway")
+                        .danger()
+                        .label("Ejecutar de todos modos")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some((source, script)) = view.pending.take() {
+                                view.start(source, script, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("dont-run")
+                        .label("No ejecutar")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.pending = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     /// Un botón por resultado, si hay varios.
     fn render_results(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let count = self.snapshot.results.len();
@@ -389,6 +505,13 @@ impl Render for QueryView {
         let status = SharedString::from(self.status());
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
+        let (session, session_color) = match self.snapshot.session {
+            None => ("Sin conectar", muted),
+            Some(SessionState::Ready) => ("Conectada", muted),
+            Some(SessionState::InTransaction) => ("Transacción abierta", theme.warning),
+            Some(SessionState::FailedTransaction) => ("Transacción fallida: reviértela", danger),
+            Some(SessionState::Lost) => ("Conexión perdida", danger),
+        };
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
@@ -453,8 +576,11 @@ impl Render for QueryView {
                                                     .on_click(cx.listener(|view, _, _, cx| {
                                                         view.cancel(cx)
                                                     })),
-                                            ),
+                                            )
+                                            .child(div().flex_1())
+                                            .child(self.render_transaction(cx)),
                                     )
+                                    .children(self.render_pending(cx))
                                     .children(self.render_results(cx))
                                     .child(
                                         div()
@@ -485,16 +611,33 @@ impl Render for QueryView {
             }))
             .child(
                 div()
-                    .id("status")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(status.clone())
+                    .flex()
+                    .gap_3()
                     .p_2()
                     .border_t_1()
                     .border_color(border)
                     .text_sm()
-                    .when(failed, |status| status.text_color(danger))
-                    .child(status),
+                    .child(
+                        div()
+                            .id("status")
+                            .role(Role::Status)
+                            .test_support()
+                            .aria_label(status.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .when(failed, |status| status.text_color(danger))
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .id("session")
+                            .role(Role::Status)
+                            .test_support()
+                            .aria_label(session)
+                            .flex_shrink_0()
+                            .text_color(session_color)
+                            .child(session),
+                    ),
             )
     }
 }

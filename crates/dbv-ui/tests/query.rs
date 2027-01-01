@@ -7,6 +7,7 @@ use std::sync::Arc;
 use common::Fixture;
 use dbv_app::tab::Tab;
 use dbv_core::{
+    capabilities::Syntax,
     connector::{Credentials, Target},
     results::Limits,
 };
@@ -16,9 +17,14 @@ use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
 use tokio::runtime::Handle;
 
 fn tab(runtime: &Handle, limits: Limits) -> Tab {
+    let connector = MockConnector::new(Profile::Relational);
+    tab_of(connector, runtime, limits)
+}
+
+fn tab_of(connector: MockConnector, runtime: &Handle, limits: Limits) -> Tab {
     Tab::open(
         runtime,
-        Arc::new(MockConnector::new(Profile::Relational)),
+        Arc::new(connector),
         Target::default(),
         Credentials::default(),
         common::results(limits),
@@ -166,4 +172,50 @@ fn a_query_is_formatted_and_can_be_undone(cx: &mut TestAppContext) {
     assert!(f.shows("Alguna sentencia se ha dejado como estaba, para no cambiar lo que hace."));
     f.update(|window, cx| window.press(common::UNDO, cx));
     assert_eq!(written(&mut f), text);
+}
+
+#[gpui_kit::test]
+fn manual_mode_waits_for_the_user(cx: &mut TestAppContext) {
+    let mut f = open(cx, "write", Limits::default());
+    assert!(f.shows("Sin conectar"));
+    assert!(!f.exists("commit"));
+    f.click("manual");
+    f.click("run");
+    f.wait_status("1 fila afectada");
+    assert!(f.shows("Transacción abierta"));
+    f.click("commit");
+    f.wait_status("Cambios confirmados.");
+    assert!(f.shows("Conectada"));
+
+    f.write("editor", "nada");
+    f.click("run");
+    f.wait_status("Orden desconocida.");
+    assert!(f.shows("Transacción fallida: reviértela"));
+    // Confirmar no haría nada: el botón está desactivado.
+    f.click("commit");
+    assert!(f.status().contains("Orden desconocida."));
+    f.click("rollback");
+    f.wait_status("Cambios revertidos.");
+}
+
+#[gpui_kit::test]
+fn a_statement_that_commits_silently_asks_first(cx: &mut TestAppContext) {
+    let mut f = common::open(cx, |runtime, window, cx| {
+        let connector = MockConnector::new(Profile::Relational).with_syntax(Syntax::MYSQL);
+        let tab = tab_of(connector, runtime, Limits::default());
+        cx.new(|cx| QueryView::new(tab, "create table t", window, cx))
+    });
+    f.click("run");
+    f.wait_status("Orden desconocida.");
+    f.write("editor", "write; create table t");
+    f.click("manual");
+    f.click("run-all");
+    assert!(f.exists("run-anyway"));
+    f.click("dont-run");
+    assert!(!f.exists("run-anyway"));
+    assert!(f.status().contains("Orden desconocida."));
+    f.click("run-all");
+    f.click("run-anyway");
+    f.wait_status("Orden desconocida.");
+    assert!(f.shows("Transacción fallida: reviértela"));
 }

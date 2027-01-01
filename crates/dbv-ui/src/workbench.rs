@@ -2,7 +2,11 @@
 
 use std::time::Duration;
 
-use dbv_app::{connections::Source, drafts::Drafts};
+use dbv_app::{
+    connections::Source,
+    drafts::Drafts,
+    tab::{End, Outcome, Phase},
+};
 use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -11,7 +15,7 @@ use gpui_kit::{
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         resizable::{h_resizable, resizable_panel},
     },
@@ -45,13 +49,19 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT))]);
 }
 
-/// Se cerró la conexión.
-pub struct Left;
+/// Ya se puede dejar la conexión.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// Para volver a la lista.
+    Connection,
+    /// Para cerrar la ventana.
+    Window,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Closing {
     Tab(usize),
-    Everything,
+    Everything(Left),
 }
 
 /// Resultado de algo que ya está en la cola.
@@ -82,6 +92,8 @@ pub struct Workbench {
     /// Espera antes de guardar los últimos cambios.
     saving: Option<Task<()>>,
     reopening: Option<Task<()>>,
+    /// Espera a que se confirmen las transacciones antes de cerrar.
+    committing: Option<Task<()>>,
     _events: Subscription,
 }
 
@@ -121,6 +133,7 @@ impl Workbench {
             failure: None,
             saving: None,
             reopening: None,
+            committing: None,
             _events: events,
         };
         let restored = bench.source.restored();
@@ -278,6 +291,75 @@ impl Workbench {
             .update(cx, |query, cx| query.run(cx));
     }
 
+    /// Pide cerrar la ventana. Devuelve `false` si antes hay algo que confirmar.
+    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.any_open(Closing::Everything(Left::Window), cx);
+        if open {
+            self.closing = Some(Closing::Everything(Left::Window));
+            cx.notify();
+        }
+        !open
+    }
+
+    fn closed_by(&self, closing: Closing) -> &[Tab] {
+        match closing {
+            Closing::Tab(index) => self.tabs.get(index..=index).unwrap_or_default(),
+            Closing::Everything(_) => &self.tabs,
+        }
+    }
+
+    /// Cerrar eso revertiría alguna transacción.
+    fn any_open(&self, closing: Closing, cx: &App) -> bool {
+        let mut closed = self.closed_by(closing).iter();
+        closed.any(|tab| tab.query.read(cx).in_transaction())
+    }
+
+    /// Confirma las transacciones de lo que se va a cerrar y después lo cierra. Si
+    /// alguna no se puede confirmar, no cierra nada.
+    fn commit_and_close(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.closed_by(closing).iter().map(|tab| &tab.query);
+        let open: Vec<_> = open
+            .filter(|query| query.read(cx).in_transaction())
+            .cloned()
+            .collect();
+        self.closing = None;
+        self.failure = None;
+        self.committing = Some(cx.spawn_in(window, async move |bench, cx| {
+            let mut stuck = None;
+            for query in open {
+                let changes = query.update(cx, |query, cx| {
+                    let started = query.end(End::Commit, cx);
+                    started.then(|| query.tab().changes())
+                });
+                let committed = match changes {
+                    Some(mut changes) => {
+                        let ended = changes.wait_for(|s| !matches!(s.phase, Phase::Ending(_)));
+                        let done = Phase::Finished(Outcome::Ended(End::Commit));
+                        ended.await.is_ok_and(|s| s.phase == done)
+                    }
+                    None => false,
+                };
+                if !committed {
+                    stuck = Some(query);
+                    break;
+                }
+            }
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                let Some(stuck) = stuck else {
+                    // Si entretanto se abrió otra transacción, se vuelve a preguntar.
+                    return bench.close(closing, false, window, cx);
+                };
+                let place = bench.tabs.iter().position(|tab| tab.query == stuck);
+                bench.active = place.unwrap_or(bench.active);
+                bench.history = None;
+                let message = "No se ha cerrado nada: esta transacción no se pudo confirmar.";
+                bench.failure = Some(message.into());
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Cierra lo indicado. Si revertiría una transacción, antes hay que confirmarlo.
     fn close(
         &mut self,
@@ -286,11 +368,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let closed = match closing {
-            Closing::Tab(index) => self.tabs.get(index..=index).unwrap_or_default(),
-            Closing::Everything => &self.tabs,
-        };
-        if !confirmed && closed.iter().any(|tab| tab.query.read(cx).in_transaction()) {
+        if !confirmed && self.any_open(closing, cx) {
             self.closing = Some(closing);
             if let Closing::Tab(index) = closing {
                 self.active = index;
@@ -315,23 +393,22 @@ impl Workbench {
                 }
             }
             Closing::Tab(_) => {}
-            Closing::Everything => cx.emit(Left),
+            Closing::Everything(left) => cx.emit(left),
         }
         cx.notify();
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let warning = self.closing.map(|closing| {
-            let (question, action) = match closing {
-                Closing::Tab(_) => (
-                    "La pestaña tiene una transacción abierta. Si la cierras, se revertirá.",
-                    "Revertir y cerrar",
-                ),
-                Closing::Everything => (
-                    "Hay una transacción abierta. Si sales, se revertirá.",
-                    "Revertir y salir",
-                ),
+            let question = match closing {
+                Closing::Tab(_) => "La pestaña tiene una transacción abierta.",
+                Closing::Everything(_) => "Hay pestañas con una transacción abierta.",
             };
+            let mut open = self.closed_by(closing).iter().map(|tab| tab.query.read(cx));
+            let can_commit = open.all(|query| {
+                let snapshot = query.tab().snapshot();
+                !snapshot.in_transaction() || snapshot.can_end(End::Commit)
+            });
             div()
                 .flex()
                 .items_center()
@@ -339,9 +416,22 @@ impl Workbench {
                 .px_3()
                 .pb_2()
                 .child(div().min_w_0().child(question))
-                .child(Button::new("leave").danger().label(action).on_click(
-                    cx.listener(move |bench, _, window, cx| bench.close(closing, true, window, cx)),
-                ))
+                .child(
+                    Button::new("commit-leave")
+                        .label("Confirmar y cerrar")
+                        .disabled(!can_commit)
+                        .on_click(cx.listener(move |bench, _, window, cx| {
+                            bench.commit_and_close(closing, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("leave")
+                        .danger()
+                        .label("Revertir y cerrar")
+                        .on_click(cx.listener(move |bench, _, window, cx| {
+                            bench.close(closing, true, window, cx);
+                        })),
+                )
                 .child(
                     Button::new("stay")
                         .label("Seguir aquí")
@@ -361,7 +451,7 @@ impl Workbench {
                     .ghost()
                     .label("‹ Conexiones")
                     .on_click(cx.listener(|bench, _, window, cx| {
-                        bench.close(Closing::Everything, false, window, cx);
+                        bench.close(Closing::Everything(Left::Connection), false, window, cx);
                     })),
             )
             .child(self.name.clone());

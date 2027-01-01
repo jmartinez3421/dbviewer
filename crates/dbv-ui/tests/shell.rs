@@ -20,7 +20,7 @@ use dbv_core::{
 use dbv_driver_mock::{MockConnector, Profile, memory::MemorySecrets};
 use dbv_storage::workspace::Workspace;
 use dbv_ui::{
-    shell::Shell,
+    shell::{self, Shell},
     workbench::{REOPEN_KEYS, SAVE_DELAY},
 };
 use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, test::TestWindowExt as _};
@@ -88,7 +88,7 @@ fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
         workspace: Arc::new(Workspace::in_memory()),
         secrets: Arc::default(),
     };
-    let fixture = common::open(cx, |runtime, _, cx| {
+    let fixture = common::open(cx, |runtime, window, cx| {
         let engine = FakePostgres(MockConnector::new(Profile::Relational));
         let connections = Connections::new(
             runtime.clone(),
@@ -98,7 +98,9 @@ fn open(cx: &mut TestAppContext) -> (Fixture<'_>, Stores) {
             stores.workspace.clone(),
             common::results(Limits::default()),
         );
-        cx.new(|cx| Shell::new(connections, None, cx))
+        let shell = cx.new(|cx| Shell::new(connections, None, cx));
+        shell::guard(&shell, window, cx);
+        shell
     });
     (fixture, stores)
 }
@@ -552,4 +554,56 @@ fn a_column_is_completed_while_writing(cx: &mut TestAppContext) {
         f.advance(SAVE_DELAY);
         saved_texts(&stores) == expected
     });
+}
+
+/// Deja una transacción abierta en la pestaña actual.
+fn begin(f: &mut Fixture<'_>) {
+    f.write("editor", "begin");
+    f.click("run");
+    f.wait_status("Hecho");
+}
+
+#[gpui_kit::test]
+fn a_tab_can_be_confirmed_and_closed(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    begin(&mut f);
+    f.click("new-tab");
+    begin(&mut f);
+    f.click(("close-tab", 0_usize));
+    f.click("commit-leave");
+    f.wait("que se cierre", |f| !f.exists(("tab", 1_usize)));
+    assert!(f.shows("Transacción abierta"), "la otra sigue como estaba");
+}
+
+#[gpui_kit::test]
+fn a_failed_transaction_cannot_be_confirmed_when_closing(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    begin(&mut f);
+    f.write("editor", "nada");
+    f.click("run");
+    f.wait_status("Orden desconocida.");
+    f.click(("close-tab", 0_usize));
+    f.click("commit-leave");
+    assert!(f.exists("leave"), "el botón no hace nada");
+}
+
+#[gpui_kit::test]
+fn closing_the_window_asks_for_open_transactions(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    begin(&mut f);
+    assert!(!f.close_window());
+    f.click("stay");
+    assert!(!f.close_window());
+    f.click("commit-leave");
+    f.wait("que se cierre la ventana", |f| !f.is_open());
+}
+
+#[gpui_kit::test]
+fn closing_the_window_without_transactions_does_not_ask(cx: &mut TestAppContext) {
+    let (mut f, _stores) = open(cx);
+    enter(&mut f);
+    assert!(f.close_window());
 }

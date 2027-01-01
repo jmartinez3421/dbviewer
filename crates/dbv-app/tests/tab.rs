@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
+use dbv_app::tab::{End, Outcome, Phase, Snapshot, Tab};
 use dbv_core::{
     capabilities::Syntax,
     connector::{
@@ -413,4 +413,113 @@ async fn cancelling_a_script_skips_the_rest() {
     assert!(snapshot.results.is_empty());
     f.run("rows 1");
     assert!(matches!(f.finished().await.1, Outcome::Done { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_manual_mode_changes_wait_to_be_confirmed() {
+    let f = open();
+    assert!(!f.tab.end(End::Commit), "no hay nada que confirmar");
+    f.tab.set_manual(true);
+    for end in [End::Commit, End::Rollback] {
+        f.run_script(&["write", "rows 3"]);
+        let (snapshot, _) = f.finished().await;
+        assert_eq!(snapshot.session, Some(SessionState::InTransaction));
+        assert!(f.tab.end(end));
+        let (snapshot, outcome) = f.finished().await;
+        assert_eq!(outcome, Outcome::Ended(end));
+        assert_eq!(snapshot.session, Some(SessionState::Ready));
+        assert_eq!(
+            window(&snapshot).total_rows,
+            3,
+            "se siguen viendo las filas"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_shows_while_its_first_statement_runs() {
+    let f = open();
+    f.tab.set_manual(true);
+    f.run("sleep 600000");
+    f.until(|s| s.session == Some(SessionState::InTransaction))
+        .await;
+    assert!(!f.tab.end(End::Commit), "la sentencia sigue en marcha");
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaving_manual_mode_keeps_the_open_transaction() {
+    let f = open();
+    f.tab.set_manual(true);
+    f.run("write");
+    f.finished().await;
+    f.tab.set_manual(false);
+    f.run("write");
+    assert_eq!(
+        f.finished().await.0.session,
+        Some(SessionState::InTransaction)
+    );
+    assert!(f.tab.end(End::Commit));
+    f.finished().await;
+    f.run("write");
+    assert_eq!(f.finished().await.0.session, Some(SessionState::Ready));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_transaction_can_only_be_rolled_back() {
+    let f = open();
+    f.tab.set_manual(true);
+    f.run("nada");
+    let (snapshot, _) = f.finished().await;
+    assert_eq!(snapshot.session, Some(SessionState::FailedTransaction));
+    assert!(!f.tab.end(End::Commit));
+    assert!(f.tab.end(End::Rollback));
+    assert_eq!(f.finished().await.1, Outcome::Ended(End::Rollback));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_read_does_not_prevent_confirming() {
+    let f = open();
+    f.tab.set_manual(true);
+    f.run("rows 100000");
+    let rows = window(&f.paused().await).total_rows;
+    assert!(f.tab.end(End::Commit));
+    let (snapshot, outcome) = f.finished().await;
+    assert_eq!(outcome, Outcome::Ended(End::Commit));
+    assert_eq!(window(&snapshot).total_rows, rows);
+    assert!(matches!(window(&snapshot).status, Status::Partial(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirming_cannot_be_cancelled() {
+    let slow = mock().with_latency(Duration::from_millis(100));
+    let f = open_with(slow, Limits::default(), FakeDisk { full: false });
+    f.tab.set_manual(true);
+    f.run("write");
+    f.finished().await;
+    assert!(f.tab.end(End::Commit));
+    f.until(|s| s.phase == Phase::Ending(End::Commit)).await;
+    f.tab.cancel();
+    assert!(!f.tab.run("rows 1"));
+    assert_eq!(f.finished().await.1, Outcome::Ended(End::Commit));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_transactions_says_so() {
+    let documents = MockConnector::new(Profile::Document);
+    let f = open_with(documents, Limits::default(), FakeDisk { full: false });
+    f.tab.set_manual(true);
+    f.run("write");
+    let (_, outcome) = f.finished().await;
+    assert!(matches!(outcome, Outcome::Failed(e) if e.kind == ErrorKind::Unsupported));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_warns_about_what_was_lost() {
+    let f = open();
+    f.run("die");
+    f.finished().await;
+    f.run("rows 1");
+    assert_eq!(f.finished().await.0.notices.len(), 1);
+    f.run("rows 1");
+    assert!(f.finished().await.0.notices.is_empty());
 }

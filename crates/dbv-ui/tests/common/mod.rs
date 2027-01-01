@@ -13,7 +13,7 @@ use dbv_storage::spill::EncryptedSpills;
 use dbv_ui::{query, workbench};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Render, ScrollDelta, TestAppContext,
-    Window,
+    VisualTestContext, Window,
     base::Root,
     point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -107,6 +107,17 @@ impl Fixture<'_> {
     #[track_caller]
     pub fn wait_status(&mut self, text: &str) {
         self.wait(text, |f| f.status().contains(text));
+    }
+
+    /// Cierra la ventana como lo haría el usuario. Devuelve `false` si no se cerró.
+    pub fn close_window(&mut self) -> bool {
+        VisualTestContext::from_window(self.window, self.cx).simulate_close()
+    }
+
+    pub fn is_open(&mut self) -> bool {
+        self.cx.run_until_parked();
+        let window = self.window;
+        self.cx.update(|cx| cx.windows().contains(&window))
     }
 
     pub fn shows(&mut self, cell: &str) -> bool {

@@ -175,6 +175,11 @@ pub async fn transactions_follow_the_declared_capabilities(h: &Harness) {
         SessionState::InTransaction
     };
     assert_eq!((error.session, session.state()), (expected, expected));
+    if transactions.error_aborts {
+        // Algunos servidores la revierten y dicen que fue bien.
+        let commit = within(session.transaction(Transaction::Commit)).await;
+        assert_eq!(commit.unwrap_err().session, expected);
+    }
     within(session.transaction(Transaction::Rollback))
         .await
         .unwrap();
