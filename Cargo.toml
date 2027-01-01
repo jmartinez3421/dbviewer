@@ -25,6 +25,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+russh = { version = "0.67", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "flate2", "hash-sha1", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }

@@ -2,9 +2,11 @@
 //!
 //! [`MockConnector`] imita un motor relacional o de documentos, con latencia,
 //! errores y cortes reproducibles. [`conformance`] comprueba el contrato de
-//! `dbv-core` contra cualquier conector, simulado o real.
+//! `dbv-core` contra cualquier conector, simulado o real. [`sshd`] arranca un servidor SSH local
+//! para probar túneles.
 
 pub mod conformance;
 mod mock;
+pub mod sshd;
 
 pub use mock::{MockConnector, Profile};
