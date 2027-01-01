@@ -2,7 +2,10 @@
 
 use std::ops::Range;
 
-use dbv_app::explorer::{Content, Explorer, Path, Row};
+use dbv_app::{
+    complete::Completer,
+    explorer::{Content, Explorer, Path, Row},
+};
 use dbv_core::connector::{DbResult, KeyKind, ObjectKind};
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
@@ -74,6 +77,10 @@ impl ExplorerView {
             _filtering: filtering,
             _changes: listen,
         }
+    }
+
+    pub fn completer(&self) -> Completer {
+        self.explorer.completer()
     }
 
     fn click(&mut self, path: &Path, kind: ObjectKind, clicks: usize, cx: &mut Context<Self>) {

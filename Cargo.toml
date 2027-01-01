@@ -26,6 +26,8 @@ directories = "6"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 keyring-core = "1"
+# La misma que usa el editor de gpui-kit.
+lsp-types = "0.97"
 mysql_async = { version = "0.37", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"] }
 percent-encoding = "2.3"
 postcard = { version = "1", features = ["use-std"] }

@@ -52,6 +52,10 @@ impl Connector for Strict {
         self.0.preview(object)
     }
 
+    fn namespace(&self, target: &Target) -> Vec<String> {
+        self.0.namespace(target)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         if accepts(t, c) {
             return self.0.test(t, c);

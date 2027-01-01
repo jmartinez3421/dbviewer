@@ -51,6 +51,10 @@ impl Connector for FakePostgres {
         self.0.preview(object)
     }
 
+    fn namespace(&self, target: &Target) -> Vec<String> {
+        self.0.namespace(target)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         if accepts(t, c) {
             return self.0.test(t, c);
@@ -527,4 +531,25 @@ fn a_closed_tab_is_recovered(cx: &mut TestAppContext) {
     f.click("editor");
     f.update(|window, cx| window.press(REOPEN_KEYS, cx));
     f.wait("la pestaña", |f| f.exists(("tab", 1_usize)));
+}
+
+#[gpui_kit::test]
+fn a_column_is_completed_while_writing(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    enter(&mut f);
+    f.write("editor", "select nom from tabla_003");
+    f.update(|window, cx| {
+        for _ in 0.." from tabla_003".len() {
+            window.press("left", cx);
+        }
+        window.input("b", cx);
+    });
+    f.wait("la sugerencia", |f| f.shows("nombre"));
+    f.update(|window, cx| window.press("enter", cx));
+    f.advance(SAVE_DELAY);
+    let expected = ["select nombre from tabla_003"];
+    f.wait("la columna", |f| {
+        f.advance(SAVE_DELAY);
+        saved_texts(&stores) == expected
+    });
 }

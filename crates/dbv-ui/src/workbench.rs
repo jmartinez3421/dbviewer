@@ -166,7 +166,12 @@ impl Workbench {
     /// Abre una pestaña que ya está guardada, sin ejecutarla.
     fn restore(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.tab();
-        let query = cx.new(|cx| QueryView::new(source, &tab.text, window, cx));
+        let completer = self.explorer.read(cx).completer();
+        let query = cx.new(|cx| {
+            let mut query = QueryView::new(source, &tab.text, window, cx);
+            query.suggest(completer, cx);
+            query
+        });
         let edits = cx.subscribe(&query, |bench, query, event, cx| match event {
             EditorEvent::Edited => bench.edited(&query, cx),
             EditorEvent::Blurred => bench.save(cx),

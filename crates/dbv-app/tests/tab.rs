@@ -43,6 +43,10 @@ impl Connector for Counting {
         self.inner.preview(object)
     }
 
+    fn namespace(&self, target: &Target) -> Vec<String> {
+        self.inner.namespace(target)
+    }
+
     fn test<'a>(&'a self, t: &'a Target, c: &'a Credentials) -> BoxFuture<'a, TestReport> {
         self.inner.test(t, c)
     }

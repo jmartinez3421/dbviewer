@@ -7,9 +7,11 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use dbv_core::{
+    capabilities::Syntax,
     connector::{
         BoxFuture, Connector, Credentials, Cursor, DbResult, KeyKind, ObjectKind, Session,
         SessionState, Target,
@@ -23,7 +25,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::connections::{CONNECT_TIMEOUT, connect, connect_timed_out};
+use crate::{
+    complete::Completer,
+    connections::{CONNECT_TIMEOUT, connect, connect_timed_out},
+};
+
+/// Lo que se espera a la base de datos para sugerir algo.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Nombres desde la raíz hasta un objeto.
 pub type Path = Vec<String>;
@@ -60,6 +68,18 @@ pub enum Content {
 
 /// Al descartarlo se abandona lo que se esté leyendo y se cierra la sesión.
 pub struct Explorer {
+    tree: Arc<Mutex<Tree>>,
+    jobs: mpsc::UnboundedSender<Job>,
+    changes: watch::Sender<()>,
+    closed: CancellationToken,
+    runtime: Handle,
+    syntax: Syntax,
+    namespace: Vec<String>,
+}
+
+/// Consulta los mismos objetos que el árbol, sin abrirlos en él.
+#[derive(Clone)]
+pub(crate) struct Catalog {
     tree: Arc<Mutex<Tree>>,
     jobs: mpsc::UnboundedSender<Job>,
     changes: watch::Sender<()>,
@@ -139,6 +159,9 @@ impl Explorer {
             jobs,
             changes: watch::Sender::new(()),
             closed: CancellationToken::new(),
+            runtime: runtime.clone(),
+            syntax: connector.syntax(),
+            namespace: connector.namespace(&target),
         };
         let worker = Worker {
             connector,
@@ -214,6 +237,22 @@ impl Explorer {
         })
     }
 
+    /// Sugerencias para escribir, con los objetos de esta conexión.
+    pub fn completer(&self) -> Completer {
+        let catalog = Catalog {
+            tree: self.tree.clone(),
+            jobs: self.jobs.clone(),
+            changes: self.changes.clone(),
+            closed: self.closed.clone(),
+        };
+        Completer::new(
+            self.runtime.clone(),
+            catalog,
+            self.syntax,
+            self.namespace.clone(),
+        )
+    }
+
     /// Avisa cuando [`Self::rows`] puede haber cambiado.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
@@ -223,6 +262,59 @@ impl Explorer {
 impl Drop for Explorer {
     fn drop(&mut self) {
         self.closed.cancel();
+    }
+}
+
+impl Catalog {
+    /// Objetos que contiene otro, o los de la raíz.
+    pub(crate) async fn objects(&self, path: &[String]) -> Vec<(String, ObjectKind)> {
+        let object = |item: &Item| match item {
+            Item::Object { name, kind } => Some((name.clone(), *kind)),
+            Item::Detail(_) => None,
+        };
+        self.level(path, object).await
+    }
+
+    /// Columnas de un objeto, con su tipo. Antes hay que leer el que lo contiene.
+    pub(crate) async fn fields(&self, path: &[String]) -> Vec<(String, String)> {
+        let field = |item: &Item| match item {
+            Item::Detail(Content::Field { name, native_type }) => {
+                Some((name.clone(), native_type.clone()))
+            }
+            _ => None,
+        };
+        self.level(path, field).await
+    }
+
+    /// Lo que se conoce de un nivel. Si no se había leído, lo lee. Tras un fallo no
+    /// insiste: se reintenta desde el árbol.
+    async fn level<T>(&self, path: &[String], pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
+        let mut changes = self.changes.subscribe();
+        let ready = async {
+            while !self.read(path) {
+                tokio::select! {
+                    () = self.closed.cancelled() => return,
+                    changed = changes.changed() => if changed.is_err() { return },
+                }
+            }
+        };
+        // Con lo que haya llegado en ese tiempo ya se puede ayudar.
+        let _ = timeout(PATIENCE, ready).await;
+        let tree = lock(&self.tree);
+        let items = tree.levels.get(path).map(|level| level.items.iter());
+        items.into_iter().flatten().filter_map(pick).collect()
+    }
+
+    /// Indica si un nivel ya no está pendiente, y pide leerlo si falta.
+    fn read(&self, path: &[String]) -> bool {
+        let mut tree = lock(&self.tree);
+        if let Some(level) = tree.levels.get(path) {
+            return !matches!(level.status, Status::Loading);
+        }
+        if let Some(load) = tree.start(path) {
+            let _ = self.jobs.send(Job::Load(load));
+        }
+        false
     }
 }
 

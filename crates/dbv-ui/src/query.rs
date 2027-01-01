@@ -2,7 +2,10 @@
 
 use std::{ops::Range, rc::Rc};
 
-use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
+use dbv_app::{
+    complete::Completer,
+    tab::{Outcome, Phase, Snapshot, Tab},
+};
 use dbv_core::connector::SessionState;
 use dbv_sql::{format::format, split};
 use gpui_kit::{
@@ -13,7 +16,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, InputEvent},
+        input::{Editor, EditorState, InputEvent, ShowCompletions},
         resizable::{resizable_panel, v_resizable},
         table::{DataTable, TableState},
     },
@@ -22,7 +25,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::grid::Grid;
+use crate::{complete::Suggest, grid::Grid};
 
 actions!(query, [Format, Run, RunAll]);
 
@@ -49,12 +52,16 @@ pub const FORMAT_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-f"
 };
 
+/// Atajo para pedir sugerencias sin escribir nada.
+pub const SUGGEST_KEYS: &str = "ctrl-space";
+
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(RUN_KEYS, Run, Some(CONTEXT)),
         // El editor también usa este atajo cuando tiene el foco.
         KeyBinding::new(RUN_KEYS, Run, Some("Query > Input")),
+        KeyBinding::new(SUGGEST_KEYS, ShowCompletions, Some("Query > Input")),
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some(CONTEXT)),
         KeyBinding::new(FORMAT_KEYS, Format, Some(CONTEXT)),
         KeyBinding::new(FORMAT_KEYS, Format, Some("Query > Input")),
@@ -147,6 +154,13 @@ impl QueryView {
             _changes: listen,
             _edits: edits,
         }
+    }
+
+    /// Ayuda a escribir con los objetos de la conexión.
+    pub fn suggest(&mut self, completer: Completer, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, _| {
+            editor.lsp_mut().completion_provider = Some(Rc::new(Suggest(completer)));
+        });
     }
 
     pub fn tab(&self) -> &Tab {
