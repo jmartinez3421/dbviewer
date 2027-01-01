@@ -10,28 +10,17 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - run: time cargo xtask package
-      - name: Instalar y abrir
+      - run: cargo xtask package
+        env: { CARGO_PROFILE_RELEASE_OPT_LEVEL: "0" }
+      - name: Capturas
         run: |
-          set -x
           sleep 5
-          ls -la /Volumes/Ferroquery
+          screencapture -x disco.png
           cp -R /Volumes/Ferroquery/Ferroquery.app /Applications/
-          xattr -lr /Applications/Ferroquery.app | head
-          codesign --verify --deep --strict --verbose=2 /Applications/Ferroquery.app
-          codesign -d -r- /Applications/Ferroquery.app
-          plutil -lint /Applications/Ferroquery.app/Contents/Info.plist
-          otool -l /Applications/Ferroquery.app/Contents/MacOS/Ferroquery | grep -A3 BUILD_VERSION
-          otool -L /Applications/Ferroquery.app/Contents/MacOS/Ferroquery | grep -v /System || true
-          du -sh /Applications/Ferroquery.app target/package/Ferroquery.dmg
-          mkdir shots; screencapture -x shots/disco.png || true
           open /Applications/Ferroquery.app
           sleep 12
-          pgrep -lf Ferroquery.app/Contents/MacOS
-          screencapture -x shots/app.png || true
-          ls "$HOME/Library/Application Support/DBViewer"
-          iconutil -c iconset -o shots/icon.iconset /Applications/Ferroquery.app/Contents/Resources/Ferroquery.icns; ls shots/icon.iconset
-          log show --last 1m --predicate 'process == "Ferroquery"' --style compact | grep -i -E 'error|fault' | head || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: shots, path: shots }
+          screencapture -x app.png
+          for f in disco app; do
+            sips -Z 1600 -s format jpeg -s formatOptions 70 $f.png --out $f.jpg >/dev/null
+            echo "BEGIN-$f"; base64 -b 120 -i $f.jpg; echo "END-$f"
+          done
