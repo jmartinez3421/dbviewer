@@ -13,16 +13,21 @@ use dbv_core::{
 use dbv_driver_mock::{MockConnector, Profile};
 use dbv_ui::query::{self, QueryView};
 use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+use tokio::runtime::Handle;
+
+fn tab(runtime: &Handle, limits: Limits) -> Tab {
+    Tab::open(
+        runtime,
+        Arc::new(MockConnector::new(Profile::Relational)),
+        Target::default(),
+        Credentials::default(),
+        common::results(limits),
+    )
+}
 
 fn open<'a>(cx: &'a mut TestAppContext, text: &str, limits: Limits) -> Fixture<'a> {
     common::open(cx, |runtime, window, cx| {
-        let tab = Tab::open(
-            runtime,
-            Arc::new(MockConnector::new(Profile::Relational)),
-            Target::default(),
-            Credentials::default(),
-            common::results(limits),
-        );
+        let tab = tab(runtime, limits);
         cx.new(|cx| QueryView::new(tab, text, window, cx))
     })
 }
@@ -141,4 +146,24 @@ fn an_error_says_its_line(cx: &mut TestAppContext) {
     f.click("run-all");
     f.wait_status("Línea 3: Orden desconocida.");
     assert!(f.shows("fila 1"), "se conserva lo anterior al fallo");
+}
+
+#[gpui_kit::test]
+fn a_query_is_formatted_and_can_be_undone(cx: &mut TestAppContext) {
+    let mut view = None;
+    let mut f = common::open(cx, |runtime, window, cx| {
+        let tab = tab(runtime, Limits::default());
+        let query = cx.new(|cx| QueryView::new(tab, "", window, cx));
+        view.insert(query).clone()
+    });
+    let view = view.unwrap();
+    let written = |f: &mut Fixture<'_>| f.update(|_, cx| view.read(cx).text(cx));
+    let text = "select a,b from t;\ncreate procedure p() begin select   1; end";
+    f.write("editor", text);
+    f.update(|window, cx| window.press(query::FORMAT_KEYS, cx));
+    let formatted = "select\n  a,\n  b\nfrom\n  t;\ncreate procedure p() begin select   1; end";
+    f.wait("el formato", |f| written(f) == formatted);
+    assert!(f.shows("Alguna sentencia se ha dejado como estaba, para no cambiar lo que hace."));
+    f.update(|window, cx| window.press(common::UNDO, cx));
+    assert_eq!(written(&mut f), text);
 }

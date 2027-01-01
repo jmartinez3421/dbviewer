@@ -4,7 +4,7 @@ use std::{ops::Range, rc::Rc};
 
 use dbv_app::tab::{Outcome, Phase, Snapshot, Tab};
 use dbv_core::connector::SessionState;
-use dbv_sql::split;
+use dbv_sql::{format::format, split};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -24,7 +24,7 @@ use gpui_kit::{
 
 use crate::grid::Grid;
 
-actions!(query, [Run, RunAll]);
+actions!(query, [Format, Run, RunAll]);
 
 const CONTEXT: &str = "Query";
 
@@ -42,6 +42,13 @@ pub const RUN_ALL_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-enter"
 };
 
+/// Atajo para dar formato.
+pub const FORMAT_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-f"
+} else {
+    "ctrl-shift-f"
+};
+
 /// Registra los atajos. Se llama una vez, después de `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -49,6 +56,8 @@ pub fn init(cx: &mut App) {
         // El editor también usa este atajo cuando tiene el foco.
         KeyBinding::new(RUN_KEYS, Run, Some("Query > Input")),
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some(CONTEXT)),
+        KeyBinding::new(FORMAT_KEYS, Format, Some(CONTEXT)),
+        KeyBinding::new(FORMAT_KEYS, Format, Some("Query > Input")),
         KeyBinding::new(RUN_ALL_KEYS, RunAll, Some("Query > Input")),
     ]);
 }
@@ -93,6 +102,9 @@ pub struct QueryView {
     rows: usize,
     editor: Entity<EditorState>,
     table: Entity<TableState<Grid>>,
+    /// Texto en el que alguna sentencia se quedó sin formato. Se avisa hasta que cambie.
+    unformatted: Option<SharedString>,
+    formatting: Option<Task<()>>,
     _changes: Task<()>,
     _edits: Subscription,
 }
@@ -102,8 +114,12 @@ impl QueryView {
         let tab = Rc::new(tab);
         let text = SharedString::from(text.to_owned());
         let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
-        let edits = cx.subscribe(&editor, |_, _, event, cx| match event {
-            InputEvent::Change => cx.emit(EditorEvent::Edited),
+        let edits = cx.subscribe(&editor, |view: &mut Self, editor, event, cx| match event {
+            InputEvent::Change => {
+                let text = editor.read(cx).value();
+                view.unformatted.take_if(|noted| *noted != text);
+                cx.emit(EditorEvent::Edited);
+            }
             InputEvent::Blur => cx.emit(EditorEvent::Blurred),
             _ => {}
         });
@@ -126,6 +142,8 @@ impl QueryView {
             tab,
             editor,
             table,
+            unformatted: None,
+            formatting: None,
             _changes: listen,
             _edits: edits,
         }
@@ -185,6 +203,43 @@ impl QueryView {
             }
         };
         self.start(source, Script { text, statements }, cx);
+    }
+
+    /// Da formato a lo seleccionado o a todo el texto. Se puede deshacer.
+    fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let (text, selected) = (editor.value(), editor.selected_range());
+        let range = match text.get(selected.clone()) {
+            Some(part) if !part.trim().is_empty() => selected,
+            _ => 0..text.len(),
+        };
+        let (original, syntax) = (text.clone(), *self.tab.syntax());
+        let part = range.clone();
+        let formatted = cx
+            .background_executor()
+            .spawn(async move { format(&original[part], &syntax) });
+        self.formatting = Some(cx.spawn_in(window, async move |view, cx| {
+            let formatted = formatted.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.formatting = None;
+                // Si mientras tanto se escribió algo, manda lo escrito.
+                let editor = view.editor.read(cx);
+                if editor.value() != text {
+                    return;
+                }
+                let new = [&text[..range.start], &formatted.text, &text[range.end..]].concat();
+                if new != *text {
+                    let cursor = same_place(&text, editor.cursor(), &new);
+                    view.editor.update(cx, |editor, cx| {
+                        editor.replace_all(new, window, cx);
+                        editor.set_selected_range(cursor..cursor, cx);
+                    });
+                }
+                let skipped = formatted.skipped > 0;
+                view.unformatted = skipped.then(|| view.editor.read(cx).value());
+                cx.notify();
+            });
+        }));
     }
 
     fn run_all(&mut self, cx: &mut Context<Self>) {
@@ -266,6 +321,19 @@ impl QueryView {
     }
 }
 
+/// Posición de `new` que tiene delante los mismos caracteres, sin contar espacios.
+fn same_place(old: &str, cursor: usize, new: &str) -> usize {
+    let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let before = old.get(..cursor).map_or(0, visible);
+    let Some(last) = before.checked_sub(1) else {
+        return 0;
+    };
+    let mut places = new.char_indices().filter(|(_, c)| !c.is_whitespace());
+    places
+        .nth(last)
+        .map_or(new.len(), |(at, c)| at + c.len_utf8())
+}
+
 fn join(message: &str, rows: &str) -> String {
     format!("{message} {rows}").trim_end().to_owned()
 }
@@ -310,6 +378,7 @@ impl Render for QueryView {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|view, _: &Run, _, cx| view.run(cx)))
+            .on_action(cx.listener(|view, _: &Format, window, cx| view.format(window, cx)))
             .on_action(cx.listener(|view, _: &RunAll, _, cx| view.run_all(cx)))
             .size_full()
             .flex()
@@ -354,6 +423,16 @@ impl Render for QueryView {
                                                     })),
                                             )
                                             .child(
+                                                Button::new("format")
+                                                    .ghost()
+                                                    .label("Formatear")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.format(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
                                                 Button::new("cancel")
                                                     .label("Cancelar")
                                                     .disabled(!cancellable)
@@ -373,6 +452,19 @@ impl Render for QueryView {
                         ),
                 ),
             )
+            .children(self.unformatted.as_ref().map(|_| {
+                let note =
+                    "Alguna sentencia se ha dejado como estaba, para no cambiar lo que hace.";
+                div()
+                    .id("format-note")
+                    .role(Role::Status)
+                    .aria_label(note)
+                    .test_support()
+                    .px_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(note)
+            }))
             .children(self.snapshot.notices.iter().take(3).map(|notice| {
                 let notice = SharedString::from(notice.clone());
                 div().px_2().text_sm().text_color(muted).child(notice)
@@ -390,5 +482,22 @@ impl Render for QueryView {
                     .when(failed, |status| status.text_color(danger))
                     .child(status),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_stays_in_its_place() {
+        let (old, new) = ("select ñ,b from t", "select\n  ñ,\n  b\nfrom\n  t");
+        let after = |text: &str, part: &str| text.find(part).unwrap() + part.len();
+        for part in ["ñ", "b", "fro", "t"] {
+            let moved = same_place(old, after(old, part), new);
+            assert_eq!(moved, after(new, part), "{part}");
+        }
+        assert_eq!(same_place(old, 0, new), 0);
+        assert_eq!(same_place(old, old.len(), new), new.len());
     }
 }

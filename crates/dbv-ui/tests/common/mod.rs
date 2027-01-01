@@ -26,6 +26,12 @@ pub const SELECT_ALL: &str = if cfg!(target_os = "macos") {
     "ctrl-a"
 };
 
+pub const UNDO: &str = if cfg!(target_os = "macos") {
+    "cmd-z"
+} else {
+    "ctrl-z"
+};
+
 pub struct Fixture<'a> {
     cx: &'a mut TestAppContext,
     window: AnyWindowHandle,
