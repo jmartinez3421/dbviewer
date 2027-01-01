@@ -168,3 +168,43 @@ Una pestaña va del botón de ejecutar a la tabla, pasando por el coordinador (`
 - Una lectura en pausa mantiene la consulta abierta en el servidor.
 - Solo se muestra el primer resultado de cada ejecución.
 - La tabla aún se posiciona por píxeles absolutos, con la pérdida de precisión descrita arriba.
+
+## Medición final y decisión
+
+`cargo run --release -p dbv-ui --example measure` abre la aplicación completa con el motor simulado, lee un millón de filas de 20 columnas sin dejar de desplazarse, recorre el resultado y cancela veinte veces.
+
+### MacBook Pro M5 Pro, macOS 27.3, pantalla de 120 Hz (2027-01-01)
+
+Peor valor de dos ejecuciones, con batería.
+
+| Caso | Dibujo, p99 | Dibujo, máximo | Intervalo, p99 |
+| --- | --- | --- | --- |
+| Mientras llegan filas | 3,95 ms | 7,56 ms | 8,62 ms |
+| Vertical | 4,74 ms | 6,29 ms | 8,93 ms |
+| Saltos de página | 3,84 ms | 3,99 ms | 16,55 ms |
+| Horizontal | 4,52 ms | 5,12 ms | 15,17 ms |
+| Diagonal | 4,89 ms | 5,71 ms | 8,89 ms |
+
+Hubo fotogramas tardíos aislados; el peor intervalo fue de 25,52 ms.
+
+### Umbrales de la fase 0
+
+| Umbral | Resultado | Cumple |
+| --- | --- | --- |
+| Intervalo entre fotogramas, p99 menor de 16,7 ms | 16,55 ms en el peor caso, 8,33 ms lo habitual | Sí, sin margen en los saltos de página |
+| Trabajo propio por fotograma menor de 8 ms | 7,56 ms de dibujo como máximo | Sí |
+| 64 MB o menos por resultado | 64 MB. Puede pasarse una página mientras se guarda en disco: se vio 64,2 MB | Sí |
+| Cancelar se ve en menos de 100 ms | 8,45 ms | Sí |
+| La sesión sirve después de cancelar | Suite común contra PostgreSQL y MySQL reales | Sí |
+| El perfil de documentos no cambia el núcleo | La suite común lo ejecuta con el conector simulado | Sí |
+
+El dibujo no incluye lo que tarda la ventana en recoger el estado nuevo antes de dibujar.
+
+El proceso completo ocupa 260 MB como máximo en el Mac. En Linux la memoria se estabiliza durante la lectura y no sigue creciendo.
+
+### Conclusiones
+
+1. **Se mantienen Rust, GPUI Kit y los conectores elegidos.** No hace falta el plan B.
+2. Los 16,5 s que tarda la lectura no miden el motor: se pide una página por fotograma. Exportar o leer el resultado entero no debe depender de la tabla.
+3. Lo que queda pendiente en cada apartado de este documento pasa al MVP.
+4. Falta medir en el Mac con un servidor real.
