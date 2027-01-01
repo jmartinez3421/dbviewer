@@ -97,6 +97,7 @@ async fn run(session: &mut dyn Session, text: &str) -> Result<Output, DbError> {
 fn owned(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
+        ValueRef::Missing => Value::Missing,
         ValueRef::Bool(v) => Value::Bool(v),
         ValueRef::Int(v) => Value::Int(v),
         ValueRef::UInt(v) => Value::UInt(v),

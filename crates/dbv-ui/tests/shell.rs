@@ -156,6 +156,41 @@ fn a_connection_is_created_and_opened(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_mongodb_address_fills_the_form(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    let address = "mongodb+srv://ana:cl%40ve@grupo.ejemplo.net/tienda?replicaSet=rs0";
+    f.write("host", address);
+    // Cada servidor tiene su puerto en el DNS.
+    f.wait("los campos", |f| !f.exists("port"));
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(f.shows("tienda en grupo.ejemplo.net, ana@grupo.ejemplo.net/tienda"));
+    let saved = stores.workspace.list().unwrap();
+    let target = &saved[0].target;
+    assert_eq!(saved[0].engine, "mongodb");
+    assert_eq!(target.options["srv"], "true");
+    assert_eq!(target.options["tls"], "verify-full");
+    assert_eq!(target.options["replica_set"], "rs0");
+    assert!(!format!("{saved:?}").contains("cl@ve"));
+    let secret = stores.secrets.get(&saved[0].id, SecretKind::Database);
+    assert_eq!(secret.unwrap().unwrap().expose(), "cl@ve");
+}
+
+#[gpui_kit::test]
+fn a_mongodb_without_users_is_saved(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("host", "mongodb://localhost:27018");
+    f.wait("los campos", |f| f.exists("srv"));
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    assert!(f.shows("localhost, localhost:27018"));
+    let saved = stores.workspace.list().unwrap();
+    assert_eq!(saved[0].target.options["tls"], "disable");
+}
+
+#[gpui_kit::test]
 fn dark_mode_is_chosen_without_opening_a_connection(cx: &mut TestAppContext) {
     let (mut f, _stores) = open(cx);
     let dark = |f: &mut Fixture<'_>| f.update(|_, cx| Theme::global(cx).is_dark());

@@ -1,15 +1,18 @@
 //! Sentencias que contienen una contraseña y no deben guardarse.
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
 use crate::split::{statements, words};
 
 /// Ocupa el lugar de una sentencia que no se guarda.
-const REMOVED: &str = "-- Aquí había una sentencia con una contraseña, que no se guarda.\n";
+const REMOVED: &str = "Aquí había una sentencia con una contraseña, que no se guarda.\n";
 
 /// Indica si una sentencia define una contraseña o un secreto. Ante la duda dice que
 /// sí, pero no mira los datos: `insert into usuarios …` no se reconoce.
 pub fn defines_secret(statement: &str, syntax: &Syntax) -> bool {
+    if syntax.language == Language::MongoDb {
+        return dbv_mql::effect::defines_secret(statement);
+    }
     let text = statement.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
     // Almacén de secretos de Supabase.
@@ -37,6 +40,10 @@ pub fn without_secrets(text: String, syntax: &Syntax) -> String {
     for range in statements(&text, syntax) {
         if defines_secret(&text[range.clone()], syntax) {
             clean.push_str(&text[copied..range.start]);
+            clean.push_str(match syntax.language {
+                Language::Sql => "-- ",
+                Language::MongoDb => "// ",
+            });
             clean.push_str(REMOVED);
             copied = range.end;
         }
@@ -94,8 +101,8 @@ mod tests {
         let text = "select 1;\nselect 'password'";
         assert_eq!(clean(text), text);
         let text = "select 1;\ncreate role a password 'x;y';\nselect 2;";
-        assert_eq!(clean(text), format!("select 1;\n{REMOVED};\nselect 2;"));
+        assert_eq!(clean(text), format!("select 1;\n-- {REMOVED};\nselect 2;"));
         // También mientras se escribe, con las comillas sin cerrar.
-        assert_eq!(clean("alter role a password 'cla"), REMOVED);
+        assert_eq!(clean("alter role a password 'cla"), format!("-- {REMOVED}"));
     }
 }

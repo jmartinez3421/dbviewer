@@ -1,6 +1,6 @@
 # DBViewer
 
-Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL y MySQL, explora sus tablas, funciones, procedimientos y disparadores, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, favoritos, transacciones manuales, exportación a CSV, JSON y SQL, e importación de esos mismos formatos.
+Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcción: ya guarda conexiones a PostgreSQL, MySQL y MongoDB, explora sus tablas, funciones, procedimientos y disparadores, edita sus filas y ejecuta consultas y scripts en varias pestañas, con un editor que entiende el SQL, formato, historial, favoritos, transacciones manuales, exportación a CSV, JSON y SQL, e importación de esos mismos formatos.
 
 - [Arquitectura y hoja de ruta](https://claude.ai/artifact/53fena4RgqmncKmCb2DBQU)
 - [Tecnología y plan de la fase 0](https://claude.ai/artifact/3QLXDEb3KmMJHKsHriYtYA)
@@ -15,10 +15,11 @@ Cliente de bases de datos nativo en Rust, primero para macOS. Está en construcc
 | Comando | Qué hace |
 | --- | --- |
 | `cargo run --release -p dbv-ui` | Abre la aplicación |
-| `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://` |
+| `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://`, `mongodb://` y `mongodb+srv://` |
 | `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra un PostgreSQL y un MySQL locales |
+| `cargo test -p dbv-driver-mongodb -- --ignored` | Prueba el conector contra dos MongoDB locales, como los que arranca `.github/workflows/ci.yml` |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |
 | `cargo run --release -p dbv-ui --example measure` | Mide la aplicación completa; tarda alrededor de un minuto |
 | `cargo run --release -p spike-grid` | Abre la prueba de la tabla con un millón de filas |
@@ -75,9 +76,19 @@ Una consulta sobre una sola tabla se puede editar si el resultado incluye su cla
 - El botón de al lado del filtro ejecuta un archivo SQL de hasta 256 MB, también los de `mysqldump` y los de `pg_dump --inserts`. Si el archivo maneja sus propias transacciones, o cambia la estructura en MySQL, un fallo no deshace lo anterior; se avisa antes de empezar.
 - Importar usa su propia conexión: no ve las tablas temporales ni los cambios sin confirmar de las pestañas.
 
+## MongoDB
+
+- Al crear la conexión se puede pegar en «Servidor» una cadena `mongodb://` o `mongodb+srv://`, como la que da Atlas, y se rellena el resto. Por un túnel SSH solo se llega a un servidor concreto, no a un conjunto de réplicas entero.
+- El editor entiende el lenguaje de la consola de MongoDB: `db.coleccion.find({…})`, `aggregate`, las órdenes que escriben, `show collections`, `use` y `db.runCommand({…})`. No ejecuta JavaScript: no hay variables, funciones ni bucles.
+- MongoDB no declara los campos de una colección. Los del árbol y los de las sugerencias se deducen de una muestra de documentos, y el porcentaje dice en cuántos aparece cada uno.
+- Cada campo de los primeros documentos es una columna. Lo que solo tienen los siguientes va en la última, «(otros campos)». Una celda en blanco es un campo que el documento no tiene; un nulo se ve como `NULL`.
+- El inspector enseña los documentos y las listas como un árbol, que se abre y se cierra, o como texto.
+- El modo manual necesita un conjunto de réplicas o un clúster: un servidor suelto no tiene transacciones.
+- Los documentos todavía no se editan en la tabla ni se importan de un archivo.
+
 ## Estructura
 
 - `crates/dbv-core`: contratos y reglas de negocio. No depende de ningún otro módulo.
-- `crates/dbv-sql`, `dbv-transport`, `dbv-storage`, `dbv-driver-*`: implementaciones.
+- `crates/dbv-sql`, `dbv-mql`, `dbv-transport`, `dbv-storage`, `dbv-driver-*`: implementaciones.
 - `crates/dbv-app`: coordinador. `crates/dbv-ui`: interfaz y punto de arranque; es el único módulo que conoce GPUI.
 - `spikes`: pruebas desechables de la fase 0. Sus resultados están en [docs/fase-0.md](docs/fase-0.md).

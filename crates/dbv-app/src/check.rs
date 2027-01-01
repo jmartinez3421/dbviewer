@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use dbv_core::connector::BoxFuture;
+use dbv_core::{capabilities::Language, connector::BoxFuture};
+use dbv_mql::write;
 use dbv_sql::{
     check::{Problem, Severity, problem, similar},
     complete::identifier,
@@ -49,7 +50,8 @@ impl Completer {
     }
 
     async fn problems(&self, text: &str, cursor: Option<usize>) -> Vec<Problem> {
-        if !self.syntax.dollar_quotes && !self.syntax.backticks {
+        let sql = self.syntax.language == Language::Sql;
+        if sql && !self.syntax.dollar_quotes && !self.syntax.backticks {
             return Vec::new();
         }
         let segments = segments(text, &self.syntax);
@@ -248,7 +250,11 @@ impl Completer {
             }
             Match::None(other) => {
                 let place = parent.join(".");
-                let what = format!("No se encuentra la tabla «{}» en «{place}».", name.text);
+                let what = match self.syntax.language {
+                    Language::Sql => "la tabla",
+                    Language::MongoDb => "la colección",
+                };
+                let what = format!("No se encuentra {what} «{}» en «{place}».", name.text);
                 let problem = Problem::new(name.range.clone(), Severity::Warning, what);
                 return (Source::Unknown, Some(self.maybe(problem, other)));
             }
@@ -307,7 +313,14 @@ impl Completer {
         match other {
             Some(other) => {
                 let text = identifier(&other, &self.syntax);
-                problem.or_else(&other, text)
+                let mongo = self.syntax.language == Language::MongoDb;
+                let awkward = mongo && write::collection(&other) != format!(".{other}");
+                let mut problem = problem.or_else(&other, text);
+                if awkward {
+                    // Habría que escribirlo de otra forma.
+                    problem.fix = None;
+                }
+                problem
             }
             None => problem,
         }

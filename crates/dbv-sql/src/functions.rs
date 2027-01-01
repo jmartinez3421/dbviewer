@@ -1,8 +1,9 @@
 //! Funciones más usadas de cada motor, con sus argumentos.
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 
 use crate::{
+    mongo,
     parts::{Part, parts},
     split::{at, statements},
 };
@@ -127,12 +128,19 @@ pub fn types(syntax: &Syntax) -> &'static [&'static str] {
 }
 
 /// Las que se llaman así, sin distinguir mayúsculas.
-pub fn function(name: &str, syntax: &Syntax) -> Option<&'static Function> {
-    functions(syntax).find(|function| function.name.eq_ignore_ascii_case(name))
+pub fn function(name: &str, syntax: &Syntax) -> Option<Function> {
+    if syntax.language == Language::MongoDb {
+        return mongo::function(name);
+    }
+    let mut all = functions(syntax).copied();
+    all.find(|function| function.name.eq_ignore_ascii_case(name))
 }
 
 /// La función entre cuyos paréntesis está el cursor, y qué argumento se está escribiendo.
-pub fn call(text: &str, cursor: usize, syntax: &Syntax) -> Option<(&'static Function, usize)> {
+pub fn call(text: &str, cursor: usize, syntax: &Syntax) -> Option<(Function, usize)> {
+    if syntax.language == Language::MongoDb {
+        return mongo::call(text, cursor);
+    }
     let all = statements(text, syntax);
     let range = all[at(&all, cursor)?].clone();
     let inside = range.start..range.end.max(cursor);

@@ -288,6 +288,29 @@ fn a_cell_is_inspected(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_document_is_inspected_as_a_tree(cx: &mut TestAppContext) {
+    let mut view = None;
+    let mut f = common::open(cx, |runtime, window, cx| {
+        let connector = MockConnector::new(Profile::Document);
+        let tab = tab_of(connector, runtime, Limits::default());
+        let query = cx.new(|cx| QueryView::new(tab, "rows 3", window, cx));
+        view.insert(query).clone()
+    });
+    let table = view
+        .unwrap()
+        .read_with(f.app(), |view, _| view.table().clone());
+    f.click("run");
+    f.wait_status("3 filas");
+    f.click("inspect");
+    f.update(|_, cx| table.update(cx, |table, cx| table.set_selected_cell(0, 0, cx)));
+    f.wait("el árbol", |f| f.exists(("part", 0_usize)));
+    f.click("as-text");
+    assert!(!f.exists(("part", 0_usize)));
+    f.click("as-text");
+    assert!(f.exists(("part", 0_usize)));
+}
+
+#[gpui_kit::test]
 fn filtering_says_over_which_rows(cx: &mut TestAppContext) {
     let mut view = None;
     let mut f = common::open(cx, |runtime, window, cx| {

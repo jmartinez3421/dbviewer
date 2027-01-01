@@ -18,4 +18,5 @@ pub mod query;
 pub mod shell;
 pub mod style;
 pub mod themes;
+mod tree;
 pub mod workbench;

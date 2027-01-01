@@ -147,7 +147,7 @@ pub fn written(
         false => sql.text(text),
     };
     match value {
-        ValueRef::Null | ValueRef::Other(Value::Null) => "null".into(),
+        ValueRef::Null | ValueRef::Missing | ValueRef::Other(Value::Null) => "null".into(),
         ValueRef::Bool(v) | ValueRef::Other(&Value::Bool(v)) => v.to_string(),
         ValueRef::Int(v) | ValueRef::Other(&Value::Int(v)) => v.to_string(),
         ValueRef::UInt(v) | ValueRef::Other(&Value::UInt(v)) => v.to_string(),

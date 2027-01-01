@@ -4,9 +4,10 @@
 //! acepta cada motor, se comprueba que el resultado dice lo mismo; si no, la sentencia
 //! se queda como estaba.
 
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 use sqlformat::{Dialect, FormatOptions, QueryParams};
 
+use crate::mongo;
 use crate::split::{Token, statements, tokens, words};
 
 /// Funciones de MySQL que dejan de serlo con un espacio antes del paréntesis.
@@ -63,6 +64,9 @@ pub struct Formatted {
 
 /// Da formato a cada sentencia. Lo que hay entre ellas se conserva.
 pub fn format(text: &str, syntax: &Syntax) -> Formatted {
+    if syntax.language == Language::MongoDb {
+        return mongo::format(text);
+    }
     let mut out = String::with_capacity(text.len() * 2);
     let (mut copied, mut skipped) = (0, 0);
     for range in statements(text, syntax) {

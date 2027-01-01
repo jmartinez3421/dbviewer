@@ -4,7 +4,7 @@
 use std::{mem, ops::Range, rc::Rc, time::Duration};
 
 use dbv_app::complete::Completer;
-use dbv_core::capabilities::Syntax;
+use dbv_core::capabilities::{Language, Syntax};
 use dbv_sql::check::{Problem, Severity};
 use gpui_kit::{
     App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -38,7 +38,11 @@ pub const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 /// Lenguaje de los editores. Cada motor tiene sus comillas.
 fn language(syntax: &Syntax) -> &'static str {
-    if syntax.backticks { "mysql" } else { "sql" }
+    match syntax.language {
+        Language::MongoDb => "mongodb",
+        Language::Sql if syntax.backticks => "mysql",
+        Language::Sql => "sql",
+    }
 }
 
 /// Registra lo que cada lenguaje cierra solo. Se llama una vez.
@@ -53,7 +57,7 @@ pub(crate) fn init(cx: &mut App) {
     set_language_config("mysql", config, cx);
 }
 
-/// Un editor de SQL para ese motor.
+/// Un editor para ese motor.
 pub(crate) fn editor(
     text: SharedString,
     syntax: Syntax,

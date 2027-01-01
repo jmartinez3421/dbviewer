@@ -34,9 +34,18 @@ pub enum Level {
     Schema,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    Sql,
+    /// El de su consola. Las demás reglas de [`Syntax`] no le afectan.
+    MongoDb,
+}
+
 /// Reglas para leer un script, separar sus sentencias y saber qué harían.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Syntax {
+    pub language: Language,
     /// `$$ … $$`, y textos `e'…'` con escapes.
     pub dollar_quotes: bool,
     /// Los comentarios `/* … */` pueden contener otros.
@@ -60,6 +69,7 @@ pub struct Syntax {
 
 impl Syntax {
     pub const POSTGRES: Self = Self {
+        language: Language::Sql,
         dollar_quotes: true,
         nested_comments: true,
         hash_comments: false,
@@ -71,7 +81,21 @@ impl Syntax {
         explain: "explain ",
     };
 
+    pub const MONGODB: Self = Self {
+        language: Language::MongoDb,
+        dollar_quotes: false,
+        nested_comments: false,
+        hash_comments: false,
+        backticks: false,
+        backslash_escapes: false,
+        compound_bodies: false,
+        delimiter_command: false,
+        ddl_commits: false,
+        explain: "explain ",
+    };
+
     pub const MYSQL: Self = Self {
+        language: Language::Sql,
         dollar_quotes: false,
         nested_comments: false,
         hash_comments: true,

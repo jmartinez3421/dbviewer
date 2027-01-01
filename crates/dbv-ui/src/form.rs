@@ -7,16 +7,17 @@ use dbv_core::{
     connector::{Secret, Stage, Target, TestReport, Tunnel, TunnelAuth},
     profile::{PasswordMode, Profile, SecretKind},
 };
+use dbv_driver_mongodb::uri;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, Window,
+    Styled as _, Subscription, Task, Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         radio::{Radio, RadioGroup},
     },
     div,
@@ -26,13 +27,15 @@ use gpui_kit::{
 
 use crate::style;
 
+const MONGODB: &str = "mongodb";
+
 struct Engine {
     id: &'static str,
     label: &'static str,
     port: u16,
 }
 
-const ENGINES: [Engine; 2] = [
+const ENGINES: [Engine; 3] = [
     Engine {
         id: "postgres",
         label: "PostgreSQL o Supabase",
@@ -42,6 +45,11 @@ const ENGINES: [Engine; 2] = [
         id: "mysql",
         label: "MySQL",
         port: 3306,
+    },
+    Engine {
+        id: MONGODB,
+        label: "MongoDB",
+        port: uri::PORT,
     },
 ];
 
@@ -83,6 +91,11 @@ pub struct ConnectionForm {
     database: Entity<InputState>,
     password: Entity<InputState>,
     authority: Entity<InputState>,
+    /// Base de datos en la que está el usuario. Solo en MongoDB.
+    auth_source: Entity<InputState>,
+    replica_set: Entity<InputState>,
+    /// Los servidores se buscan por DNS. Solo en MongoDB.
+    srv: bool,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -99,6 +112,7 @@ pub struct ConnectionForm {
     messages: Vec<Message>,
     /// Prueba o guardado en curso. Al descartarla se ignora su resultado.
     working: Option<Task<()>>,
+    _host: Subscription,
 }
 
 impl EventEmitter<FormEvent> for ConnectionForm {}
@@ -134,6 +148,9 @@ impl ConnectionForm {
             Some(TunnelAuth::Password) => (2, String::new()),
         };
         let ssh_port = tunnel.map_or(SSH_PORT, |tunnel| tunnel.port).to_string();
+        let host = SharedString::from(target.host.clone());
+        let host = cx.new(|cx| InputState::new(window, cx).default_value(host));
+        let pasted = Self::watch_uri(&host, window, cx);
         let mut input = |value: &str, masked: bool| {
             let value = SharedString::from(value.to_owned());
             cx.new(|cx| {
@@ -144,12 +161,15 @@ impl ConnectionForm {
         };
         Self {
             name: input(&profile.name, false),
-            host: input(&target.host, false),
+            host,
             port: input(&target.port.to_string(), false),
             user: input(&target.user, false),
             database: input(&target.database, false),
             password: input("", true),
             authority: input(&option("tls_ca"), false),
+            auth_source: input(&option("auth_source"), false),
+            replica_set: input(&option("replica_set"), false),
+            srv: option("srv") == "true",
             ssh_host: input(tunnel.map_or("", |tunnel| &tunnel.host), false),
             ssh_port: input(&ssh_port, false),
             ssh_user: input(tunnel.map_or("", |tunnel| &tunnel.user), false),
@@ -164,6 +184,7 @@ impl ConnectionForm {
             production: profile.production,
             messages: Vec::new(),
             working: None,
+            _host: pasted,
             connections,
             profile,
             is_new,
@@ -179,6 +200,66 @@ impl ConnectionForm {
         }
         self.engine = engine;
         cx.notify();
+    }
+
+    /// Reparte la cadena de conexión que se pegue en el servidor.
+    fn watch_uri(
+        host: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut before = host.read(cx).value().len();
+        cx.subscribe_in(host, window, move |form, host, event, window, cx| {
+            let length = host.read(cx).value().len();
+            // Al escribirla letra a letra hay que esperar a que esté entera.
+            let whole = match event {
+                InputEvent::Change => length > before + 1,
+                InputEvent::Blur => true,
+                _ => false,
+            };
+            before = length;
+            if whole && let Err(message) = form.read_uri(window, cx) {
+                form.fail(message, cx);
+            }
+        })
+    }
+
+    fn is_mongo(&self) -> bool {
+        ENGINES[self.engine].id == MONGODB
+    }
+
+    /// Cada servidor lleva su puerto, o lo dice el DNS.
+    fn has_port(&self, cx: &Context<Self>) -> bool {
+        !self.is_mongo() || !(self.srv || self.text(&self.host, cx).contains(','))
+    }
+
+    /// Si en el servidor hay una cadena de conexión, la reparte por los campos.
+    fn read_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let text = self.text(&self.host, cx);
+        if !uri::is_uri(&text) {
+            return Ok(());
+        }
+        let (target, password) = uri::parse(&text)?;
+        let option = |name: &str| target.options.get(name).cloned().unwrap_or_default();
+        self.engine = position(&ENGINES, |engine| engine.id == MONGODB);
+        self.tls = position(&TLS, |(id, _)| *id == option("tls"));
+        self.srv = option("srv") == "true";
+        let mut fill = |input: &Entity<InputState>, text: String| {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        };
+        fill(&self.port, target.port.to_string());
+        fill(&self.authority, option("tls_ca"));
+        fill(&self.auth_source, option("auth_source"));
+        fill(&self.replica_set, option("replica_set"));
+        fill(&self.host, target.host);
+        fill(&self.user, target.user);
+        fill(&self.database, target.database);
+        if let Some(password) = password {
+            fill(&self.password, password);
+        }
+        self.messages.clear();
+        cx.notify();
+        Ok(())
     }
 
     fn text(&self, input: &Entity<InputState>, cx: &Context<Self>) -> String {
@@ -206,8 +287,15 @@ impl ConnectionForm {
     /// Lo escrito, o el primer dato que falta.
     fn read(&self, cx: &Context<Self>) -> Result<(Profile, Passwords), String> {
         let host = self.required(&self.host, "Escribe la dirección del servidor.", cx)?;
-        let user = self.required(&self.user, "Escribe el usuario.", cx)?;
-        let port = self.port(&self.port, cx)?;
+        // En un MongoDB de pruebas es habitual que no haya usuarios.
+        let user = match self.is_mongo() {
+            true => self.text(&self.user, cx),
+            false => self.required(&self.user, "Escribe el usuario.", cx)?,
+        };
+        let port = match self.has_port(cx) {
+            true => self.port(&self.port, cx)?,
+            false => ENGINES[self.engine].port,
+        };
         let database = self.text(&self.database, cx);
         let tunnel = match self.tunnelled {
             true => Some(self.read_tunnel(cx)?),
@@ -229,6 +317,18 @@ impl ConnectionForm {
             path if path.is_empty() || self.tls != 0 => options.remove("tls_ca"),
             path => options.insert("tls_ca".into(), expand(&path).display().to_string()),
         };
+        let srv = if self.srv { "true" } else { "" };
+        let only_mongo = [
+            ("auth_source", self.text(&self.auth_source, cx)),
+            ("replica_set", self.text(&self.replica_set, cx)),
+            ("srv", srv.to_owned()),
+        ];
+        for (name, value) in only_mongo {
+            match value.is_empty() || !self.is_mongo() {
+                true => options.remove(name),
+                false => options.insert(name.into(), value),
+            };
+        }
         profile.target.host = host;
         profile.target.port = port;
         profile.target.user = user;
@@ -291,8 +391,9 @@ impl ConnectionForm {
         !self.is_new && same && self.profile.saved().contains(&kind)
     }
 
-    fn test(&mut self, cx: &mut Context<Self>) {
-        let (profile, passwords) = match self.read(cx) {
+    fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.read_uri(window, cx).and_then(|()| self.read(cx));
+        let (profile, passwords) = match read {
             Ok(read) => read,
             Err(message) => return self.fail(message, cx),
         };
@@ -312,8 +413,9 @@ impl ConnectionForm {
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let (profile, passwords) = match self.read(cx) {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.read_uri(window, cx).and_then(|()| self.read(cx));
+        let (profile, passwords) = match read {
             Ok(read) => read,
             Err(message) => return self.fail(message, cx),
         };
@@ -341,6 +443,30 @@ impl ConnectionForm {
     /// transacciones ni cancelación fiables.
     fn uses_transaction_pooler(&self, cx: &Context<Self>) -> bool {
         ENGINES[self.engine].id == "postgres" && self.text(&self.port, cx) == "6543"
+    }
+
+    /// Lo que solo tiene MongoDB.
+    fn render_mongo(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let source = "Base de datos del usuario (vacía: admin)";
+        let replica_set = "Conjunto de réplicas (opcional)";
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                row()
+                    .child(field("auth-source", source, &self.auth_source))
+                    .child(field("replica-set", replica_set, &self.replica_set)),
+            )
+            .child(
+                Checkbox::new("srv")
+                    .label("Buscar los servidores por DNS (mongodb+srv, como en Atlas)")
+                    .checked(self.srv)
+                    .on_change(cx.listener(|form, checked, _, cx| {
+                        form.srv = *checked;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_tunnel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -475,7 +601,11 @@ impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, danger, warning) = (theme.border, theme.danger, theme.warning);
-        let panel = theme.title_bar;
+        let (panel, muted) = (theme.title_bar, theme.muted_foreground);
+        let user = match self.is_mongo() {
+            true => "Usuario (opcional)",
+            false => "Usuario",
+        };
         let working = self.working.is_some();
         let title = if self.is_new {
             "Nueva conexión"
@@ -526,23 +656,31 @@ impl Render for ConnectionForm {
                             })),
                     )
                     .child(section("Conexión", cx))
-                    .child(
-                        row()
-                            .child(field("host", "Servidor", &self.host))
-                            .child(div().w(px(120.)).child(field("port", "Puerto", &self.port))),
-                    )
+                    .child(row().child(field("host", "Servidor", &self.host)).when(
+                        self.has_port(cx),
+                        |row| {
+                            let port = field("port", "Puerto", &self.port);
+                            row.child(div().w(px(120.)).child(port))
+                        },
+                    ))
+                    .when(self.is_mongo(), |form| {
+                        let hint = "También puedes pegar aquí una cadena mongodb:// o \
+                                    mongodb+srv:// y se rellena lo demás.";
+                        form.child(div().text_sm().text_color(muted).child(hint))
+                    })
                     .when(self.uses_transaction_pooler(cx), |form| {
                         form.child(div().text_sm().text_color(warning).child(
                             "El puerto 6543 de Supabase no conserva la sesión entre consultas. \
                              Usa el 5432 del mismo servidor.",
                         ))
                     })
-                    .child(
-                        row()
-                            .child(field("user", "Usuario", &self.user))
-                            .child(field("database", "Base de datos", &self.database)),
-                    )
+                    .child(row().child(field("user", user, &self.user)).child(field(
+                        "database",
+                        "Base de datos",
+                        &self.database,
+                    )))
                     .child(row().child(field("password", password, &self.password)))
+                    .when(self.is_mongo(), |form| form.child(self.render_mongo(cx)))
                     .child(
                         Checkbox::new("remember")
                             .label("Guardar las contraseñas en el llavero")
@@ -563,7 +701,12 @@ impl Render for ConnectionForm {
                             })),
                     )
                     .when(self.tls == 0, |form| {
-                        let label = "Archivo de la autoridad (opcional, hace falta en Supabase)";
+                        let label = match ENGINES[self.engine].id {
+                            "postgres" => {
+                                "Archivo de la autoridad (opcional, hace falta en Supabase)"
+                            }
+                            _ => "Archivo de la autoridad (opcional)",
+                        };
                         form.child(row().child(field("authority", label, &self.authority)))
                     })
                     .child(
@@ -588,59 +731,64 @@ impl Render for ConnectionForm {
                     ),
             );
         // Siempre a la vista, por largo que sea el formulario.
-        let footer =
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(border)
-                .bg(panel)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .w_full()
-                        .max_w(px(640.))
-                        .mx_auto()
-                        .px_6()
-                        .py_3()
-                        .children(self.messages.iter().enumerate().map(|(index, message)| {
-                            let (text, failed) = match message {
-                                Message::Info(text) => (text, false),
-                                Message::Error(text) => (text, true),
-                            };
-                            let text = SharedString::from(text.clone());
-                            div()
-                                .id(("message", index))
-                                .role(Role::Status)
-                                .test_support()
-                                .aria_label(text.clone())
-                                .text_sm()
-                                .when(failed, |message| message.text_color(danger))
-                                .child(text)
-                        }))
-                        .child(
-                            row()
-                                .child(
-                                    Button::new("save")
-                                        .primary()
-                                        .label("Guardar")
-                                        .disabled(working)
-                                        .on_click(cx.listener(|form, _, _, cx| form.save(cx))),
-                                )
-                                .child(
-                                    Button::new("test")
-                                        .label("Probar")
-                                        .disabled(working)
-                                        .on_click(cx.listener(|form, _, _, cx| form.test(cx))),
-                                )
-                                .child(Button::new("close").label("Cancelar").on_click(
+        let footer = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(border)
+            .bg(panel)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .max_w(px(640.))
+                    .mx_auto()
+                    .px_6()
+                    .py_3()
+                    .children(self.messages.iter().enumerate().map(|(index, message)| {
+                        let (text, failed) = match message {
+                            Message::Info(text) => (text, false),
+                            Message::Error(text) => (text, true),
+                        };
+                        let text = SharedString::from(text.clone());
+                        div()
+                            .id(("message", index))
+                            .role(Role::Status)
+                            .test_support()
+                            .aria_label(text.clone())
+                            .text_sm()
+                            .when(failed, |message| message.text_color(danger))
+                            .child(text)
+                    }))
+                    .child(
+                        row()
+                            .child(
+                                Button::new("save")
+                                    .primary()
+                                    .label("Guardar")
+                                    .disabled(working)
+                                    .on_click(
+                                        cx.listener(|form, _, window, cx| form.save(window, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("test")
+                                    .label("Probar")
+                                    .disabled(working)
+                                    .on_click(
+                                        cx.listener(|form, _, window, cx| form.test(window, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("close").label("Cancelar").on_click(
                                     cx.listener(|_, _, _, cx| cx.emit(FormEvent::Closed)),
-                                )),
-                        ),
-                );
+                                ),
+                            ),
+                    ),
+            );
         div()
             .size_full()
             .flex()
