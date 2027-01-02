@@ -114,6 +114,7 @@ Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si
 ### 0.5.0
 
 - Redis: explorar las claves en carpetas, ejecutar cualquier orden, editar, importar y exportar.
+- Redis Sentinel: la conexión va siempre al servidor principal, aunque cambie.
 - Importar de DBeaver las conexiones de PostgreSQL y MySQL, con sus contraseñas, túneles SSH y scripts.
 - Cada conexión lleva el logotipo de su tecnología y el color que elijas.
 - PostgreSQL: cada archivo SQL recuerda su base de datos, y se puede cifrar solo si el servidor lo admite.

@@ -22,7 +22,7 @@
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra servidores locales de cada tecnología |
 | `cargo test -p dbv-driver-mongodb -- --ignored` | Prueba el conector contra dos MongoDB locales, como los que arranca `.github/workflows/ci.yml` |
-| `cargo test -p dbv-driver-redis -- --ignored` | Lo mismo con dos Redis, uno actual y uno antiguo |
+| `cargo test -p dbv-driver-redis -- --ignored` | Lo mismo con dos Redis, uno actual y uno antiguo, y el grupo de Sentinel que arranca `crates/dbv-driver-redis/tests/sentinel.sh` |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |
 | `cargo run --release -p dbv-ui --example measure` | Mide la aplicación completa; tarda alrededor de un minuto |
 | `cargo run --release -p spike-grid` | Abre la prueba de la tabla con un millón de filas |

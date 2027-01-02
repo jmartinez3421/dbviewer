@@ -32,9 +32,14 @@ impl Route {
     }
 
     pub async fn connect(&self) -> io::Result<BoxStream> {
+        self.connect_to(&self.host, self.port).await
+    }
+
+    /// Conecta con otro servidor por el mismo camino.
+    pub async fn connect_to(&self, host: &str, port: u16) -> io::Result<BoxStream> {
         match &self.tunnel {
-            Some(tunnel) => tunnel.connect(&self.host, self.port).await,
-            None => Ok(Box::new(tcp::connect(&self.host, self.port).await?)),
+            Some(tunnel) => tunnel.connect(host, port).await,
+            None => Ok(Box::new(tcp::connect(host, port).await?)),
         }
     }
 

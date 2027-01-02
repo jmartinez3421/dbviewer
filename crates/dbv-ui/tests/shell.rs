@@ -198,6 +198,7 @@ fn a_mongodb_without_users_is_saved(cx: &mut TestAppContext) {
 fn a_redis_address_fills_the_form(cx: &mut TestAppContext) {
     let (mut f, stores) = open(cx);
     f.click("new");
+    let host = "claves.ejemplo.net";
     f.write("host", "rediss://:cl%40ve@claves.ejemplo.net:6390/3");
     f.click("save");
     f.wait("la lista", |f| f.exists(("profile", 0_usize)));
@@ -213,9 +214,25 @@ fn a_redis_address_fills_the_form(cx: &mut TestAppContext) {
     assert_eq!(secret.unwrap().unwrap().expose(), "cl@ve");
 
     f.click("new");
-    f.write("host", "redis://localhost");
+    f.write("host", "redis-sentinel://uno,dos:26380/0#grupo");
+    // Cada Sentinel puede llevar su puerto.
+    f.wait("los campos", |f| !f.exists("port"));
     f.click("save");
     f.wait("la lista", |f| f.exists(("profile", 1_usize)));
+    assert!(f.shows("uno,dos:26380, uno,dos:26380/0"));
+    let saved = stores.workspace.list().unwrap();
+    let group = saved.iter().find(|saved| saved.target.host != host);
+    let target = &group.unwrap().target;
+    assert_eq!(
+        (target.port, target.host.as_str()),
+        (26379, "uno,dos:26380")
+    );
+    assert_eq!(target.options["sentinel"], "grupo");
+
+    f.click("new");
+    f.write("host", "redis://localhost");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 2_usize)));
     let saved = stores.workspace.list().unwrap();
     let local = saved.iter().find(|saved| saved.target.host == "localhost");
     let target = &local.unwrap().target;
