@@ -14,6 +14,7 @@ pub mod files;
 pub mod history;
 pub mod import;
 mod journal;
+pub mod migrate;
 mod mongo;
 pub mod panes;
 pub mod redis;

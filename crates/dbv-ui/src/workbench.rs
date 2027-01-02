@@ -435,6 +435,7 @@ impl Workbench {
         let tab = &mut self.tabs[index];
         (tab.query, tab._edits, tab.database) = (query, edits, database);
         tab.unsaved = true;
+        self.remember_database(index, cx);
         // Lo que se estaba nombrando era de la anterior.
         self.naming = None;
         self.save(cx);
@@ -607,9 +608,23 @@ impl Workbench {
                 });
                 // También averigua si se ha seguido escribiendo.
                 tab.unsaved = true;
+                self.remember_database(index, cx);
                 self.save(cx);
                 self.focus_editor(window, cx);
             }
+        }
+    }
+
+    /// El archivo de una pestaña se volverá a abrir en la misma base de datos.
+    fn remember_database(&self, index: usize, cx: &mut Context<Self>) {
+        let (Some(files), Some(tab)) = (self.files(), self.tabs.get(index)) else {
+            return;
+        };
+        // Sin ella, desde cualquier sesión se llega a todas.
+        let own = self.source.database();
+        if let (Some(file), Some(own)) = (&tab.file, own) {
+            let name = tab.database.clone().unwrap_or(own);
+            self.report(files.set_database(&file.path, name), cx);
         }
     }
 
@@ -637,7 +652,7 @@ impl Workbench {
                         key: Drafts::new_key(),
                         title: file_title(&path).to_string(),
                         text: contents.text,
-                        database: bench.database(),
+                        database: contents.database.or_else(|| bench.database()),
                         file: Some(SavedFile {
                             path,
                             base: Some(contents.print),
@@ -646,6 +661,7 @@ impl Workbench {
                     };
                     bench.restore(tab, window, cx);
                     bench.tabs[bench.active].unsaved = true;
+                    bench.remember_database(bench.active, cx);
                     bench.save(cx);
                     bench.focus_editor(window, cx);
                 }

@@ -139,6 +139,8 @@ async fn open(
 pub(crate) struct Endpoint {
     route: Route,
     tls: Option<Tls>,
+    /// Si el servidor no cifra, se sigue sin cifrar.
+    optional: bool,
 }
 
 impl Endpoint {
@@ -146,7 +148,7 @@ impl Endpoint {
         let option = |name: &str| target.options.get(name).map(String::as_str);
         let verification = match (option("tls").unwrap_or("verify-full"), option("tls_ca")) {
             ("disable", _) => None,
-            ("require", _) => Some(Verification::None),
+            ("prefer" | "require", _) => Some(Verification::None),
             ("verify-full", Some(path)) => Some(Verification::Authorities(path.into())),
             ("verify-full", None) => Some(Verification::System),
             (other, _) => {
@@ -167,7 +169,12 @@ impl Endpoint {
         let route = Route::open(target, credentials)
             .await
             .map_err(|error| failed(Stage::Tunnel, error))?;
-        Ok(Self { route, tls })
+        let optional = option("tls") == Some("prefer");
+        Ok(Self {
+            route,
+            tls,
+            optional,
+        })
     }
 
     /// Conexión cifrada si procede, antes de cualquier mensaje de PostgreSQL.
@@ -184,23 +191,38 @@ impl Endpoint {
         let Some(tls) = &self.tls else {
             return Ok(stream);
         };
-        let encrypted = upgrade(stream, tls).await;
-        let encrypted = encrypted.map_err(|error| failed(Stage::Tls, error))?;
-        passed(Stage::Tls);
-        Ok(encrypted)
+        let upgraded = upgrade(stream, tls).await;
+        match upgraded.map_err(|error| failed(Stage::Tls, error))? {
+            Upgraded::Encrypted(stream) => {
+                passed(Stage::Tls);
+                Ok(stream)
+            }
+            Upgraded::Refused(stream) if self.optional => Ok(stream),
+            Upgraded::Refused(_) => {
+                let message = "El servidor no admite conexiones cifradas.";
+                Err(failed(Stage::Tls, io::Error::other(message)))
+            }
+        }
     }
 }
 
 /// Petición de cifrado: longitud 8 y código 80877103.
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 
-async fn upgrade(mut stream: BoxStream, tls: &Tls) -> io::Result<BoxStream> {
+enum Upgraded {
+    Encrypted(BoxStream),
+    /// El servidor no cifra. Se puede seguir con la misma conexión.
+    Refused(BoxStream),
+}
+
+async fn upgrade(mut stream: BoxStream, tls: &Tls) -> io::Result<Upgraded> {
     stream.write_all(&SSL_REQUEST).await?;
     // Se lee un solo byte: lo que venga detrás ya pertenece a TLS.
     match stream.read_u8().await? {
-        b'S' => tls.connect(stream).await,
+        b'S' => tls.connect(stream).await.map(Upgraded::Encrypted),
+        b'N' => Ok(Upgraded::Refused(stream)),
         _ => Err(io::Error::other(
-            "El servidor no admite conexiones cifradas.",
+            "El servidor no responde como un PostgreSQL.",
         )),
     }
 }
@@ -211,4 +233,42 @@ fn failed(stage: Stage, error: io::Error) -> (Stage, DbError) {
         stage,
         DbError::new(kind, error.to_string(), SessionState::Lost),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Lo que pasa con un servidor que no cifra.
+    async fn without_encryption(tls: &str) -> Result<Vec<Stage>, Stage> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, SSL_REQUEST);
+            stream.write_all(b"N").await.unwrap();
+        });
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port,
+            options: [("tls".into(), tls.into())].into(),
+            ..Target::default()
+        };
+        let endpoint = Endpoint::new(&target, &Credentials::default()).await;
+        let endpoint = endpoint.map_err(|(stage, _)| stage)?;
+        let mut stages = Vec::new();
+        let connected = endpoint.connect(&mut |stage| stages.push(stage)).await;
+        server.await.unwrap();
+        connected.map(|_| stages).map_err(|(stage, _)| stage)
+    }
+
+    #[tokio::test]
+    async fn only_prefer_goes_on_without_encryption() {
+        assert_eq!(without_encryption("prefer").await, Ok(vec![Stage::Network]));
+        assert_eq!(without_encryption("require").await, Err(Stage::Tls));
+    }
 }

@@ -13,6 +13,7 @@ use dbv_core::{
     },
     error::{DbError, ErrorKind},
     files::Disk,
+    migrate::OtherApp,
     profile::{
         PasswordMode, Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError,
     },
@@ -37,7 +38,8 @@ pub struct Connections {
     secrets: Arc<dyn SecretStore>,
     journal: Queue,
     store: Arc<dyn Journal>,
-    files: Option<(Queue, Arc<dyn Disk>)>,
+    pub(crate) files: Option<(Queue, Arc<dyn Disk>)>,
+    pub(crate) other_app: Option<Arc<dyn OtherApp>>,
     results: Arc<ResultStore>,
 }
 
@@ -210,6 +212,7 @@ impl Connections {
     ) -> Self {
         Self {
             files: None,
+            other_app: None,
             store: journal.clone(),
             journal: Queue::new(&runtime, journal),
             runtime,
@@ -225,6 +228,12 @@ impl Connections {
         // Con su propia cola: un disco lento no debe retrasar lo demás.
         let queue = Queue::new(&self.runtime, self.store.clone());
         self.files = Some((queue, disk));
+        self
+    }
+
+    /// Se podrá traer lo que haya en otra aplicación.
+    pub fn with_other_app(mut self, app: Arc<dyn OtherApp>) -> Self {
+        self.other_app = Some(app);
         self
     }
 
@@ -318,6 +327,7 @@ impl Connections {
                     Err(error) => Err(Some(error.0)),
                 }
             });
+            let files = this.files_of(&profile, connector.syntax().language);
             Ok(match credentials {
                 Err(reason) => Opened::NeedsPassword(reason),
                 Ok(credentials) => Opened::Ready(Box::new(Source {
@@ -335,11 +345,7 @@ impl Connections {
                         profile.id.clone(),
                         connector.syntax(),
                     ),
-                    files: this.files.as_ref().map(|(queue, disk)| {
-                        let (id, name) = (profile.id.clone(), profile.name.clone());
-                        let language = connector.syntax().language;
-                        Files::new(queue.clone(), disk.clone(), id, name, language)
-                    }),
+                    files,
                     drafts: Drafts::new(this.journal.clone(), profile.id, connector.syntax()),
                     panes: Panes::new(this.journal.clone()),
                     restored: Ok(Default::default()),
@@ -371,7 +377,14 @@ impl Connections {
         Box::pin(async move { drop(flushed.await) })
     }
 
-    fn connector(&self, engine: &str) -> Result<Arc<dyn Connector>, StorageError> {
+    /// Los archivos de una conexión, si la aplicación puede usar el disco.
+    pub(crate) fn files_of(&self, profile: &Profile, language: Language) -> Option<Files> {
+        let (queue, disk) = self.files.as_ref()?;
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        Some(Files::new(queue.clone(), disk.clone(), id, name, language))
+    }
+
+    pub(crate) fn connector(&self, engine: &str) -> Result<Arc<dyn Connector>, StorageError> {
         let found = self.connectors.iter().find(|c| c.id() == engine);
         found
             .cloned()
@@ -404,7 +417,7 @@ impl Connections {
         })
     }
 
-    fn blocking<T: Send + 'static>(
+    pub(crate) fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Self) -> T + Send + 'static,
     ) -> BoxFuture<'static, T> {
@@ -413,7 +426,7 @@ impl Connections {
         Box::pin(finished(task))
     }
 
-    fn spawn<T: Send + 'static>(
+    pub(crate) fn spawn<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
     ) -> BoxFuture<'static, T> {

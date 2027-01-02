@@ -118,7 +118,7 @@ async fn first_page(stream: &mut dyn ResultStream) {
 #[tokio::test]
 #[ignore = "necesita PostgreSQL"]
 async fn conformance_suite() {
-    for tls in ["disable", "require"] {
+    for tls in ["disable", "prefer", "require"] {
         conformance::run(&harness(target(tls))).await;
     }
 }

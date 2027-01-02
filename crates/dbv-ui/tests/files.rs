@@ -240,6 +240,30 @@ async fn a_change_made_elsewhere_is_never_overwritten() {
     assert_eq!(disk.read("ventas/a.sql"), "tres");
 }
 
+#[tokio::test]
+async fn each_file_remembers_its_database() {
+    let disk = Disk::new();
+    let files = disk.files(profile("1", "ventas")).await;
+    let (_, path) = files.create("", "a", "uno").await.unwrap();
+    assert_eq!(files.read(&path).await.unwrap().database, None);
+    files.set_database(&path, "tienda".into()).await.unwrap();
+    // Una que está en otra parte no se recuerda.
+    let outside = disk.path("otra.sql");
+    files.set_database(&outside, "x".into()).await.unwrap();
+
+    files.create_folder("", "zona").await.unwrap();
+    let moved = files.relocate("a.sql", "zona", Place::Any).await;
+    let (_, (_, path)) = moved.unwrap();
+    let (_, (_, folder)) = files.rename("zona", true, "área").await.unwrap();
+    let path = folder.join(path.file_name().unwrap());
+    let read = files.read(&path).await.unwrap();
+    assert_eq!(read.database.as_deref(), Some("tienda"));
+
+    files.discard("área").await.unwrap();
+    disk.write("ventas/área/a.sql", "otro");
+    assert_eq!(files.read(&path).await.unwrap().database, None);
+}
+
 /// La conexión «ventas» abierta, con el panel de archivos a la vista.
 fn open<'a>(cx: &'a mut TestAppContext, disk: &Disk) -> Fixture<'a> {
     disk.workspace.save(&profile("1", "ventas")).unwrap();
