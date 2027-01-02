@@ -11,6 +11,7 @@ pub mod export;
 pub mod favorites;
 pub mod files;
 pub mod history;
+pub mod migrate;
 pub mod page;
 pub mod panes;
 pub mod profile;

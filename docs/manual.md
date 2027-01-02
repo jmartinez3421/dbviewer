@@ -16,6 +16,17 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 - macOS puede pedir la contraseña del Mac la primera vez que una versión nueva lee cada contraseña guardada en el llavero. Con «Permitir siempre» no vuelve a pedirla hasta la siguiente versión.
 - También puede pedir permiso para acceder a la red local si el servidor está en ella.
 
+## Traer lo que hay en DBeaver
+
+«Importar de DBeaver», encima de la lista de conexiones, busca sus datos en este Mac y enseña lo que hay para elegir qué se importa. DBeaver no cambia, y se puede repetir: las conexiones que ya tienes salen sin marcar.
+
+- **Conexiones** de PostgreSQL, MySQL y MariaDB, con su usuario, el cifrado, el túnel SSH, el color y la marca de producción. Las de otros motores se nombran, pero no se importan.
+- **Contraseñas**: las que DBeaver tenía guardadas pasan al llavero de macOS. Las demás se piden al abrir la conexión. Si el proyecto de DBeaver tiene su propia contraseña, no se pueden leer.
+- **Scripts**: quedan en «Archivos», dentro de su conexión y con sus carpetas. En PostgreSQL, cada uno se abre en la base de datos en la que se usaba. Los que no son de ninguna conexión importada se guardan en `~/Ferroquery/Scripts de DBeaver`. Si ya hay otro archivo con ese nombre, no se sustituye: el nuevo lleva un número.
+- **Lo que hay que revisar** se dice junto a cada conexión: certificados de cliente, proxys y varios saltos de SSH, que Ferroquery no admite.
+- No se importan el historial de consultas, los marcadores, los diagramas ni las carpetas en las que DBeaver agrupa las conexiones.
+- Si no encuentra los datos, «Buscar en otra carpeta» admite la carpeta `DBeaverData`, un espacio de trabajo o un proyecto.
+
 ## Distinguir las conexiones
 
 Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL, verde en MongoDB y rojo en Redis.
@@ -54,6 +65,7 @@ El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la
 - Un clic abre el archivo en una pestaña, sin ejecutarlo. `cmd-S` lo guarda; en una pestaña que no es de un archivo, pregunta el nombre para crear uno. Un punto en la pestaña indica cambios sin guardar. Al salir de la aplicación no se pierden, y al cerrar la pestaña se pregunta.
 - Si otro programa cambia un archivo abierto, se vuelve a leer. Si además tenía cambios sin guardar, se pregunta con cuál quedarse: nunca se sustituye sin avisar.
 - Solo se ven los `.sql`, los `.js` y `.mongodb` en MongoDB o los `.redis` en Redis, y las carpetas. Lo que empieza por un punto no se enseña. El editor abre archivos de hasta 10 MB en UTF-8.
+- En PostgreSQL, un archivo se vuelve a abrir en la base de datos en la que se usó por última vez.
 - Los archivos se guardan tal como los escribes, también con las contraseñas que contengan. Al borrar una conexión, su carpeta se queda en el disco.
 
 ## Editar filas

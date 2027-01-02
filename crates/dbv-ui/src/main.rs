@@ -22,7 +22,8 @@ use dbv_driver_postgres::PostgresConnector;
 use dbv_driver_redis::RedisConnector;
 use dbv_sql as _;
 use dbv_storage::{
-    files::LocalDisk, secrets::SystemSecrets, spill::EncryptedSpills, workspace::Workspace,
+    dbeaver::DBeaver, files::LocalDisk, secrets::SystemSecrets, spill::EncryptedSpills,
+    workspace::Workspace,
 };
 use dbv_transport as _;
 use dbv_ui::{
@@ -84,7 +85,8 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
         Arc::new(SystemSecrets::new()),
         workspace,
         results,
-    );
+    )
+    .with_other_app(Arc::new(DBeaver));
     // En la carpeta personal y no en Documentos, para la que macOS pide permiso cada
     // vez que cambia una aplicación sin firma.
     let connections = match UserDirs::new() {

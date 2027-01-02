@@ -14,6 +14,7 @@ use dbv_core::{
     capabilities::Language,
     connector::BoxFuture,
     files::{Disk, DiskError, Entry, FolderState, Stamp},
+    migrate::Script,
     profile::{ProfileId, StorageError},
     tabs::Journal,
 };
@@ -58,6 +59,8 @@ pub struct Contents {
     pub text: String,
     pub print: u64,
     pub stamp: Stamp,
+    /// En la que se usó por última vez, si se sabe.
+    pub database: Option<String>,
 }
 
 /// Cómo está un archivo desde la última vez que se miró.
@@ -272,14 +275,59 @@ impl Files {
             }
             folder.state.open.retain(|open| !is_within(open, &path));
             folder.state.order.retain(|key, _| !is_within(key, &path));
+            let databases = &mut folder.state.databases;
+            databases.retain(|known, _| !is_within(known, &path));
             Ok(gone)
         })
     }
 
     pub fn read(&self, path: &Path) -> Reply<Contents> {
-        let (disk, path) = (self.disk.clone(), path.to_owned());
-        self.queue
-            .ask(move |_| contents(&*disk, &path).map_err(|error| explain(error, &label(&path))))
+        let (this, path) = (self.clone(), path.to_owned());
+        self.queue.ask(move |store| {
+            let read = contents(&*this.disk, &path);
+            let mut contents = read.map_err(|error| explain(error, &label(&path)))?;
+            let mut state = store.folder(&this.profile)?;
+            let known = state.relative(&path);
+            contents.database = known.and_then(|path| state.databases.remove(&path));
+            Ok(contents)
+        })
+    }
+
+    /// Recuerda en qué base de datos se usa un archivo, si está en la carpeta.
+    pub fn set_database(&self, path: &Path, name: String) -> Reply<()> {
+        let (profile, path) = (self.profile.clone(), path.to_owned());
+        self.queue.ask(move |store| {
+            let mut state = store.folder(&profile)?;
+            let Some(path) = state.relative(&path) else {
+                return Ok(());
+            };
+            if state.databases.insert(path, name.clone()).as_ref() == Some(&name) {
+                return Ok(());
+            }
+            store.save_folder(&profile, &state)
+        })
+    }
+
+    /// Guarda consultas de otra aplicación, con sus carpetas. Devuelve cuántas y los
+    /// motivos de las que no se pudieron.
+    pub(crate) fn add_all(&self, scripts: Vec<Script>) -> Reply<(usize, Vec<String>)> {
+        let added = self.change(move |files, folder| {
+            let (mut count, mut failures) = (0, Vec::new());
+            for script in &scripts {
+                match add(&*files.disk, &folder.root, script) {
+                    Ok(path) => {
+                        count += 1;
+                        if let Some(database) = &script.database {
+                            let databases = &mut folder.state.databases;
+                            databases.insert(path, database.clone());
+                        }
+                    }
+                    Err(error) => failures.push(error.0),
+                }
+            }
+            Ok((count, failures))
+        });
+        Box::pin(async move { added.await.map(|(_, added)| added) })
     }
 
     /// Mira si un archivo ha cambiado. Solo lo lee si puede que sí.
@@ -436,9 +484,7 @@ struct Folder {
 
 impl Folder {
     fn at(&self, path: &str) -> PathBuf {
-        let mut full = self.root.clone();
-        full.extend(path.split('/').filter(|part| !part.is_empty()));
-        full
+        at(&self.root, path)
     }
 
     /// Abre una carpeta y las que la contienen.
@@ -459,6 +505,8 @@ impl Folder {
         state.open = mem::take(&mut state.open).into_iter().map(renew).collect();
         let order = mem::take(&mut state.order).into_iter();
         state.order = order.map(|(path, names)| (renew(path), names)).collect();
+        let databases = mem::take(&mut state.databases).into_iter();
+        state.databases = databases.map(|(path, name)| (renew(path), name)).collect();
     }
 }
 
@@ -483,7 +531,56 @@ fn contents(disk: &dyn Disk, path: &Path) -> Result<Contents, DiskError> {
         print: fingerprint(&text),
         text,
         stamp,
+        database: None,
     })
+}
+
+/// Crea un archivo con sus carpetas y devuelve su ruta desde `root`. Si ya hay otro
+/// distinto con ese nombre, le añade un número; si es el mismo, lo deja.
+fn add(disk: &dyn Disk, root: &Path, script: &Script) -> Result<String, StorageError> {
+    let parts = script.path.split('/').map(folder_name);
+    let path = parts.collect::<Vec<_>>().join("/");
+    let (stem, end) = match path.rfind('.') {
+        Some(dot) => path.split_at(dot),
+        None => (path.as_str(), ""),
+    };
+    let mut count = 1;
+    loop {
+        let path = match count {
+            1 => path.clone(),
+            _ => format!("{stem} {count}{end}"),
+        };
+        let full = at(root, &path);
+        match disk.create(&full, &script.text) {
+            Ok(_) => return Ok(path),
+            Err(DiskError::Taken) => {
+                let same = disk.read(&full).is_ok_and(|(text, _)| text == script.text);
+                if same {
+                    return Ok(path);
+                }
+            }
+            Err(error) => return Err(explain(error, &path)),
+        }
+        count += 1;
+    }
+}
+
+/// Guarda consultas en una carpeta que no es de ninguna conexión.
+pub(crate) fn save_loose(disk: &dyn Disk, root: &Path, scripts: &[Script]) -> (usize, Vec<String>) {
+    let (mut count, mut failures) = (0, Vec::new());
+    for script in scripts {
+        match add(disk, root, script) {
+            Ok(_) => count += 1,
+            Err(error) => failures.push(error.0),
+        }
+    }
+    (count, failures)
+}
+
+fn at(root: &Path, path: &str) -> PathBuf {
+    let mut full = root.to_owned();
+    full.extend(path.split('/').filter(|part| !part.is_empty()));
+    full
 }
 
 fn join(parent: &str, name: &str) -> String {
