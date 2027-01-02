@@ -185,12 +185,28 @@ pub trait ChangeSql: Changer {
     fn overriding(&self) -> &'static str {
         ""
     }
+
+    /// Sentencias que van antes y después de un `insert` para lo mismo que
+    /// [`ChangeSql::overriding`], si el motor lo pide así. `path` ya está escrita.
+    fn around_numbered(&self, _path: &str) -> Option<[String; 2]> {
+        None
+    }
+
+    fn boolean(&self, value: bool) -> String {
+        value.to_string()
+    }
+
+    /// Una fecha o una hora escrita como la enseña el motor. Lo demás va como está.
+    fn temporal(&self, text: &str) -> String {
+        self.text(text)
+    }
 }
 
 /// Filas que se añaden a una tabla, varias en cada sentencia.
 #[derive(Clone)]
 pub struct Insert {
     head: String,
+    tail: String,
 }
 
 impl Insert {
@@ -203,10 +219,16 @@ impl Insert {
     ) -> Self {
         let path: Vec<_> = path.iter().map(|name| sql.name(name)).collect();
         let columns: Vec<_> = columns.into_iter().map(|name| sql.name(name)).collect();
-        let overriding = if overriding { sql.overriding() } else { "" };
         let (path, columns) = (path.join("."), columns.join(", "));
+        let around = overriding.then(|| sql.around_numbered(&path)).flatten();
+        let (before, tail) = match around {
+            Some([before, after]) => (format!("{before};\n"), format!(";\n{after}")),
+            None => Default::default(),
+        };
+        let overriding = if overriding { sql.overriding() } else { "" };
         Self {
-            head: format!("insert into {path} ({columns}) {overriding}values\n"),
+            head: format!("{before}insert into {path} ({columns}) {overriding}values\n"),
+            tail,
         }
     }
 
@@ -216,8 +238,13 @@ impl Insert {
         &self.head
     }
 
+    /// Lo que va detrás de la última fila, sin separador al final.
+    pub fn tail(&self) -> &str {
+        &self.tail
+    }
+
     pub fn statement(&self, rows: &[String]) -> String {
-        format!("{}{}", self.head, rows.join(",\n"))
+        format!("{}{}{}", self.head, rows.join(",\n"), self.tail)
     }
 }
 
@@ -239,7 +266,7 @@ pub fn written(
     };
     match value {
         ValueRef::Null | ValueRef::Missing | ValueRef::Other(Value::Null) => "null".into(),
-        ValueRef::Bool(v) | ValueRef::Other(&Value::Bool(v)) => v.to_string(),
+        ValueRef::Bool(v) | ValueRef::Other(&Value::Bool(v)) => sql.boolean(v),
         ValueRef::Int(v) | ValueRef::Other(&Value::Int(v)) => v.to_string(),
         ValueRef::UInt(v) | ValueRef::Other(&Value::UInt(v)) => v.to_string(),
         ValueRef::Float(v) | ValueRef::Other(&Value::Float(v)) => float(v),
@@ -248,7 +275,8 @@ pub fn written(
         ValueRef::Other(other) => match other {
             Value::Decimal(v) => decimal(v),
             Value::Text(v) | Value::Json(v) => sql.text(v),
-            Value::Temporal { text, .. } | Value::Native { text, .. } => sql.text(text),
+            Value::Temporal { text, .. } => sql.temporal(text),
+            Value::Native { text, .. } => sql.text(text),
             Value::Bytes(bytes) => sql.bytes(bytes),
             other => sql.text(&nested(other)),
         },
@@ -293,6 +321,7 @@ pub fn literal(
                 column.name
             )),
         },
+        LogicalType::Temporal(_) => Ok(sql.temporal(text)),
         _ => Ok(sql.text(text)),
     }
 }

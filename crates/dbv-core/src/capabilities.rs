@@ -56,6 +56,9 @@ pub struct Syntax {
     pub hash_comments: bool,
     /// Nombres entre acentos graves.
     pub backticks: bool,
+    /// Nombres entre corchetes, `@variables`, tablas `#temporales` y lotes separados por `go`,
+    /// como en SQL Server. El punto y coma es opcional.
+    pub brackets: bool,
     /// La barra inversa escapa dentro de cualquier texto.
     pub backslash_escapes: bool,
     /// Los cuerpos `begin … end` se escriben sin comillas.
@@ -76,6 +79,7 @@ impl Syntax {
         nested_comments: true,
         hash_comments: false,
         backticks: false,
+        brackets: false,
         backslash_escapes: false,
         compound_bodies: false,
         delimiter_command: false,
@@ -89,6 +93,7 @@ impl Syntax {
         nested_comments: false,
         hash_comments: false,
         backticks: false,
+        brackets: false,
         backslash_escapes: false,
         compound_bodies: false,
         delimiter_command: false,
@@ -108,10 +113,26 @@ impl Syntax {
         nested_comments: false,
         hash_comments: true,
         backticks: true,
+        brackets: false,
         backslash_escapes: true,
         compound_bodies: true,
         delimiter_command: true,
         ddl_commits: true,
         explain: "explain format=tree ",
+    };
+
+    pub const SQLSERVER: Self = Self {
+        language: Language::Sql,
+        dollar_quotes: false,
+        nested_comments: true,
+        hash_comments: false,
+        backticks: false,
+        brackets: true,
+        backslash_escapes: false,
+        compound_bodies: true,
+        delimiter_command: false,
+        ddl_commits: false,
+        // No es de SQL Server: el conector la traduce a su orden para ver planes.
+        explain: "explain ",
     };
 }

@@ -1,0 +1,20 @@
+[package]
+name = "dbv-driver-sqlserver"
+description = "Conector de SQL Server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dbv-core.workspace = true
+dbv-transport.workspace = true
+mssql-tds.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+dbv-driver-mock.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

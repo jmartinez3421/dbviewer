@@ -306,13 +306,13 @@ impl Inserts {
     }
 
     /// Lo que va detrás de una fila, o de la última.
-    fn close(&mut self, last: bool) -> &'static str {
+    fn close(&mut self, last: bool) -> String {
         let full = self.rows >= INSERT_ROWS || self.bytes >= INSERT_BYTES;
         if self.rows == 0 || !(full || last) {
-            return "";
+            return String::new();
         }
         (self.rows, self.bytes) = (0, 0);
-        ";\n"
+        format!("{};\n", self.insert.tail())
     }
 }
 
