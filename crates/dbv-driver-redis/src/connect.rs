@@ -21,6 +21,7 @@ use crate::{
     keys::{full_name, is_folder},
     link::Link,
     resp::Reply,
+    sentinel::{self, Sentinels},
     session::RedisSession,
     uri,
 };
@@ -104,11 +105,14 @@ impl Connector for RedisConnector {
     }
 }
 
-type StageResult<T> = Result<T, (Stage, DbError)>;
+pub(crate) type StageResult<T> = Result<T, (Stage, DbError)>;
 
 /// Lo necesario para abrir otra conexión igual.
 pub(crate) struct Access {
-    route: Route,
+    route: Arc<Route>,
+    /// Dónde está el servidor, que con Sentinel no es lo que se escribió.
+    host: String,
+    port: u16,
     tls: Option<Tls>,
     user: String,
     password: Secret,
@@ -116,6 +120,44 @@ pub(crate) struct Access {
 }
 
 impl Access {
+    async fn connect(&self) -> io::Result<BoxStream> {
+        self.route.connect_to(&self.host, self.port).await
+    }
+
+    /// Cifra una conexión y se identifica en ella.
+    async fn enter(
+        &self,
+        stream: BoxStream,
+        passed: &mut (dyn FnMut(Stage) + Send),
+    ) -> StageResult<Link> {
+        passed(Stage::Network);
+        let stream = self.secure(stream).await.map_err(at(Stage::Tls))?;
+        if self.tls.is_some() {
+            passed(Stage::Tls);
+        }
+        let mut link = Link::new(stream);
+        self.identify(&mut link).await?;
+        passed(Stage::Authentication);
+        Ok(link)
+    }
+
+    async fn start(
+        self,
+        mut link: Link,
+        passed: &mut (dyn FnMut(Stage) + Send),
+    ) -> StageResult<RedisSession> {
+        self.select(&mut link).await?;
+        // Hace falta para cancelar. Un servidor viejo, o sin ese permiso, no lo dice.
+        let id = ask(&mut link, &["CLIENT", "ID"], Stage::Database).await?;
+        let id = match id {
+            Reply::Int(id) => Some(id),
+            _ => None,
+        };
+        passed(Stage::Database);
+        let database = self.database;
+        Ok(RedisSession::new(link, Arc::new(self), id, database))
+    }
+
     async fn secure(&self, stream: BoxStream) -> io::Result<BoxStream> {
         match &self.tls {
             Some(tls) => tls.connect(stream).await,
@@ -126,7 +168,7 @@ impl Access {
     /// Otra conexión, ya identificada.
     pub(crate) async fn dial(&self) -> Result<Link, DbError> {
         let lost = |error: io::Error| crate::error::lost(&error);
-        let stream = self.route.connect().await.map_err(lost)?;
+        let stream = self.connect().await.map_err(lost)?;
         let mut link = Link::new(self.secure(stream).await.map_err(lost)?);
         self.greet(&mut link).await.map_err(|(_, error)| error)?;
         Ok(link)
@@ -190,7 +232,7 @@ impl Access {
     }
 }
 
-async fn ask(link: &mut Link, words: &[&str], stage: Stage) -> StageResult<Reply> {
+pub(crate) async fn ask(link: &mut Link, words: &[&str], stage: Stage) -> StageResult<Reply> {
     link.send(words);
     let reply = link.reply().await;
     reply.map_err(|error| {
@@ -219,7 +261,7 @@ fn refusal(message: &str, secured: bool) -> String {
     }
 }
 
-fn option<'a>(target: &'a Target, name: &str) -> Option<&'a str> {
+pub(crate) fn option<'a>(target: &'a Target, name: &str) -> Option<&'a str> {
     let value = target.options.get(name).map(String::as_str);
     value.filter(|value| !value.is_empty())
 }
@@ -244,46 +286,76 @@ async fn open(
     credentials: &Credentials,
     passed: &mut (dyn FnMut(Stage) + Send),
 ) -> StageResult<RedisSession> {
-    let at = |stage| move |error: io::Error| failed(stage, &error.to_string());
     let verification = verification(target)?;
     let database = uri::number(&target.database).ok_or_else(|| {
         let message = "En Redis, las bases de datos son números: 0, 1, 2…";
         failed(Stage::Database, message)
     })?;
+    let servers = match sentinel::group(target) {
+        Some(_) => sentinel::servers(&target.host, target.port)
+            .map_err(|message| failed(Stage::Network, &message))?,
+        None => Vec::new(),
+    };
     let route = Route::open(target, credentials).await;
-    let route = route.map_err(at(Stage::Tunnel))?;
+    let route = Arc::new(route.map_err(at(Stage::Tunnel))?);
     if route.is_tunnelled() {
         passed(Stage::Tunnel);
     }
-    let stream = route.connect().await.map_err(at(Stage::Network))?;
-    passed(Stage::Network);
-    let tls = verification.map(|verification| Tls::new(&target.host, &verification));
-    let access = Access {
-        tls: tls.transpose().map_err(at(Stage::Tls))?,
-        route,
-        user: target.user.clone(),
-        password: credentials.password.clone(),
-        database,
+    let access = |(host, port): (String, u16)| {
+        let verification = verification.as_ref();
+        let tls = verification.map(|verification| Tls::new(&host, verification));
+        Ok(Access {
+            tls: tls.transpose().map_err(at(Stage::Tls))?,
+            route: route.clone(),
+            host,
+            port,
+            user: target.user.clone(),
+            password: credentials.password.clone(),
+            database,
+        })
     };
-    let stream = access.secure(stream).await.map_err(at(Stage::Tls))?;
-    if access.tls.is_some() {
-        passed(Stage::Tls);
+    let Some(group) = sentinel::group(target) else {
+        let access = access((target.host.clone(), target.port))?;
+        let stream = access.connect().await.map_err(at(Stage::Network))?;
+        let link = access.enter(stream, passed).await?;
+        return access.start(link, passed).await;
+    };
+    let sentinels = Sentinels {
+        route: &route,
+        group,
+        servers,
+        verification: verification.as_ref(),
+        target,
+        credentials,
+    };
+    let mut tries = 0;
+    loop {
+        let access = access(sentinels.primary().await?)?;
+        let stream = access.connect().await.map_err(|error| {
+            let message = format!(
+                "Los Sentinel dicen que el servidor principal es {}:{}, pero desde aquí no se \
+                 llega a él: {error}",
+                access.host, access.port
+            );
+            failed(Stage::Network, &message)
+        })?;
+        let mut stages = Vec::new();
+        let mut link = access
+            .enter(stream, &mut |stage| stages.push(stage))
+            .await?;
+        if sentinel::is_primary(&mut link).await? {
+            stages.into_iter().for_each(&mut *passed);
+            return access.start(link, passed).await;
+        }
+        sentinel::wait(&mut tries).await?;
     }
-    let mut link = Link::new(stream);
-    access.identify(&mut link).await?;
-    passed(Stage::Authentication);
-    access.select(&mut link).await?;
-    // Hace falta para cancelar. Un servidor viejo, o sin ese permiso, no lo dice.
-    let id = ask(&mut link, &["CLIENT", "ID"], Stage::Database).await?;
-    let id = match id {
-        Reply::Int(id) => Some(id),
-        _ => None,
-    };
-    passed(Stage::Database);
-    Ok(RedisSession::new(link, Arc::new(access), id, database))
 }
 
-fn failed(stage: Stage, message: &str) -> (Stage, DbError) {
+fn at(stage: Stage) -> impl FnOnce(io::Error) -> (Stage, DbError) {
+    move |error| failed(stage, &error.to_string())
+}
+
+pub(crate) fn failed(stage: Stage, message: &str) -> (Stage, DbError) {
     let error = DbError::new(ErrorKind::Connect(stage), message, SessionState::Lost);
     (stage, error)
 }

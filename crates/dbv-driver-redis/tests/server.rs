@@ -2,7 +2,7 @@
 //!
 //! Necesitan dos servidores en esta máquina: en el puerto 6379, un Redis 8 sin contraseña; en
 //! el 6380, un Redis 5 con la contraseña `clave`, que no conoce ni los usuarios ni la versión
-//! 3 del protocolo. Se ejecutan con `cargo test -p dbv-driver-redis -- --ignored`.
+//! 3 del protocolo. La de Sentinel necesita además lo que arranca `tests/sentinel.sh`. Se ejecutan con `cargo test -p dbv-driver-redis -- --ignored`.
 
 use std::{
     io::Write,
@@ -32,6 +32,7 @@ use rustls::{
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -622,4 +623,68 @@ async fn an_abandoned_wait_does_not_block_the_session() {
     let echo = one(&mut *session, "ECHO a");
     let echo = timeout(Duration::from_secs(5), echo).await.unwrap();
     assert_eq!(echo.rows, [[text("a")]]);
+}
+
+/// Conecta con el principal del grupo `group` y dice su puerto.
+async fn primary(servers: &str, group: &str, password: &str) -> Result<String, DbError> {
+    let mut target = target(26379, 0);
+    target.host = servers.into();
+    target.user = "default".into();
+    target.options.insert("sentinel".into(), group.into());
+    let credentials = self::password(password);
+    let mut session = RedisConnector.open(&target, &credentials).await?;
+    // Solo el principal admite cambios.
+    one(&mut *session, "SET sentinel:prueba 1").await;
+    let rows = run(&mut *session, "CONFIG GET port").await;
+    Ok(format!("{rows:?}"))
+}
+
+#[tokio::test]
+#[ignore = "necesita Redis Sentinel"]
+async fn sentinels_lead_to_the_primary() {
+    let both = "127.0.0.1:1, 127.0.0.1";
+    let before = primary(both, "grupo", "clave").await.unwrap();
+    // Un Sentinel con la misma contraseña que los servidores.
+    let secured = primary("127.0.0.1:26380", "grupo", "clave").await.unwrap();
+    assert_eq!(secured, before);
+
+    for (servers, group, password, expected) in [
+        (
+            "127.0.0.1",
+            "otro",
+            "clave",
+            "no conoce ningún grupo «otro»",
+        ),
+        ("127.0.0.1:26380", "grupo", "", "pide una contraseña"),
+        (
+            "127.0.0.1:26380",
+            "grupo",
+            "mala",
+            "no acepta la contraseña",
+        ),
+        ("127.0.0.1:6379", "grupo", "", "no es un Sentinel"),
+        ("127.0.0.1:1", "grupo", "", "Sentinel 127.0.0.1:1:"),
+    ] {
+        let error = primary(servers, group, password).await.unwrap_err();
+        assert!(error.message.contains(expected), "{}", error.message);
+    }
+
+    let mut sentinel = TcpStream::connect("127.0.0.1:26379").await.unwrap();
+    sentinel
+        .write_all(b"SENTINEL FAILOVER grupo\r\n")
+        .await
+        .unwrap();
+    let mut answer = [0; 5];
+    sentinel.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"+OK\r\n");
+    let changed = async {
+        loop {
+            // Mientras cambia, puede no haber ninguno.
+            match primary(both, "grupo", "clave").await {
+                Ok(now) if now != before => break,
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    };
+    timeout(Duration::from_secs(60), changed).await.unwrap();
 }

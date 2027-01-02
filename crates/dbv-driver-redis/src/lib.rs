@@ -19,6 +19,7 @@
 //! | --- | --- |
 //! | `tls` | `verify-full` (por defecto), `require` (cifra sin comprobar el certificado) o `disable` |
 //! | `tls_ca` | Archivo PEM con las autoridades aceptadas; por defecto, las del sistema |
+//! | `sentinel` | Nombre del grupo de Redis Sentinel. El servidor son entonces sus Sentinel, separados por comas |
 
 mod browse;
 mod cancel;
@@ -29,6 +30,7 @@ mod keys;
 mod link;
 mod resp;
 mod rows;
+pub mod sentinel;
 mod session;
 mod stream;
 pub mod uri;

@@ -121,7 +121,11 @@ Se pueden cambiar los documentos de un `find()` sobre una colección, si pide lo
 - `KEYS` enseña cada clave con su tipo, los segundos que le quedan, su tamaño y su valor. Por dentro usa `SCAN`, así que no para el servidor.
 - `SUBSCRIBE`, `PSUBSCRIBE` y `MONITOR` enseñan lo que va llegando hasta que pulsas el botón de parar. En los servidores anteriores a Redis 6.2, parar `MONITOR` cierra la conexión de la pestaña.
 - Cada pestaña trabaja en una base de datos, que se cambia junto a «Modo manual»; por eso `SELECT` no se admite. El modo manual no está: para agrupar órdenes se escriben `MULTI` y `EXEC`.
-- No se puede conectar a través de Redis Sentinel. En Redis Cluster solo se llega a las claves del servidor indicado.
+- Con Redis Sentinel, marca «Buscar el servidor principal con Redis Sentinel», pon en «Servidor» los Sentinel separados por comas (`uno, dos:26380`; sin puerto, el 26379) y escribe el nombre del grupo. También se puede pegar una dirección `redis-sentinel://uno,dos/0#grupo`.
+  - Cada conexión pregunta cuál es el principal. Si cambia, las pestañas abiertas pierden la conexión y al volver a conectar van al nuevo.
+  - Si los Sentinel piden contraseña, tiene que ser la misma que la de Redis. El cifrado elegido vale para los dos.
+  - El principal tiene que ser accesible desde tu equipo, o desde el túnel SSH, en la dirección que dan los Sentinel.
+- En Redis Cluster solo se llega a las claves del servidor indicado.
 
 ### Editar claves
 

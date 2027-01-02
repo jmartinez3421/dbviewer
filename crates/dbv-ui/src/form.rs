@@ -8,7 +8,7 @@ use dbv_core::{
     profile::{Color, PasswordMode, Profile, SecretKind},
 };
 use dbv_driver_mongodb::uri;
-use dbv_driver_redis::uri as redis;
+use dbv_driver_redis::{sentinel, uri as redis};
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -110,6 +110,10 @@ pub struct ConnectionForm {
     replica_set: Entity<InputState>,
     /// Los servidores se buscan por DNS. Solo en MongoDB.
     srv: bool,
+    /// Los servidores son Sentinel, que dicen cuál es el principal. Solo en Redis.
+    sentinel: bool,
+    /// Nombre del grupo que vigilan esos Sentinel.
+    group: Entity<InputState>,
     /// El árbol enseña todas las bases de datos. Solo en PostgreSQL: los demás ya lo hacen.
     all_databases: bool,
     ssh_host: Entity<InputState>,
@@ -189,6 +193,8 @@ impl ConnectionForm {
             auth_source: input(&option("auth_source"), false),
             replica_set: input(&option("replica_set"), false),
             srv: option("srv") == "true",
+            sentinel: !option(sentinel::GROUP).is_empty(),
+            group: input(&option(sentinel::GROUP), false),
             all_databases: target.shows_all_databases(),
             ssh_host: input(tunnel.map_or("", |tunnel| &tunnel.host), false),
             ssh_port: input(&ssh_port, false),
@@ -213,17 +219,10 @@ impl ConnectionForm {
     }
 
     fn choose_engine(&mut self, engine: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // El puerto solo cambia si era el habitual del otro motor.
-        if self.text(&self.port, cx) == ENGINES[self.engine].port.to_string() {
-            let port = ENGINES[engine].port.to_string();
-            self.port
-                .update(cx, |input, cx| input.set_value(port, window, cx));
-        }
-        self.engine = engine;
+        self.change(|form| form.engine = engine, window, cx);
         if TLS[self.tls].0 == PREFER && !self.is_postgres() {
             self.tls = position(&TLS, |(id, _)| *id == "require");
         }
-        cx.notify();
     }
 
     /// Reparte la cadena de conexión que se pegue en el servidor.
@@ -262,7 +261,37 @@ impl ConnectionForm {
 
     /// Cada servidor lleva su puerto, o lo dice el DNS.
     fn has_port(&self, cx: &Context<Self>) -> bool {
-        !self.is_mongo() || !(self.srv || self.text(&self.host, cx).contains(','))
+        let several = self.text(&self.host, cx).contains(',');
+        !(self.is_mongo() && (self.srv || several) || self.has_sentinel() && several)
+    }
+
+    fn has_sentinel(&self) -> bool {
+        self.is_redis() && self.sentinel
+    }
+
+    /// El puerto habitual de lo elegido.
+    fn usual_port(&self) -> u16 {
+        match self.has_sentinel() {
+            true => sentinel::PORT,
+            false => ENGINES[self.engine].port,
+        }
+    }
+
+    /// Cambia lo que decide el puerto habitual, y también el puerto si era ese.
+    fn change(
+        &mut self,
+        change: impl FnOnce(&mut Self),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let usual = self.text(&self.port, cx) == self.usual_port().to_string();
+        change(self);
+        if usual {
+            let port = self.usual_port().to_string();
+            self.port
+                .update(cx, |input, cx| input.set_value(port, window, cx));
+        }
+        cx.notify();
     }
 
     /// Si en el servidor hay una cadena de conexión, la reparte por los campos.
@@ -279,6 +308,7 @@ impl ConnectionForm {
         self.engine = position(&ENGINES, |known| known.id == engine);
         self.tls = position(&TLS, |(id, _)| *id == option("tls"));
         self.srv = option("srv") == "true";
+        self.sentinel = !option(sentinel::GROUP).is_empty();
         let mut fill = |input: &Entity<InputState>, text: String| {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         };
@@ -286,6 +316,7 @@ impl ConnectionForm {
         fill(&self.authority, option("tls_ca"));
         fill(&self.auth_source, option("auth_source"));
         fill(&self.replica_set, option("replica_set"));
+        fill(&self.group, option(sentinel::GROUP));
         fill(&self.host, target.host);
         fill(&self.user, target.user);
         fill(&self.database, target.database);
@@ -335,9 +366,13 @@ impl ConnectionForm {
         }
         let port = match self.has_port(cx) {
             true => self.port(&self.port, cx)?,
-            false => ENGINES[self.engine].port,
+            false => self.usual_port(),
         };
         let database = self.text(&self.database, cx);
+        let group = match self.has_sentinel() {
+            true => self.required(&self.group, "Escribe el nombre del grupo de Sentinel.", cx)?,
+            false => String::new(),
+        };
         let tunnel = match self.tunnelled {
             true => Some(self.read_tunnel(cx)?),
             false => None,
@@ -374,6 +409,10 @@ impl ConnectionForm {
                 false => options.insert(name.into(), value),
             };
         }
+        match group.is_empty() {
+            true => options.remove(sentinel::GROUP),
+            false => options.insert(sentinel::GROUP.into(), group),
+        };
         // En Redis las bases de datos no tienen nombre: viéndolas se sabe cuáles se usan.
         let all = self.all_databases && self.is_postgres() || self.is_redis();
         match all {
@@ -631,6 +670,29 @@ impl ConnectionForm {
             )
     }
 
+    /// Lo que solo tiene Redis.
+    fn render_redis(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let hint = "En «Servidor» van los Sentinel, separados por comas. Si piden contraseña, \
+                    tiene que ser la misma que la de Redis.";
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                Checkbox::new("sentinel")
+                    .label("Buscar el servidor principal con Redis Sentinel")
+                    .checked(self.sentinel)
+                    .on_change(cx.listener(|form, checked, window, cx| {
+                        form.change(|form| form.sentinel = *checked, window, cx);
+                    })),
+            )
+            .when(self.sentinel, |form| {
+                form.child(div().text_sm().text_color(muted).child(hint))
+                    .child(row().child(field("group", "Nombre del grupo", &self.group)))
+            })
+    }
+
     fn render_tunnel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
@@ -853,6 +915,7 @@ impl Render for ConnectionForm {
                     })
                     .child(row().child(field("password", password, &self.password)))
                     .when(self.is_mongo(), |form| form.child(self.render_mongo(cx)))
+                    .when(self.is_redis(), |form| form.child(self.render_redis(cx)))
                     .child(
                         Checkbox::new("remember")
                             .label("Guardar las contraseñas en el llavero")

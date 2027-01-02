@@ -58,6 +58,7 @@ jobs:
             sleep 1
           done
           exit 1
+      - run: crates/dbv-driver-redis/tests/sentinel.sh
       - run: cargo test -p dbv-driver-redis --locked -- --ignored
 
   # La aplicación completa, en la plataforma de destino.
