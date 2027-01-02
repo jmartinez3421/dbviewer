@@ -75,7 +75,7 @@ impl OtherApp for Other {
         Ok(Found {
             source: folder.to_owned(),
             connections: vec![ventas, connection("Sin clave", "b")],
-            unsupported: vec![("Nóminas".into(), "SQL Server".into())],
+            unsupported: vec![("Nóminas".into(), "Oracle".into())],
             loose: vec![script("sueldos.sql", "select 1", "rrhh")],
             problems: Vec::new(),
         })

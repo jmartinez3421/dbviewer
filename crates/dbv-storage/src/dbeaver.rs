@@ -140,6 +140,8 @@ fn read_project(project: &Path, found: &mut Found) {
                 "postgresql" => "postgres",
                 "mysql" => "mysql",
                 "redis" => "redis",
+                // Sybase comparte el conector de DBeaver, pero es otro motor.
+                "sqlserver" | "mssql" if !text(source, "driver").contains("sybase") => "sqlserver",
                 other => {
                     let name = text(source, "name");
                     found.unsupported.push((name, engine_name(other)));
@@ -297,13 +299,15 @@ impl Reader<'_> {
         let url = Address::read(&text(config, "url"));
         let (mut host, mut port) = (text(config, "host"), text(config, "port"));
         let mut database = text(config, "database");
-        if host.is_empty() {
+        let by_url = host.is_empty();
+        if by_url {
             // Se escribió la dirección en vez de los campos.
             (host, port, database) = (url.host, url.port, url.database);
         }
         let usual = match self.engine {
             "mysql" => 3306,
             "redis" => 6379,
+            "sqlserver" => 1433,
             _ => 5432,
         };
         let pick = |saved: String, plain: String, url: String| {
@@ -321,8 +325,16 @@ impl Reader<'_> {
                 user = "default".into();
             }
             self.check_servers(&host);
+        } else if self.is_sqlserver() && self.uses_other_login() {
+            self.warn(
+                "Entra con una cuenta de Windows o de Microsoft, y Ferroquery solo admite el \
+                 usuario y la contraseña de SQL Server.",
+            );
         } else if user.is_empty() {
             self.warn("No tiene usuario: edítala para escribirlo.");
+        }
+        if self.is_sqlserver() && host.contains('\\') && port.is_empty() {
+            self.warn("Usa una instancia con nombre: escribe su puerto al editarla.");
         }
         let mut target = Target {
             port: port.parse().unwrap_or(usual),
@@ -342,7 +354,9 @@ impl Reader<'_> {
             "provider-properties",
             "@dbeaver-show-non-default-db@",
         );
-        if self.is_redis() || self.engine == "postgres" && others == "true" {
+        // DBeaver siempre enseña todas las de SQL Server.
+        let all = self.is_redis() || self.is_sqlserver();
+        if all || self.engine == "postgres" && others == "true" {
             let option = Target::ALL_DATABASES.into();
             target.options.insert(option, "true".into());
         }
@@ -370,6 +384,40 @@ impl Reader<'_> {
 
     fn is_redis(&self) -> bool {
         self.engine == "redis"
+    }
+
+    fn is_sqlserver(&self) -> bool {
+        self.engine == "sqlserver"
+    }
+
+    fn uses_other_login(&self) -> bool {
+        let model = text(self.config, "auth-model");
+        let windows = value(self.config, "provider-properties", "windows_auth");
+        let integrated = self.option("integratedsecurity");
+        windows == "true"
+            || integrated.as_deref() == Some("true")
+            || !matches!(model.as_str(), "" | "native" | "sqlserver_database")
+    }
+
+    /// Una opción del conector de SQL Server, esté donde esté. `name` va en minúsculas.
+    fn option(&self, name: &str) -> Option<String> {
+        let handlers = self.handlers();
+        let secure = handlers.iter().filter(|(id, _)| id.ends_with("_ssl"));
+        let secure = secure.filter_map(|(_, handler)| object(handler, "properties"));
+        let groups = ["properties", "provider-properties"];
+        let groups = groups.iter().filter_map(|group| object(self.config, group));
+        // DBeaver también la llama `sslTrustServerCertificate`.
+        let mut all = groups.chain(secure).flat_map(|group| {
+            let same = |key: &String| key.to_lowercase().trim_start_matches("ssl") == name;
+            group
+                .keys()
+                .filter(move |key| same(key))
+                .map(|key| text_in(group, key))
+        });
+        let written = || Address::read(&text(self.config, "url")).option(name);
+        all.find(|value| !value.is_empty())
+            .or_else(written)
+            .map(|value| value.to_lowercase())
     }
 
     /// Redis puede estar repartido entre varios servidores. Cómo lo guarda DBeaver no está
@@ -445,7 +493,15 @@ impl Reader<'_> {
                 .credential(self.id, &format!("network/{id}"), "ssl.ca.cert.value")
                 .is_empty();
         let secure = self.is_redis() && Address::read(&text(self.config, "url")).secure;
-        let mode = if self.engine != "postgres" {
+        let mode = if self.is_sqlserver() {
+            let is = |name, expected| self.option(name).as_deref() == Some(expected);
+            // Sin decir nada, el conector de Microsoft cifra y comprueba el certificado.
+            match () {
+                () if is("encrypt", "false") || is("encrypt", "optional") => "disable",
+                () if is("trustservercertificate", "true") => "require",
+                () => "verify-full",
+            }
+        } else if self.engine != "postgres" {
             match (handler, property("ssl.verify.server").as_str()) {
                 (None, _) if secure => "verify-full",
                 (None, _) => "disable",
@@ -530,12 +586,20 @@ fn object<'a>(value: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {
 
 /// DBeaver escribe algunos números y casillas como texto.
 fn text(value: &Value, name: &str) -> String {
-    match value.get(name) {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Number(number)) => number.to_string(),
-        Some(Value::Bool(flag)) => flag.to_string(),
+    value.get(name).map_or_else(String::new, plain)
+}
+
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
         _ => String::new(),
     }
+}
+
+fn text_in(group: &Map<String, Value>, name: &str) -> String {
+    group.get(name).map_or_else(String::new, plain)
 }
 
 fn value(owner: &Value, group: &str, name: &str) -> String {
@@ -544,7 +608,8 @@ fn value(owner: &Value, group: &str, name: &str) -> String {
         .map_or_else(String::new, |group| text(group, name))
 }
 
-/// Lo que dice `jdbc:motor://usuario:contraseña@servidor:puerto/base?opciones`.
+/// Lo que dice `jdbc:motor://usuario:contraseña@servidor:puerto/base?opciones`. En SQL
+/// Server todo lo que no es el servidor va en las opciones: `;databaseName=ventas`.
 #[derive(Default)]
 struct Address {
     /// Cifrada: el motor es `rediss`.
@@ -554,12 +619,36 @@ struct Address {
     host: String,
     port: String,
     database: String,
+    /// Las que van detrás de un punto y coma, con el nombre en minúsculas.
+    options: Vec<(String, String)>,
 }
 
 impl Address {
+    fn option(&self, name: &str) -> Option<String> {
+        let mut options = self.options.iter();
+        options
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+
     fn read(url: &str) -> Self {
         let Some((scheme, rest)) = url.split_once("://") else {
             return Self::default();
+        };
+        let options: Vec<_> = rest
+            .split(';')
+            .skip(1)
+            .filter_map(|option| {
+                let (name, value) = option.split_once('=')?;
+                let value = value.trim().trim_start_matches('{').trim_end_matches('}');
+                Some((name.trim().to_lowercase(), value.to_owned()))
+            })
+            .collect();
+        let named = |names: &[&str]| {
+            let found = options
+                .iter()
+                .find(|(name, _)| names.contains(&name.as_str()));
+            found.map(|(_, value)| value.clone()).unwrap_or_default()
         };
         let rest = rest.split(['?', ';']).next().unwrap_or_default();
         let (server, database) = rest.split_once('/').unwrap_or((rest, ""));
@@ -573,11 +662,21 @@ impl Address {
         let decode = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
         Self {
             secure: scheme.ends_with("rediss"),
-            user: decode(user),
-            password: decode(password),
+            user: match user {
+                "" => named(&["user", "username"]),
+                user => decode(user),
+            },
+            password: match password {
+                "" => named(&["password"]),
+                password => decode(password),
+            },
             host: host.trim_matches(['[', ']']).into(),
             port: port.into(),
-            database: database.into(),
+            database: match database {
+                "" => named(&["databasename", "database"]),
+                database => database.into(),
+            },
+            options,
         }
     }
 }
@@ -592,7 +691,7 @@ fn redis_database(name: &str) -> String {
 
 fn engine_name(provider: &str) -> String {
     let name = match provider {
-        "sqlserver" | "mssql" => "SQL Server",
+        "sqlserver" | "mssql" => "Sybase",
         "sqlite" => "SQLite",
         "mongodb" => "MongoDB",
         "oracle" => "Oracle",
@@ -713,7 +812,7 @@ mod tests {
         };
         let sources = json!({"folders": {}, "connections": {
             "pg-1": source("postgresql", "Ventas"),
-            "ms-1": source("sqlserver", "Nóminas"),
+            "ms-1": source("oracle", "Nóminas"),
         }});
         let credentials = json!({"pg-1": {"#connection": {"user": "ana", "password": "clave"}}});
         let folder = Folder::new(&sources, &credentials);
@@ -753,7 +852,7 @@ mod tests {
         };
         assert_eq!(ventas.scripts, [script]);
         assert!(ventas.warnings.is_empty());
-        assert_eq!(found.unsupported, [("Nóminas".into(), "SQL Server".into())]);
+        assert_eq!(found.unsupported, [("Nóminas".into(), "Oracle".into())]);
         let loose: Vec<_> = found.loose.iter().map(|script| &*script.path).collect();
         assert_eq!(loose, ["sueldos.sql", "suelto.SQL"]);
         assert!(found.problems.len() == 1 && found.problems[0].contains("roto.sql"));
@@ -924,6 +1023,50 @@ mod tests {
         assert!(c.warnings[0].contains("Sentinel"));
         assert!(a.target.shows_all_databases());
         assert_eq!(a.scripts[0].database.as_deref(), Some("db5"));
+    }
+
+    #[test]
+    fn sql_server_connections_come_too() {
+        let option = |found: &FoundConnection, name: &str| found.target.options[name].clone();
+        let login = || json!({"#connection": {"user": "ana", "password": "clave"}});
+        let properties = json!({"trustServerCertificate": "true"});
+        let config = json!({"host": "h", "port": "1444", "database": "rrhh",
+                            "auth-model": "sqlserver_database", "properties": properties});
+        let found = one("sqlserver", config, login());
+        assert_eq!(
+            (found.engine.as_str(), found.target.port),
+            ("sqlserver", 1444)
+        );
+        assert_eq!(
+            (&*found.target.user, &*found.target.database),
+            ("ana", "rrhh")
+        );
+        assert_eq!(found.password.as_ref().unwrap().expose(), "clave");
+        assert_eq!(option(&found, "tls"), "require");
+        assert!(found.target.shows_all_databases() && found.warnings.is_empty());
+
+        let url = "jdbc:sqlserver://h:1450;databaseName={rrhh};user=eva;encrypt=false";
+        let found = one("mssql", json!({"url": url}), json!({}));
+        assert_eq!((&*found.target.host, found.target.port), ("h", 1450));
+        assert_eq!(
+            (&*found.target.user, &*found.target.database),
+            ("eva", "rrhh")
+        );
+        assert_eq!(option(&found, "tls"), "disable");
+
+        let config = json!({"host": "h\\SQLEXPRESS", "auth-model": "sqlserver_windows"});
+        let found = one("sqlserver", config, json!({}));
+        assert_eq!(option(&found, "tls"), "verify-full");
+        assert_eq!(found.target.port, 1433);
+        let about = |word: &str| found.warnings.iter().any(|warning| warning.contains(word));
+        assert!(about("Windows") && about("instancia"));
+
+        let handler = json!({"enabled": true, "properties": {"sslTrustServerCertificate": true}});
+        let config = json!({"host": "h", "handlers": {"sqlserver_ssl": handler}});
+        assert_eq!(
+            option(&one("sqlserver", config, json!({})), "tls"),
+            "require"
+        );
     }
 
     #[test]
