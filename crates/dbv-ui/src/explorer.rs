@@ -29,11 +29,11 @@ use gpui_kit::{
 
 use crate::style;
 
-const ROW_HEIGHT: f32 = 24.;
-const INDENT: f32 = 14.;
+pub(crate) const ROW_HEIGHT: f32 = 24.;
+pub(crate) const INDENT: f32 = 14.;
 
 /// Grupo de una fila, para enseñar sus botones al pasar el ratón.
-const ROW: &str = "node";
+pub(crate) const ROW: &str = "node";
 
 /// Lo que se pide desde el árbol.
 pub enum ExplorerEvent {
@@ -396,7 +396,7 @@ impl ExplorerView {
 
 /// Un botón que solo se ve con el ratón en su fila. Sigue estando: se puede pulsar y
 /// lo encuentra un lector de pantalla.
-fn hidden(button: Button) -> Button {
+pub(crate) fn hidden(button: Button) -> Button {
     button
         // Con un cero exacto no se dibuja y nada lo encuentra.
         .opacity(0.001)

@@ -10,7 +10,7 @@ Explora, consulta y edita PostgreSQL, MySQL y MongoDB desde la misma ventana.
 
 <a href="https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
-Versión 0.3.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
+Versión 0.4.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abrirla la primera vez](#instalar)
 
 <img src="docs/imagenes/principal.png" alt="Una consulta de Ferroquery en modo oscuro, con el árbol de tablas a la izquierda, el SQL arriba y las filas debajo">
 
@@ -75,6 +75,7 @@ Siete temas, claros y oscuros, que distinguen tablas, columnas, alias y funcione
 | **Todas las bases de datos** | Las del servidor en el mismo árbol, y cada pestaña en la que elijas |
 | **Filtro global** | Encuentra cualquier tabla de la conexión, aunque no hayas abierto su esquema |
 | **Importar y exportar** | CSV, JSON y SQL, también los archivos de `mysqldump`, `pg_dump --inserts` y `mongoexport` |
+| **Archivos SQL por conexión** | Carpetas y archivos `.sql` normales en tu Mac, que se ordenan arrastrando |
 | **Favoritos e historial** | Guarda las consultas que repites y recupera las que ejecutaste |
 | **Nada se pierde** | Las pestañas se guardan mientras escribes; una cerrada se recupera durante 7 días |
 | **Transacciones** | Modo manual por pestaña, con confirmar y deshacer |
@@ -91,6 +92,11 @@ El detalle de cada función está en el [manual](docs/manual.md).
 Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si quieres. Desde la 0.1.0, que aún no lo hacía, descarga la nueva y reemplaza la anterior. Tus conexiones, contraseñas y favoritos se conservan.
 
 ## Novedades
+
+### 0.4.0
+
+- Cada conexión tiene sus carpetas y archivos `.sql`, que se ordenan arrastrando.
+- `cmd-S` guarda el archivo abierto; para guardar en favoritos, ahora es `cmd-mayús-S`.
 
 ### 0.3.0
 

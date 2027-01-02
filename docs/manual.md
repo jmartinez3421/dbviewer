@@ -38,7 +38,19 @@ El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la
 
 - El editor distingue por colores tablas, columnas, alias y funciones, señala los errores y los nombres que no existen, y pone las comillas que necesitan los nombres con mayúsculas en lo que se escribe. Deshacer las quita. Los nombres se comprueban contra los objetos que ya ha leído la conexión.
 - `ctrl-espacio` pide sugerencias, también la unión completa detrás de `join`. `cmd-.` ofrece arreglos en el cursor, como cambiar un `*` por sus columnas.
-- `cmd-S` o el botón de la estrella guardan la consulta en los favoritos de esa conexión, con un nombre. Al abrir un favorito se abre una pestaña nueva, sin ejecutarla; si lo cambias, `cmd-S` propone el mismo nombre para sustituirlo.
+- `cmd-mayús-S` o el botón de la estrella guardan la consulta en los favoritos de esa conexión, con un nombre. Al abrir un favorito se abre una pestaña nueva, sin ejecutarla; si lo cambias, `cmd-mayús-S` propone el mismo nombre para sustituirlo.
+
+## Archivos de cada conexión
+
+«Archivos», encima del árbol, enseña los archivos de consultas de la conexión. Son archivos normales en una carpeta del Mac, así que también se pueden abrir con otro programa o llevar a git.
+
+- Cada conexión usa `~/Ferroquery/<nombre de la conexión>`, que se crea con el primer archivo. El botón «Usar otra carpeta» elige una que ya exista, como la de un proyecto; lo que hubiera en la anterior se queda donde estaba.
+- Los dos primeros botones crean un archivo o una carpeta, dentro de la última que hayas abierto. Al pasar el ratón por una fila salen los de renombrar y mover a la papelera.
+- Arrastrando una fila se cambia de orden o de carpeta: la raya dice dónde quedará, y una carpeta resaltada, que irá dentro. El orden solo lo recuerda Ferroquery, los archivos no cambian. Sin ordenar, van las carpetas primero y por nombre.
+- Un clic abre el archivo en una pestaña, sin ejecutarlo. `cmd-S` lo guarda; en una pestaña que no es de un archivo, pregunta el nombre para crear uno. Un punto en la pestaña indica cambios sin guardar. Al salir de la aplicación no se pierden, y al cerrar la pestaña se pregunta.
+- Si otro programa cambia un archivo abierto, se vuelve a leer. Si además tenía cambios sin guardar, se pregunta con cuál quedarse: nunca se sustituye sin avisar.
+- Solo se ven los `.sql`, o los `.js` y `.mongodb` en MongoDB, y las carpetas. Lo que empieza por un punto no se enseña. El editor abre archivos de hasta 10 MB en UTF-8.
+- Los archivos se guardan tal como los escribes, también con las contraseñas que contengan. Al borrar una conexión, su carpeta se queda en el disco.
 
 ## Editar filas
 

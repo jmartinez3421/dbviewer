@@ -42,7 +42,14 @@ impl Drafts {
     pub fn save(&self, mut tab: SavedTab) -> BoxFuture<'static, Result<(), StorageError>> {
         let (profile, syntax, at) = (self.profile.clone(), self.syntax, SystemTime::now());
         self.queue.ask(move |store| {
-            tab.text = without_secrets(tab.text, &syntax);
+            let clean = without_secrets(tab.text.clone(), &syntax);
+            // Con una sentencia menos, no debe sustituir al archivo sin preguntar.
+            if clean != tab.text
+                && let Some(file) = &mut tab.file
+            {
+                file.base = None;
+            }
+            tab.text = clean;
             store.save_tab(&profile, &tab, at)
         })
     }

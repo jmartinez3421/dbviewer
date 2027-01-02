@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -12,6 +13,7 @@ use std::{
 use dbv_core::{
     connector::Secret,
     favorites::{Favorite, FavoriteStore, Naming},
+    files::{FolderState, FolderStore},
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError},
@@ -102,6 +104,7 @@ pub struct MemoryJournal {
     panes: Mutex<HashMap<String, u32>>,
     settings: Mutex<HashMap<String, String>>,
     favorites: Mutex<Vec<(ProfileId, Favorite)>>,
+    folders: Mutex<HashMap<ProfileId, FolderState>>,
 }
 
 impl HistoryStore for MemoryJournal {
@@ -229,6 +232,23 @@ impl FavoriteStore for MemoryJournal {
     fn delete_favorite(&self, id: &ProfileId, name: &str) -> Result<(), StorageError> {
         lock(&self.favorites).retain(|(owner, old)| owner != id || old.name != name);
         Ok(())
+    }
+}
+
+impl FolderStore for MemoryJournal {
+    fn folder(&self, id: &ProfileId) -> Result<FolderState, StorageError> {
+        Ok(lock(&self.folders).get(id).cloned().unwrap_or_default())
+    }
+
+    fn save_folder(&self, id: &ProfileId, state: &FolderState) -> Result<(), StorageError> {
+        lock(&self.folders).insert(id.clone(), state.clone());
+        Ok(())
+    }
+
+    fn other_roots(&self, id: &ProfileId) -> Result<Vec<PathBuf>, StorageError> {
+        let folders = lock(&self.folders);
+        let others = folders.iter().filter(|(owner, _)| *owner != id);
+        Ok(others.filter_map(|(_, state)| state.root.clone()).collect())
     }
 }
 

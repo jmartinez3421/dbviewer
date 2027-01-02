@@ -1,9 +1,10 @@
 //! Pestañas abiertas de cada conexión, para recuperarlas después.
 
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
 
 use crate::{
     favorites::FavoriteStore,
+    files::FolderStore,
     history::HistoryStore,
     panes::PaneStore,
     profile::{ProfileId, StorageError},
@@ -18,6 +19,18 @@ pub struct SavedTab {
     pub text: String,
     /// `None` si es la de la conexión.
     pub database: Option<String>,
+    /// El archivo que se está editando en ella.
+    pub file: Option<SavedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    /// Huella de lo que había en el archivo cuando se leyó o se guardó. `None` si el
+    /// texto de la pestaña ya no sirve para sustituirlo sin preguntar.
+    pub base: Option<u64>,
+    /// La pestaña tiene cambios que no están en el archivo.
+    pub dirty: bool,
 }
 
 /// Como los demás almacenes, puede esperar al disco.
@@ -38,6 +51,12 @@ pub trait TabStore: Send + Sync {
 }
 
 /// Lo que se guarda mientras se trabaja con una conexión.
-pub trait Journal: HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore {}
+pub trait Journal:
+    HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore + FolderStore
+{
+}
 
-impl<T: HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore> Journal for T {}
+impl<T> Journal for T where
+    T: HistoryStore + TabStore + PaneStore + SettingStore + FavoriteStore + FolderStore
+{
+}

@@ -5,6 +5,7 @@ pub mod complete;
 pub mod connection;
 pub mod explorer;
 pub mod favorites;
+pub mod files;
 pub mod form;
 pub mod grid;
 pub mod highlight;

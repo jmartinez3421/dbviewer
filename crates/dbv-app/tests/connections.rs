@@ -403,6 +403,7 @@ async fn open_tabs_come_back_without_passwords() {
         title: "Consulta".into(),
         text: text.into(),
         database: None,
+        file: None,
     };
     // No hace falta esperar: lo que se abra después ya lo ve.
     drop(source.drafts().save(tab.clone()));
