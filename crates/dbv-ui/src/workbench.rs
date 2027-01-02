@@ -234,7 +234,7 @@ impl Workbench {
                 }
                 ExplorerEvent::RunFile => bench.choose_file(None, bench.database(), cx),
                 ExplorerEvent::Definition(path, definition) => {
-                    let name = path.last().map_or("", String::as_str);
+                    let name = bench.source.title(path);
                     bench.failure = None;
                     match definition {
                         Ok(text) => {
@@ -1118,10 +1118,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = path.last().map_or("Datos", String::as_str);
+        let title = self.source.title(path);
         let (database, inside) = self.source.locate(path);
         let text = self.source.preview(inside, kind);
-        self.add(title, &text, database, window, cx);
+        self.add(&title, &text, database, window, cx);
         self.tabs[self.active]
             .query
             .update(cx, |query, cx| query.run(cx));

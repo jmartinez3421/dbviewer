@@ -195,6 +195,35 @@ fn a_mongodb_without_users_is_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_redis_address_fills_the_form(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("host", "rediss://:cl%40ve@claves.ejemplo.net:6390/3");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    let saved = stores.workspace.list().unwrap();
+    let target = &saved[0].target;
+    assert_eq!(saved[0].engine, "redis");
+    assert_eq!((target.port, target.database.as_str()), (6390, "3"));
+    assert_eq!(target.options["tls"], "verify-full");
+    // Con contraseña y sin usuario, Redis entiende este.
+    assert_eq!(target.user, "default");
+    assert!(!format!("{saved:?}").contains("cl@ve"));
+    let secret = stores.secrets.get(&saved[0].id, SecretKind::Database);
+    assert_eq!(secret.unwrap().unwrap().expose(), "cl@ve");
+
+    f.click("new");
+    f.write("host", "redis://localhost");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 1_usize)));
+    let saved = stores.workspace.list().unwrap();
+    let local = saved.iter().find(|saved| saved.target.host == "localhost");
+    let target = &local.unwrap().target;
+    assert_eq!((target.port, target.user.as_str()), (6379, ""));
+    assert_eq!(target.options["tls"], "disable");
+}
+
+#[gpui_kit::test]
 fn dark_mode_is_chosen_without_opening_a_connection(cx: &mut TestAppContext) {
     let (mut f, _stores) = open(cx);
     let dark = |f: &mut Fixture<'_>| f.update(|_, cx| Theme::global(cx).is_dark());

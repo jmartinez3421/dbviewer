@@ -254,7 +254,7 @@ impl Row<'_> {
     }
 
     /// El valor nuevo de una columna, si cambia.
-    fn new(&self, column: usize) -> Result<Option<Option<Vec<u8>>>, String> {
+    fn written(&self, column: usize) -> Result<Option<Option<Vec<u8>>>, String> {
         let Some((_, value)) = self.after.iter().find(|(at, _)| *at == column) else {
             return Ok(None);
         };
@@ -264,7 +264,7 @@ impl Row<'_> {
 
     /// Como [`Self::new`], para lo que no puede faltar.
     fn needed(&self, column: usize) -> Result<Vec<u8>, String> {
-        let found = self.new(column)?.flatten();
+        let found = self.written(column)?.flatten();
         let name = &self.table.columns[column].name;
         found.ok_or_else(|| format!("Falta «{name}»."))
     }
@@ -355,7 +355,7 @@ fn insert(family: Family, key: &str, row: &Row<'_>) -> Result<String, String> {
         Family::List => return Ok(format!("RPUSH {key} {}", quoted(&row.needed(1)?))),
         Family::Stream => {
             let id = row
-                .new(0)?
+                .written(0)?
                 .flatten()
                 .map_or_else(|| "*".into(), |id| word(&id));
             let fields: Json = serde_json::from_slice(&row.needed(1)?)
@@ -392,11 +392,11 @@ fn update(family: Family, key: &str, row: &Row<'_>) -> Result<String, String> {
         }
         Family::Hash | Family::SortedSet | Family::Set => {
             let old = first()?;
-            let renamed = row.new(0)?.flatten().map(|name| quoted(&name));
+            let renamed = row.written(0)?.flatten().map(|name| quoted(&name));
             let other = match family {
                 Family::Set => None,
                 // Si solo cambia el nombre, el valor es el que había.
-                _ => match row.new(1)?.flatten() {
+                _ => match row.written(1)?.flatten() {
                     Some(value) => Some(value),
                     None => row.read(1).and_then(bytes),
                 },
@@ -516,7 +516,7 @@ fn delete_key(row: &Row<'_>) -> Result<String, String> {
 fn update_key(row: &Row<'_>) -> Result<String, String> {
     let (key, kind) = read_key(row)?;
     let mut order = Guarded::new();
-    let value = row.new(4)?.flatten();
+    let value = row.written(4)?.flatten();
     check_key(&mut order, &key, &kind, row.read(4));
     if let Some(value) = value {
         let value = quoted(&value);
@@ -526,12 +526,12 @@ fn update_key(row: &Row<'_>) -> Result<String, String> {
             _ => return Err("Abre la clave para cambiar lo que tiene dentro.".into()),
         });
     }
-    match row.new(2)? {
+    match row.written(2)? {
         None => {}
         Some(None) => order.act(format!("PERSIST {key}")),
         Some(Some(seconds)) => order.act(format!("EXPIRE {key} {}", word(&seconds))),
     }
-    if let Some(name) = row.new(0)?.flatten() {
+    if let Some(name) = row.written(0)?.flatten() {
         let name = key_word(&name);
         order.check(format!("EXISTS {name}"), "0");
         order.act(format!("RENAME {key} {name}"));
@@ -542,7 +542,7 @@ fn update_key(row: &Row<'_>) -> Result<String, String> {
 fn insert_key(row: &Row<'_>) -> Result<String, String> {
     let key = key_word(&row.needed(0)?);
     let value = row.needed(4)?;
-    let kind = row.new(1)?.flatten();
+    let kind = row.written(1)?.flatten();
     let kind = kind.map_or_else(
         || "string".into(),
         |kind| String::from_utf8_lossy(&kind).to_lowercase(),
@@ -613,7 +613,7 @@ fn insert_key(row: &Row<'_>) -> Result<String, String> {
             ));
         }
     }
-    if let Some(Some(seconds)) = row.new(2)? {
+    if let Some(Some(seconds)) = row.written(2)? {
         order.act(format!("EXPIRE {key} {}", word(&seconds)));
     }
     Ok(order.write())

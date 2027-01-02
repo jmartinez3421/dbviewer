@@ -120,11 +120,14 @@ fn inside(command: &Command, words: &[Token]) -> Option<Place> {
     })
 }
 
-/// La orden que se está escribiendo, para recordar cómo sigue.
-pub fn call(text: &str, cursor: usize) -> Option<&'static Command> {
+/// La orden que se está escribiendo y por qué argumento va, para recordar cómo sigue. De los que
+/// son opcionales, el primero.
+pub fn call(text: &str, cursor: usize) -> Option<(&'static Command, usize)> {
     let Before { tokens, .. } = before(text, cursor)?;
     let values: Vec<_> = order(&tokens).iter().map(|word| &word.value).collect();
-    find(&values)
+    let command = find(&values)?;
+    let written = values.len() - command.words();
+    Some((command, written.min(command.places().count())))
 }
 
 #[cfg(test)]
@@ -145,6 +148,16 @@ mod tests {
             (place, prefix),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_argument_being_written_is_known() {
+        let at = |text: &str| call(text, text.len()).map(|(command, at)| (command.name, at));
+        assert_eq!(at("hget "), Some(("HGET", 0)));
+        assert_eq!(at("hget a n"), Some(("HGET", 1)));
+        assert_eq!(at("config get x"), Some(("CONFIG GET", 0)));
+        assert_eq!(at("SET a 1 EX 2"), Some(("SET", 2)));
+        assert_eq!(at("nada "), None);
     }
 
     #[test]
@@ -182,7 +195,7 @@ mod tests {
 
     #[test]
     fn the_current_order_is_known() {
-        assert_eq!(call("GET a\nhset k ", 13).unwrap().name, "HSET");
+        assert_eq!(call("GET a\nhset k ", 13).unwrap().0.name, "HSET");
         assert!(call("hset", 4).is_none());
     }
 }

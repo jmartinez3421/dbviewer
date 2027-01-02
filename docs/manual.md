@@ -18,11 +18,11 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 
 ## Distinguir las conexiones
 
-Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL y verde en MongoDB.
+Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL, verde en MongoDB y rojo en Redis.
 
 ## Ver todas las bases de datos
 
-- En MySQL y MongoDB, el árbol siempre enseña todas las bases de datos a las que llega el usuario.
+- En MySQL, MongoDB y Redis, el árbol siempre enseña todas las bases de datos a las que llega el usuario.
 - En PostgreSQL, marca «Mostrar todas las bases de datos del servidor» al crear o editar la conexión. Sin marcar, se ve solo la indicada. Las plantillas, como `template1`, no aparecen, ni tampoco las que el usuario no puede abrir.
 - Cada pestaña trabaja en una base de datos: se ve, y se cambia, junto a «Modo manual». Al abrir una tabla, la pestaña queda en la suya. Una pestaña nueva se abre en la misma que la activa, y el botón que aparece al pasar por una base de datos del árbol abre una en ella.
 - Cambiar de base de datos es otra conexión: se pierden los resultados, las variables y las tablas temporales de la pestaña. Con una transacción abierta o cambios sin aplicar, antes hay que terminarlos.
@@ -53,7 +53,7 @@ El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la
 - Arrastrando una fila se cambia de orden o de carpeta: la raya dice dónde quedará, y una carpeta resaltada, que irá dentro. El orden solo lo recuerda Ferroquery, los archivos no cambian. Sin ordenar, van las carpetas primero y por nombre.
 - Un clic abre el archivo en una pestaña, sin ejecutarlo. `cmd-S` lo guarda; en una pestaña que no es de un archivo, pregunta el nombre para crear uno. Un punto en la pestaña indica cambios sin guardar. Al salir de la aplicación no se pierden, y al cerrar la pestaña se pregunta.
 - Si otro programa cambia un archivo abierto, se vuelve a leer. Si además tenía cambios sin guardar, se pregunta con cuál quedarse: nunca se sustituye sin avisar.
-- Solo se ven los `.sql`, o los `.js` y `.mongodb` en MongoDB, y las carpetas. Lo que empieza por un punto no se enseña. El editor abre archivos de hasta 10 MB en UTF-8.
+- Solo se ven los `.sql`, los `.js` y `.mongodb` en MongoDB o los `.redis` en Redis, y las carpetas. Lo que empieza por un punto no se enseña. El editor abre archivos de hasta 10 MB en UTF-8.
 - Los archivos se guardan tal como los escribes, también con las contraseñas que contengan. Al borrar una conexión, su carpeta se queda en el disco.
 
 ## Editar filas
@@ -100,6 +100,29 @@ Se pueden cambiar los documentos de un `find()` sobre una colección, si pide lo
 - En un JSON, los tipos que JSON no tiene se escriben como lo hacen `mongoexport` y Compass: `{"$oid": "…"}`, `{"$date": "…"}`. «Exportar JSON» los escribe igual, así que lo exportado se puede volver a importar.
 - En un CSV, el tipo de cada columna se averigua por sus valores y se puede cambiar. Los códigos como `08001` se quedan como textos. Una columna `direccion.calle` va dentro del documento `direccion`, y un valor vacío es un campo que el documento no tiene.
 - A los documentos sin `_id` se les pone uno. Si algo falla o cancelas, se quitan los que ya se hubieran añadido y se dice qué fila falló. Mientras tanto otros pueden verlos, y si se corta la conexión o cierras la aplicación a medias, se quedan.
+
+## Redis
+
+- Al crear la conexión se puede pegar en «Servidor» una dirección `redis://` o `rediss://`, y se rellena el resto. El usuario es opcional: si solo hay contraseña, se usa `default`.
+- El árbol agrupa las claves en carpetas por sus dos puntos: `usuario:1` está en `usuario:`. El icono dice de qué tipo es cada una. Se leen hasta 200.000 claves, sin bloquear el servidor; si hay más, el árbol avisa y conviene buscarlas con `KEYS usuario:*`.
+- El editor entiende las órdenes de Redis, una por línea, y sugiere órdenes, claves, campos y opciones. Las líneas que empiezan por `#` son comentarios.
+- `KEYS` enseña cada clave con su tipo, los segundos que le quedan, su tamaño y su valor. Por dentro usa `SCAN`, así que no para el servidor.
+- `SUBSCRIBE`, `PSUBSCRIBE` y `MONITOR` enseñan lo que va llegando hasta que pulsas el botón de parar. En los servidores anteriores a Redis 6.2, parar `MONITOR` cierra la conexión de la pestaña.
+- Cada pestaña trabaja en una base de datos, que se cambia junto a «Modo manual»; por eso `SELECT` no se admite. El modo manual no está: para agrupar órdenes se escriben `MULTI` y `EXEC`.
+- No se puede conectar a través de Redis Sentinel. En Redis Cluster solo se llega a las claves del servidor indicado.
+
+### Editar claves
+
+Se pueden cambiar en la tabla las filas de `KEYS` y el contenido de una clave, como el de `HGETALL usuario:1`. Funciona como en [las tablas](#editar-filas), con estas diferencias:
+
+- En `KEYS` se cambian el nombre, la caducidad y el valor, y se añaden claves nuevas escribiendo su tipo.
+- Cada cambio se escribe como `IF HGET usuario:1 nombre = "Ana" THEN HSET usuario:1 nombre "Eva"`. Esa forma es de Ferroquery: comprueba que el valor sigue siendo el que viste y lo cambia en una sola transacción. También la puedes usar en el editor.
+- Los cambios se aplican de uno en uno: si alguno falla, los anteriores se quedan. Después se dice cuántos se hicieron.
+
+### Importar claves
+
+- El botón de importar de una base de datos lee lo que se exporta de `KEYS`, en JSON o CSV, con los tipos y las caducidades. El de una clave añade a lo que ya contiene.
+- Una clave que ya existe no se cambia: la importación se para y dice en qué fila. Lo que se haya añadido antes se queda.
 
 ## Aspecto
 

@@ -144,11 +144,11 @@ impl Rows {
         }
         let (names, kind): (&[&str], _) = match name {
             "MGET" if sized(words.len() - 1) => {
-                let keys = words[1..].to_vec().into_iter();
+                let keys = Vec::from(&words[1..]).into_iter();
                 (&["clave", "valor"], Kind::Named(keys))
             }
             "HMGET" if words.len() > 2 && sized(words.len() - 2) => {
-                let fields = words[2..].to_vec().into_iter();
+                let fields = Vec::from(&words[2..]).into_iter();
                 (&["campo", "valor"], Kind::Named(fields))
             }
             "CONFIG GET" => (&["parámetro", "valor"], pairs(false)),
@@ -268,7 +268,18 @@ pub(crate) fn messages(pattern: bool) -> Vec<Column> {
 }
 
 pub(crate) fn orders() -> Vec<Column> {
-    plain(&["orden"])
+    plain(&["orden", "base de datos", "cliente", "momento"])
+}
+
+/// Una línea de `MONITOR`: `1700000000.123456 [0 127.0.0.1:5000] "GET" "a"`.
+pub(crate) fn order(line: &str) -> Vec<Value> {
+    let parts = line.split_once(" [").and_then(|(time, rest)| {
+        let (origin, order) = rest.split_once("] ")?;
+        let (database, client) = origin.split_once(' ')?;
+        Some([order, database, client, time])
+    });
+    let parts = parts.unwrap_or([line, "", "", ""]);
+    parts.map(|part| Value::Text(part.into())).into()
 }
 
 /// Cuántas cosas ha cambiado una orden, si su respuesta lo dice.
@@ -297,6 +308,14 @@ mod tests {
 
     fn bulk(text: &str) -> Reply {
         Reply::Bulk(text.into())
+    }
+
+    #[test]
+    fn a_monitored_order_is_split() {
+        let found = order(r#"1700000000.5 [3 127.0.0.1:50] "GET" "a] b""#);
+        let expected = [r#""GET" "a] b""#, "3", "127.0.0.1:50", "1700000000.5"];
+        assert_eq!(found, expected.map(|part| Value::Text(part.into())));
+        assert_eq!(order("otra cosa")[0], Value::Text("otra cosa".into()));
     }
 
     fn words(text: &str) -> Vec<Vec<u8>> {

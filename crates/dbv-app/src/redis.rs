@@ -62,7 +62,7 @@ impl Completer {
                     .collect()
             }
             Place::Key(family) => {
-                let pattern = call(text, cursor).is_some_and(|order| order.name == "KEYS");
+                let pattern = call(text, cursor).is_some_and(|(order, _)| order.name == "KEYS");
                 self.keys_like(&context, *family, pattern).await
             }
             Place::Field(key) => match self.find_key(&write::name(key)).await {

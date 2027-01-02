@@ -146,7 +146,7 @@ pub fn function(name: &str) -> Option<Function> {
 }
 
 pub fn call(text: &str, cursor: usize) -> Option<(Function, usize)> {
-    complete::call(text, cursor).map(|command| (signature(command), 0))
+    complete::call(text, cursor).map(|(command, at)| (signature(command), at))
 }
 
 #[cfg(test)]

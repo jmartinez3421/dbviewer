@@ -422,7 +422,7 @@ impl RedisSession {
             let row = match self.read(frame)? {
                 Reply::Error(message) => return Err(server(&message, self.state)),
                 Reply::Status(text) if name == "MONITOR" && text != "OK" => {
-                    Some(vec![Value::Text(text)])
+                    Some(rows::order(&text))
                 }
                 Reply::Status(_) => None,
                 message => {

@@ -22,7 +22,8 @@ pub enum Part {
 /// Las órdenes que hay en una línea. Cada una es dónde empiezan y acaban sus palabras.
 pub fn orders(tokens: &[Token]) -> Vec<std::ops::Range<usize>> {
     if !tokens.first().is_some_and(|token| token.is("IF")) {
-        return vec![0..tokens.len()];
+        let whole = 0..tokens.len();
+        return vec![whole];
     }
     let (mut found, mut start) = (Vec::new(), 1);
     let mut acting = false;

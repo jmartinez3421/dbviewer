@@ -1211,7 +1211,8 @@ impl QueryView {
             .flex_shrink_0()
             .gap_1()
             .children(buttons.into_iter().flatten())
-            .child(
+            // En Redis, las órdenes de una transacción no se hacen hasta el final.
+            .children((self.tab.syntax().language != Language::Redis).then(|| {
                 Button::new("manual")
                     .ghost()
                     .small()
@@ -1219,8 +1220,8 @@ impl QueryView {
                     .label("Modo manual")
                     .tooltip("Los cambios no se guardan hasta que los confirmes")
                     .selected(manual)
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_manual(cx))),
-            )
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_manual(cx)))
+            }))
     }
 
     /// Aviso de que lo pedido tiene una consecuencia que quizá no se espera.

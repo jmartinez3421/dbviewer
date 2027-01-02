@@ -6,6 +6,7 @@
 use std::{future::pending, panic::resume_unwind, sync::Arc, time::Duration};
 
 use dbv_core::{
+    capabilities::Language,
     connector::{
         BoxFuture, Connector, Credentials, DbResult, ObjectKind, Secret, Session, SessionState,
         Stage, Target, TestReport,
@@ -123,6 +124,15 @@ impl Source {
         match (self.database(), path.split_first()) {
             (Some(own), Some((name, rest))) => ((own != *name).then(|| name.clone()), rest),
             _ => (None, path),
+        }
+    }
+
+    /// Cómo se llama un objeto fuera del árbol. El nombre de una clave incluye sus carpetas.
+    pub fn title(&self, path: &[String]) -> String {
+        let (_, inside) = self.locate(path);
+        match self.connector.syntax().language {
+            Language::Redis if !inside.is_empty() => inside.concat(),
+            _ => path.last().cloned().unwrap_or_default(),
         }
     }
 

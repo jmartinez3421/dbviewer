@@ -563,7 +563,7 @@ async fn messages_arrive_until_cancelled() {
     for (port, listen, columns) in [
         (NEW, "SUBSCRIBE canal", 2),
         (NEW, "PSUBSCRIBE can*", 3),
-        (NEW, "MONITOR", 1),
+        (NEW, "MONITOR", 4),
         (OLD, "SUBSCRIBE canal", 2),
         (OLD, "PSUBSCRIBE can*", 3),
     ] {
@@ -587,6 +587,7 @@ async fn messages_arrive_until_cancelled() {
             let Ok(StreamEvent::Page(page)) = next().await else {
                 panic!("no llega el mensaje");
             };
+            // `MONITOR` enseña también las de las otras pruebas.
             if listen != "MONITOR" {
                 let last = Value::from(page.get(0, columns - 1).unwrap());
                 assert_eq!(last, text("hola"));
