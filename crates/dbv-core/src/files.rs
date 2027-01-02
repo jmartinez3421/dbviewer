@@ -23,6 +23,17 @@ pub struct FolderState {
     /// Nombres de cada carpeta que se ordenó a mano.
     pub order: BTreeMap<String, Vec<String>>,
     pub open: BTreeSet<String>,
+    /// Base de datos en la que se usó cada archivo por última vez.
+    pub databases: BTreeMap<String, String>,
+}
+
+impl FolderState {
+    /// La ruta de algo que está en la carpeta, desde la principal.
+    pub fn relative(&self, path: &Path) -> Option<String> {
+        let inside = path.strip_prefix(self.root.as_ref()?).ok()?;
+        let parts = inside.iter().map(|part| part.to_str());
+        Some(parts.collect::<Option<Vec<_>>>()?.join("/"))
+    }
 }
 
 /// Como los demás almacenes, puede esperar al disco.

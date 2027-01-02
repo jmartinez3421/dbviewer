@@ -24,6 +24,7 @@ use gpui_kit::{
 use crate::{
     form::{ConnectionForm, FormEvent, field},
     icons::LOGO,
+    migrate::{Finished, MigrateView},
     style::{self, Tone},
     themes,
     update::{RestartRequested, Updater},
@@ -34,6 +35,10 @@ enum Screen {
     List,
     Form {
         form: Entity<ConnectionForm>,
+        _events: Subscription,
+    },
+    Migrate {
+        view: Entity<MigrateView>,
         _events: Subscription,
     },
     Password {
@@ -159,6 +164,20 @@ impl Shell {
         self.working = None;
         self.screen = Screen::Form {
             form,
+            _events: events,
+        };
+        cx.notify();
+    }
+
+    fn migrate(&mut self, cx: &mut Context<Self>) {
+        let (connections, saved) = (self.connections.clone(), self.profiles.clone());
+        let view = cx.new(|cx| MigrateView::new(connections, saved, cx));
+        let events = cx.subscribe(&view, |shell, _, _: &Finished, cx| shell.reload(cx));
+        self.notice = None;
+        // Como en el formulario: la lista no debe taparlo al llegar.
+        self.working = None;
+        self.screen = Screen::Migrate {
+            view,
             _events: events,
         };
         cx.notify();
@@ -294,90 +313,100 @@ impl Shell {
             .size_full()
             .overflow_y_scroll()
             .child(
-                div()
-                    .w_full()
-                    .min_h_full()
-                    .max_w(px(820.))
-                    .mx_auto()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .mb_2()
-                            .child(style::heading("Conexiones"))
-                            .child(
-                                Button::new("new")
-                                    .primary()
-                                    .icon(IconName::Plus)
-                                    .label("Nueva conexión")
-                                    .on_click(cx.listener(|shell, _, window, cx| {
-                                        shell.edit(None, window, cx);
-                                    })),
-                            ),
-                    )
-                    .when(empty, |list| {
-                        let title = "Todavía no hay conexiones guardadas";
-                        let hint = "Crea una para explorar sus tablas y consultarlas.";
-                        let empty = style::empty(IconName::Database, title, hint, cx);
-                        list.child(div().flex_1().child(empty))
-                    })
-                    .children(self.profiles.iter().enumerate().map(|(index, profile)| {
-                        let target = &profile.target;
-                        let address = address(target);
-                        let address = match &target.tunnel {
-                            Some(tunnel) => format!("{address} por {}", tunnel.host),
-                            None => address,
-                        };
-                        let color = style::connection_color(&profile.engine, profile.color);
-                        let mark = profile.production;
-                        let mark = mark.then(|| production(("production", index), cx));
-                        let name = SharedString::from(profile.name.clone());
-                        let label = SharedString::from(format!("{name}, {address}"));
-                        div()
-                            .id(("profile", index))
-                            .role(Role::ListItem)
-                            .test_support()
-                            .aria_label(label)
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .py_2p5()
-                            .border_1()
-                            .border_color(border)
-                            .rounded(radius)
-                            .bg(panel)
-                            .hover(|row| row.border_color(accent))
-                            .child(style::engine(&profile.engine, color, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(name),
-                                            )
-                                            .children(mark),
-                                    )
-                                    .child(
-                                        div().truncate().text_sm().text_color(muted).child(address),
-                                    ),
-                            )
-                            .child(self.render_actions(index, profile, cx))
-                    })),
-            )
+            div()
+                .w_full()
+                .min_h_full()
+                .max_w(px(820.))
+                .mx_auto()
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .mb_2()
+                        .child(style::heading("Conexiones"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("migrate")
+                                        .icon(IconName::Download)
+                                        .label("Importar de DBeaver")
+                                        .on_click(cx.listener(|shell, _, _, cx| shell.migrate(cx))),
+                                )
+                                .child(
+                                    Button::new("new")
+                                        .primary()
+                                        .icon(IconName::Plus)
+                                        .label("Nueva conexión")
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.edit(None, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when(empty, |list| {
+                    let title = "Todavía no hay conexiones guardadas";
+                    let hint =
+                        "Crea una para explorar sus tablas y consultarlas, o trae las de DBeaver.";
+                    let empty = style::empty(IconName::Database, title, hint, cx);
+                    list.child(div().flex_1().child(empty))
+                })
+                .children(self.profiles.iter().enumerate().map(|(index, profile)| {
+                    let target = &profile.target;
+                    let address = address(target);
+                    let address = match &target.tunnel {
+                        Some(tunnel) => format!("{address} por {}", tunnel.host),
+                        None => address,
+                    };
+                    let color = style::connection_color(&profile.engine, profile.color);
+                    let mark = profile.production;
+                    let mark = mark.then(|| production(("production", index), cx));
+                    let name = SharedString::from(profile.name.clone());
+                    let label = SharedString::from(format!("{name}, {address}"));
+                    div()
+                        .id(("profile", index))
+                        .role(Role::ListItem)
+                        .test_support()
+                        .aria_label(label)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2p5()
+                        .border_1()
+                        .border_color(border)
+                        .rounded(radius)
+                        .bg(panel)
+                        .hover(|row| row.border_color(accent))
+                        .child(style::engine(&profile.engine, color, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(name),
+                                        )
+                                        .children(mark),
+                                )
+                                .child(div().truncate().text_sm().text_color(muted).child(address)),
+                        )
+                        .child(self.render_actions(index, profile, cx))
+                })),
+        )
     }
 
     fn render_actions(
@@ -445,7 +474,7 @@ impl Shell {
 }
 
 /// `usuario@servidor:puerto/base`, sin lo que no tenga.
-fn address(target: &Target) -> String {
+pub(crate) fn address(target: &Target) -> String {
     let mut address = match target.user.as_str() {
         "" => target.host.clone(),
         user => format!("{user}@{}", target.host),
@@ -466,6 +495,7 @@ impl Render for Shell {
         let content = match &self.screen {
             Screen::List => self.render_list(cx).into_any_element(),
             Screen::Form { form, .. } => form.clone().into_any_element(),
+            Screen::Migrate { view, .. } => view.clone().into_any_element(),
             Screen::Password {
                 profile,
                 password,

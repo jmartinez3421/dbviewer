@@ -63,11 +63,18 @@ const ENGINES: [Engine; 4] = [
 const SSH_PORT: u16 = 22;
 
 /// Valor de la opción `tls` de los conectores y su nombre.
-const TLS: [(&str, &str); 3] = [
+const TLS: [(&str, &str); 4] = [
     ("verify-full", "Cifrar y comprobar el certificado"),
     ("require", "Cifrar sin comprobar"),
     ("disable", "Sin cifrar"),
+    (
+        PREFER,
+        "Cifrar solo si el servidor lo admite, sin comprobar",
+    ),
 ];
+
+/// Solo lo entiende PostgreSQL. Va el último de la lista.
+const PREFER: &str = "prefer";
 
 /// Formas de entrar en el servidor SSH: identificador y nombre.
 const SSH_AUTH: [(&str, &str); 3] = [
@@ -213,6 +220,9 @@ impl ConnectionForm {
                 .update(cx, |input, cx| input.set_value(port, window, cx));
         }
         self.engine = engine;
+        if TLS[self.tls].0 == PREFER && !self.is_postgres() {
+            self.tls = position(&TLS, |(id, _)| *id == "require");
+        }
         cx.notify();
     }
 
@@ -855,7 +865,11 @@ impl Render for ConnectionForm {
                     .child(section("Seguridad", cx))
                     .child(
                         RadioGroup::vertical("tls")
-                            .children(TLS.iter().map(|(id, label)| Radio::new(*id).label(*label)))
+                            .children(
+                                TLS.iter()
+                                    .filter(|(id, _)| *id != PREFER || self.is_postgres())
+                                    .map(|(id, label)| Radio::new(*id).label(*label)),
+                            )
                             .selected_index(Some(self.tls))
                             .on_change(cx.listener(|form, index, _, cx| {
                                 form.tls = *index;

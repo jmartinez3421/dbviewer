@@ -13,6 +13,7 @@ pub mod history;
 pub mod icons;
 pub mod import;
 pub mod inspect;
+mod migrate;
 mod panes;
 mod preview;
 pub mod query;

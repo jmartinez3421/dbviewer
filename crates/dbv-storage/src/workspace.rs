@@ -947,6 +947,7 @@ mod tests {
             root: Some("/consultas/uno".into()),
             order: [("".into(), vec!["b.sql".into(), "a.sql".into()])].into(),
             open: ["informes".into()].into(),
+            databases: [("a.sql".into(), "ventas".into())].into(),
         };
         workspace.save_folder(&one, &state).unwrap();
         drop(workspace);

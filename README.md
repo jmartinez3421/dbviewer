@@ -67,6 +67,7 @@ Versión 0.4.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 
 <img src="docs/imagenes/conexiones.png" alt="Lista de conexiones guardadas, cada una con el logotipo de su tecnología, y una de ellas en rojo y marcada como producción">
 
+- **Trae lo que tienes en DBeaver**: conexiones, contraseñas, túneles SSH y scripts, eligiendo qué importar.
 - **Contraseñas en el llavero de macOS**, nunca en el archivo de conexiones.
 - **TLS y túneles SSH**, con agente, clave privada o contraseña.
 - **Un color para cada una**, el que elijas, también a la vista mientras trabajas en ella.
