@@ -1,7 +1,7 @@
 //! Exportar, importar y filtrar el árbol contra servidores reales.
 //!
 //! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
-//! MySQL en `127.0.0.1:3306`, los dos MongoDB de `127.0.0.1`, en los puertos 27017 y 27018, y
+//! MySQL en `127.0.0.1:3306`, SQL Server en `127.0.0.1:1433`, los dos MongoDB de `127.0.0.1`, en los puertos 27017 y 27018, y
 //! Redis en `127.0.0.1:6379`.
 //! Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
 
@@ -30,6 +30,7 @@ use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use dbv_driver_redis::RedisConnector;
+use dbv_driver_sqlserver::SqlServerConnector;
 use dbv_storage::{export::ExportFile, spill::EncryptedSpills};
 use tokio::{runtime::Handle, time::timeout};
 
@@ -102,6 +103,18 @@ async fn mysql(database: &str) -> Server {
         ..root
     };
     server(Arc::new(MySqlConnector), target, "root")
+}
+
+const SA: &str = "Clave_2027";
+
+/// Una base de datos vacía.
+async fn sqlserver(database: &str) -> Server {
+    let setup = sqlserver_tab("master");
+    setup
+        .run(&format!("drop database if exists {database}"))
+        .await;
+    setup.run(&format!("create database {database}")).await;
+    sqlserver_tab(database)
 }
 
 fn open(path: &Path) -> Open {
@@ -838,4 +851,191 @@ async fn postgres_shows_every_database() {
     assert!(definition.contains("dbv_ajena"), "{definition}");
     drop((explorer, other));
     s.run("drop database \"Dbv otra\" with (force)").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita SQL Server"]
+async fn sqlserver_rows_survive_every_format() {
+    let s = sqlserver("importar_tipos").await;
+    s.run("create schema importar").await;
+    s.run(
+        "create table importar.[Tipos [1]]] (id int identity primary key, doble as (id * 2), \
+         texto nvarchar(max), fijo varchar(20) not null, si bit, grande decimal(38, 10), \
+         real8 float, real4 real, bytes varbinary(20), cuando datetime2, sello datetimeoffset, \
+         viejo datetime, dia date, hora time, dinero money, uid uniqueidentifier, doc xml, \
+         [order] tinyint, version rowversion)",
+    )
+    .await;
+    s.run(
+        r#"insert into importar.[Tipos [1]]] (texto, fijo, si, grande, real8, real4, bytes, cuando,
+           sello, viejo, dia, hora, dinero, uid, doc, [order]) values
+           (N'a\b ''c''
+"d";ñ😀', '', 1, 1234567890123456789012345678.1234567891, 1e300, 0.1, 0x00ff5c27,
+            '2024-02-29 12:00:00.1234567', '2024-02-29 12:00:00.1234567 +05:30',
+            '2024-02-29 12:00:00.997', '0001-01-01', '23:59:59.9999999', -922337203685477.5808,
+            'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '<a b="1">x</a>', 255),
+           ('', 'NULL', 0, 0, 0, 0, 0x, null, null, null, null, null, null, null, null, null),
+           (null, 'x', null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null)"#,
+    )
+    .await;
+    // `version` cambia con cada escritura.
+    let columns = "id, doble, texto, fijo, si, grande, real8, real4, bytes, cuando, sello, viejo, \
+                   dia, hora, dinero, uid, doc, [order]";
+    let query = format!("select {columns} from importar.[Tipos [1]]] order by id");
+    let path = ["importar_tipos", "importar", "Tipos [1]"];
+    let before = s.content(&query).await;
+    for format in [Format::Csv, Format::Json, Format::Sql { table: "x".into() }] {
+        let file = s.export(&query, format.clone()).await;
+        s.run("delete from importar.[Tipos [1]]] where 1 = 1").await;
+        let end = match &format {
+            Format::Sql { .. } => {
+                let text = fs::read_to_string(&file).unwrap();
+                let table = "insert into [importar].[Tipos [1]]] (";
+                assert!(text.contains(table), "{text}");
+                s.script(&file).await
+            }
+            _ => s.import(&file, &path).await,
+        };
+        assert_eq!(end, End::Done, "{format:?}");
+        assert_eq!(s.content(&query).await, before, "{format:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita SQL Server"]
+async fn sqlserver_keeps_nothing_after_a_failure() {
+    let s = sqlserver("importar_fallo").await;
+    s.run("create table t (id int primary key, valor int)")
+        .await;
+    rejects(&s, &["importar_fallo", "dbo", "t"], "t", "duplicate key").await;
+    // Con lotes, y con varias sentencias en cada uno.
+    let file = s.directory.path().join("script.sql");
+    let text = "create table u (a int)\ngo\ncreate procedure p as\nselect 1; select 2;\nGO\n\
+                insert into u values (1)\ninsert into u values ('x')\ngo\n";
+    fs::write(&file, text).unwrap();
+    let End::Failed(message) = s.script(&file).await else {
+        panic!("se ejecutó");
+    };
+    assert!(message.starts_with("Línea "), "{message}");
+    let left = s.content("select object_id('u'), object_id('p')").await;
+    assert!(left.ends_with("\r\n,\r\n"), "{left}");
+    fs::write(&file, text.replace("'x'", "2")).unwrap();
+    assert_eq!(s.script(&file).await, End::Done);
+    let rows = s.content("select * from u").await;
+    assert!(rows.ends_with("\r\n1\r\n2\r\n"), "{rows}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita SQL Server"]
+async fn sqlserver_rows_are_edited() {
+    let s = sqlserver("dbv_cambios").await;
+    s.run("create table [Mi t] (id int primary key, nombre nvarchar(20), si bit)")
+        .await;
+    s.run("insert into [Mi t] values (1, 'Ana', 1), (2, 'Eva', 0)")
+        .await;
+    let query = "select * from [Mi t] with (nolock) order by id";
+    let change = |editable: &Editable, changes: &mut Changes, name: &str| {
+        let set = s.tab.snapshot().results[0].clone();
+        let window = set.view(0..1);
+        let original = editable.original(|column| match window.get(0, column)? {
+            Cell::Loaded(value) => Some(value.into()),
+            Cell::Pending => None,
+        });
+        changes.set(RowId::Read(0), 1, NewValue::Text(name.into()), original);
+    };
+    let done = edit(&s, query, None, |editable, changes| {
+        change(editable, changes, "Ñú");
+    })
+    .await;
+    let Phase::Finished(outcome) = done.phase else {
+        panic!("{:?}", done.phase);
+    };
+    assert!(
+        matches!(outcome, Outcome::Applied { changes: 1, .. }),
+        "{outcome:?}"
+    );
+    let found = s.content("select * from [Mi t] order by id").await;
+    assert!(found.contains("1,Ñú,"), "{found}");
+    let other = sqlserver_tab("dbv_cambios");
+    let meanwhile = "update [Mi t] set nombre = 'x' where id = 1";
+    let done = edit(&s, query, Some((&other, meanwhile)), |editable, changes| {
+        change(editable, changes, "Otro");
+    })
+    .await;
+    let conflict = Outcome::Conflict { statement: 0 };
+    assert_eq!(done.phase, Phase::Finished(conflict));
+}
+
+/// Lo que el servidor acepta no se señala, y lo que no existe sí.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita SQL Server"]
+async fn sqlserver_names_are_checked_and_suggested() {
+    let s = sqlserver("dbv_nombres").await;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dbv-sql/tests/valid");
+    let script = s.script(&folder.join("esquema-sqlserver.sql")).await;
+    assert_eq!(script, End::Done);
+    let other = sqlserver("dbv_vecina").await;
+    other.run("create table dbo.dbv_escondida (id int)").await;
+
+    let connector: Arc<dyn Connector> = Arc::new(SqlServerConnector);
+    let mut place = target("127.0.0.1", 1433, "sa", "dbv_nombres", "require");
+    let secret = Credentials {
+        password: Secret::new(SA),
+        ..Credentials::default()
+    };
+    let explorer = Explorer::open(
+        &Handle::current(),
+        connector.clone(),
+        place.clone(),
+        secret.clone(),
+    );
+    let completer = explorer.completer();
+    let valid = fs::read_to_string(folder.join("sqlserver.sql")).unwrap();
+    assert_eq!(completer.check(valid, None).await, []);
+    let wrong = "select nombr from clientes; select * from client; select NOMBRE from Clientes";
+    let found = completer.check(wrong.into(), None).await;
+    let places: Vec<_> = found.iter().map(|p| &wrong[p.range.clone()]).collect();
+    assert_eq!(places, ["nombr", "client"]);
+    let suggest = async |text: &str| {
+        let found = completer.suggest(text.into(), text.len()).await.items;
+        let texts = found.into_iter().map(|found| found.text);
+        texts.collect::<Vec<_>>()
+    };
+    assert_eq!(suggest("select * from pala").await[0], "palabras");
+    assert!(
+        suggest("select * from pala")
+            .await
+            .contains(&"[palabras raras]".into())
+    );
+    assert_eq!(suggest("select * from [pala").await.len(), 2);
+    let inside = "select * from [palabras raras] p where p.[mi";
+    assert_eq!(suggest(inside).await, ["[mi columna]"]);
+    assert!(
+        suggest("select * from ventas.")
+            .await
+            .contains(&"lineas".into())
+    );
+    let joined = suggest("select * from clientes c join ped").await;
+    assert!(
+        joined[0].starts_with("pedidos p on p.cliente_id = c.id"),
+        "{joined:?}"
+    );
+
+    let option = (Target::ALL_DATABASES.to_owned(), "true".to_owned());
+    place.options.extend([option]);
+    let found = filtered(connector.clone(), place.clone(), SA).await;
+    assert!(
+        found.contains(&"dbv_vecina.dbo.dbv_escondida".into()),
+        "{found:?}"
+    );
+    let explorer = Explorer::open(&Handle::current(), connector, place, secret);
+    let table = ["dbv_vecina", "dbo", "dbv_escondida"].map(str::to_owned);
+    let definition = explorer.definition(&table).await.unwrap();
+    assert!(definition.contains("[dbv_escondida]") || definition.contains("dbv_escondida"));
+}
+
+fn sqlserver_tab(database: &str) -> Server {
+    let place = target("127.0.0.1", 1433, "sa", database, "require");
+    server(Arc::new(SqlServerConnector), place, SA)
 }

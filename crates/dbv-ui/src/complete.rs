@@ -30,7 +30,7 @@ pub(crate) fn range(text: &Rope, range: &Range<usize>) -> lsp_types::Range {
 pub(crate) fn highlighter() -> Rc<CompletionHighlighter> {
     Rc::new(|query, item| {
         let typed = item.filter_text.as_deref().unwrap_or(query);
-        let typed = typed.trim_matches(['"', '`', '\'']);
+        let typed = typed.trim_matches(['"', '`', '\'', '[', ']']);
         match highlight_contains(typed, item) {
             found if found.is_empty() => highlight_characters(typed, item),
             found => found,
@@ -99,6 +99,7 @@ impl CompletionProvider for Suggest {
             // También lo que suele separar las partes de una clave.
             Language::Redis => &['"', '\'', ':', '-', '/', '{'],
             Language::Sql if syntax.backticks => &['`'],
+            Language::Sql if syntax.brackets => &['[', '"'],
             Language::Sql => &['"'],
         };
         let names = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.') || quotes.contains(&c);

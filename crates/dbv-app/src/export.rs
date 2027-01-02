@@ -279,6 +279,11 @@ impl Inserts {
         let fallback = [fallback.to_owned()];
         let path = table.map_or(&fallback[..], |table| &table.path);
         // Así las filas se pueden llevar a otra base de datos.
+        let path = match path {
+            // En SQL Server también lleva la base de datos.
+            [_, inside @ ..] if inside.len() == 2 => inside,
+            _ => path,
+        };
         let path = match path.strip_prefix(namespace) {
             Some(rest) if !rest.is_empty() => rest,
             _ => path,

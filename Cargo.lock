@@ -2025,6 +2025,7 @@ dependencies = [
  "dbv-driver-mysql",
  "dbv-driver-postgres",
  "dbv-driver-redis",
+ "dbv-driver-sqlserver",
  "dbv-sql",
  "dbv-storage",
  "dbv-transport",

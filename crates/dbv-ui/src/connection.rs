@@ -7,6 +7,7 @@ use dbv_driver_mongodb::{MongoConnector, uri};
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use dbv_driver_redis::{RedisConnector, uri as redis};
+use dbv_driver_sqlserver::SqlServerConnector;
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
@@ -48,6 +49,7 @@ pub fn parse(address: &str, password: &str) -> Result<Connection, String> {
     let (connector, port): (Arc<dyn Connector>, u16) = match url.scheme() {
         "postgres" | "postgresql" => (Arc::new(PostgresConnector), 5432),
         "mysql" => (Arc::new(MySqlConnector), 3306),
+        "sqlserver" | "mssql" => (Arc::new(SqlServerConnector), 1433),
         other => return Err(format!("Motor desconocido: {other}")),
     };
     let decode = |text: &str| {
@@ -96,6 +98,7 @@ mod tests {
         let port = |address| parse(address, "").unwrap().target.port;
         assert_eq!(port("postgresql://ana@localhost"), 5432);
         assert_eq!(port("mysql://ana@localhost/tienda"), 3306);
+        assert_eq!(port("sqlserver://sa@localhost/tienda"), 1433);
         assert_eq!(port("mongodb://localhost/tienda"), 27017);
         assert_eq!(port("redis://localhost/2"), 6379);
     }
@@ -107,7 +110,7 @@ mod tests {
 
     #[test]
     fn the_password_is_not_accepted_in_the_address() {
-        for engine in ["mysql", "mongodb", "redis"] {
+        for engine in ["mysql", "sqlserver", "mongodb", "redis"] {
             let address = format!("{engine}://ana:secreta@localhost");
             let error = parse(&address, "").err().unwrap();
             assert!(error.contains("DBV_PASSWORD"));

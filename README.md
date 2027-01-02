@@ -6,7 +6,7 @@
 
 **Tus bases de datos, en una aplicación nativa y rápida para Mac.**
 
-Explora, consulta y edita PostgreSQL, MySQL, MongoDB y Redis desde la misma ventana.
+Explora, consulta y edita PostgreSQL, MySQL, SQL Server, MongoDB y Redis desde la misma ventana.
 
 <a href="https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
@@ -42,6 +42,14 @@ Versión 0.5.1 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 <br>
 <img src="docs/imagenes/revisar.png" alt="Las sentencias update y delete que se van a ejecutar, con el botón Aplicar">
 </details>
+
+### Trabajar con SQL Server
+
+<img src="docs/imagenes/sqlserver.png" alt="Una consulta de SQL Server con sus esquemas y procedimientos en el árbol, el T-SQL con colores y las filas debajo">
+
+- **Escribe T-SQL** con sus colores, sus funciones y sus corchetes, con lotes separados por `GO` y sin necesidad de puntos y comas.
+- **Explora todas las bases de datos** del servidor, con sus esquemas, vistas, procedimientos y disparadores.
+- **Edita, importa y exporta** igual que en las demás, también las columnas `identity`.
 
 ### Consultar MongoDB como en su consola
 
@@ -110,6 +118,11 @@ El detalle de cada función está en el [manual](docs/manual.md).
 Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si quieres. Desde la 0.1.0, que aún no lo hacía, descarga la nueva y reemplaza la anterior. Tus conexiones, contraseñas y favoritos se conservan.
 
 ## Novedades
+
+### Próxima versión
+
+- SQL Server: explorar, consultar, editar, importar y exportar.
+- Importar de DBeaver también las conexiones de SQL Server, con sus contraseñas, túneles SSH y scripts.
 
 ### 0.5.1
 

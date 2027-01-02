@@ -168,6 +168,7 @@ pub(crate) fn connection_color(engine: &str, chosen: Option<Color>) -> Color {
         "mysql" => Color::Orange,
         "mongodb" => Color::Green,
         "redis" => Color::Red,
+        "sqlserver" => Color::Purple,
         _ => Color::Gray,
     })
 }

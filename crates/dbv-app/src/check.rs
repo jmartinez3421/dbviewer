@@ -38,6 +38,13 @@ enum Match {
     None(Option<String>),
 }
 
+fn has_column(sources: &[(&TableUse, Source)], name: &str) -> bool {
+    sources.iter().any(|(_, source)| match source {
+        Source::Known(_, columns) => columns.iter().any(|column| column.to_lowercase() == name),
+        Source::Unknown => false,
+    })
+}
+
 impl Completer {
     /// Errores del texto, en orden. Lee de la base de datos lo que falte por conocer, así
     /// que puede tardar. Lo que aún se está escribiendo en `cursor` no se señala.
@@ -51,7 +58,8 @@ impl Completer {
 
     async fn problems(&self, text: &str, cursor: Option<usize>) -> Vec<Problem> {
         let sql = self.syntax.language == Language::Sql;
-        if sql && !self.syntax.dollar_quotes && !self.syntax.backticks {
+        let syntax = &self.syntax;
+        if sql && !(syntax.dollar_quotes || syntax.backticks || syntax.brackets) {
             return Vec::new();
         }
         let segments = segments(text, &self.syntax);
@@ -142,7 +150,9 @@ impl Completer {
                     .collect();
                 if mine.is_empty() {
                     let lower = owner.text.to_lowercase();
-                    let defined = statement.defined.contains(&lower);
+                    // En SQL Server puede ser `columna.Propiedad`.
+                    let defined = statement.defined.contains(&lower)
+                        || (self.syntax.brackets && has_column(&sources, &lower));
                     if whole && !defined && !ROWS.contains(&lower.as_str()) {
                         let what =
                             format!("«{}» no es ninguna tabla de esta sentencia.", owner.text);
@@ -219,7 +229,8 @@ impl Completer {
         let own = schema.is_none()
             && (statement.defined.contains(&lower)
                 || lower == "dual"
-                || (self.syntax.dollar_quotes && lower.starts_with("pg_")));
+                || (self.syntax.dollar_quotes && lower.starts_with("pg_"))
+                || (self.syntax.brackets && lower.starts_with("sys")));
         if own || created.contains(&lower) {
             return unknown;
         }
@@ -276,8 +287,10 @@ impl Completer {
     /// Busca un nombre como lo haría el motor.
     fn same(&self, name: &Name, others: &[&str]) -> Match {
         // PostgreSQL pasa a minúsculas lo que no va entre comillas. MySQL no distingue
-        // las columnas y, según el sistema, tampoco las tablas.
-        let folds = !self.syntax.backticks && !name.quoted;
+        // las columnas y, según el sistema, tampoco las tablas. En SQL Server casi nunca
+        // se distinguen.
+        let ignores = self.syntax.backticks || self.syntax.brackets;
+        let folds = !ignores && !name.quoted;
         let wanted = match folds {
             true => name.text.to_lowercase(),
             false => name.text.clone(),
@@ -294,7 +307,7 @@ impl Completer {
         similar_case.dedup();
         match similar_case.as_slice() {
             [] => Match::None(similar(&name.text, others.iter().copied()).map(str::to_owned)),
-            [real, ..] if self.syntax.backticks => Match::Exact((**real).to_owned()),
+            [real, ..] if ignores => Match::Exact((**real).to_owned()),
             [real] => Match::Case((**real).to_owned()),
             // Habría que elegir.
             [..] => Match::None(None),
