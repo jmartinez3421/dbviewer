@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use dbv_core::capabilities::{Language, Syntax};
 
-use crate::{mongo, redis};
+use crate::{mongo, redis, tsql};
 
 /// Lugar de cada sentencia, sin el separador ni los espacios de alrededor. Los
 /// comentarios de delante forman parte de ella; los que están solos se ignoran.
@@ -17,6 +17,9 @@ pub fn statements(text: &str, syntax: &Syntax) -> Vec<Range<usize>> {
     }
     if syntax.language == Language::Redis {
         return dbv_rql::lex::statements(text);
+    }
+    if syntax.brackets {
+        return tsql::statements(text);
     }
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
@@ -229,16 +232,21 @@ impl<'a> Lexer<'a> {
                 self.skip_quoted(b'`', false);
                 return Some(Token::Symbol);
             }
+            b'[' if syntax.brackets => {
+                self.skip_bracketed();
+                return Some(Token::Symbol);
+            }
             b'$' if syntax.dollar_quotes => {
                 self.skip_dollar_quoted();
                 return Some(Token::Symbol);
             }
-            _ if is_word(first) => {
-                while self
-                    .bytes
-                    .get(self.at)
-                    .is_some_and(|byte| is_word(*byte) || *byte == b'$')
-                {
+            _ if is_word(first) || self.is_temporary(first, second) => {
+                let inside = |byte: u8| {
+                    is_word(byte)
+                        || byte == b'$'
+                        || (syntax.brackets && matches!(byte, b'#' | b'@'))
+                };
+                while self.bytes.get(self.at).copied().is_some_and(inside) {
                     self.at += 1;
                 }
                 let word = &self.text[start..self.at];
@@ -255,6 +263,13 @@ impl<'a> Lexer<'a> {
             }
         }
         Some(Token::Space)
+    }
+
+    /// `#tabla` o `##tabla`.
+    fn is_temporary(&self, first: u8, second: Option<u8>) -> bool {
+        self.syntax.brackets
+            && first == b'#'
+            && second.is_some_and(|second| is_word(second) || second == b'#')
     }
 
     /// MySQL exige un espacio detrás: `1--1` es una resta.
@@ -304,6 +319,20 @@ impl<'a> Lexer<'a> {
             }
         }
         self.at = self.bytes.len();
+    }
+
+    /// Solo se dobla el corchete del final.
+    fn skip_bracketed(&mut self) {
+        self.at += 1;
+        while let Some(byte) = self.bytes.get(self.at) {
+            self.at += 1;
+            if *byte == b']' {
+                if self.bytes.get(self.at) != Some(&b']') {
+                    return;
+                }
+                self.at += 1;
+            }
+        }
     }
 
     /// `$$ … $$` o `$etiqueta$ … $etiqueta$`. Si no lo es, como en `$1`, avanza uno.
@@ -494,6 +523,10 @@ mod tests {
             "case",
             "if",
             "//",
+            "[",
+            "]",
+            "go",
+            "declare",
         ];
         let mut seed = 7_u32;
         for _ in 0..20_000 {
@@ -502,7 +535,12 @@ mod tests {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 text.push_str(pieces[(seed >> 16) as usize % pieces.len()]);
             }
-            for syntax in [Syntax::POSTGRES, Syntax::MYSQL, Syntax::default()] {
+            for syntax in [
+                Syntax::POSTGRES,
+                Syntax::MYSQL,
+                Syntax::SQLSERVER,
+                Syntax::default(),
+            ] {
                 let parts: String = tokens(&text, &syntax).map(|(_, at)| &text[at]).collect();
                 assert_eq!(parts, text);
                 let mut end = 0;

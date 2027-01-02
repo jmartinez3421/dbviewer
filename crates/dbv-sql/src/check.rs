@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use dbv_core::capabilities::{Language, Syntax};
 use sqlparser::{
-    dialect::{Dialect, MySqlDialect, PostgreSqlDialect},
+    dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect},
     parser::{Parser, ParserError},
 };
 
@@ -81,6 +81,25 @@ const VERBS: &[&str] = &[
     "update", "use", "vacuum", "values", "with", "xa",
 ];
 
+/// Las demás de SQL Server.
+#[rustfmt::skip]
+const SQLSERVER_VERBS: &[&str] = &[
+    "add", "backup", "break", "bulk", "continue", "dbcc", "deny", "disable", "enable", "exec", "go",
+    "goto", "if", "open", "print", "raiserror", "readtext", "receive", "reconfigure", "restore",
+    "return", "revert", "save", "send", "throw", "updatetext", "waitfor", "while", "writetext",
+];
+
+/// Con estas palabras hay sintaxis de SQL Server que la biblioteca no conoce, o código y no
+/// una consulta.
+#[rustfmt::skip]
+const SQLSERVER_UNKNOWN: &[&str] = &[
+    "apply", "begin", "browse", "changetable", "compute", "containstable", "contains",
+    "current", "declare", "exec", "execute", "for", "freetext", "freetexttable", "fetch", "go", "if", "merge",
+    "opendatasource", "openjson", "openquery", "openrowset", "openxml", "option", "output",
+    "parse", "pivot", "print", "raiserror", "return", "sets", "statistics", "system_time", "throw", "top", "try_parse",
+    "unpivot", "while", "with", "within",
+];
+
 /// Las que más se escriben, para reconocer una errata.
 #[rustfmt::skip]
 const COMMON: &[&str] = &[
@@ -101,6 +120,7 @@ pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Probl
     let dialect: &dyn Dialect = match (syntax.dollar_quotes, syntax.backticks) {
         (true, _) => &PostgreSqlDialect {},
         (_, true) => &MySqlDialect {},
+        _ if syntax.brackets => &MsSqlDialect {},
         // No es SQL, o es uno que no se conoce.
         _ => return None,
     };
@@ -117,9 +137,21 @@ pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Probl
     }
     let mut code: Vec<_> = all.into_iter().filter(|part| !part.is_space()).collect();
     // El separador de la anterior.
-    if code.first().is_some_and(|part| part.text == ";") {
-        code.remove(0);
+    let separates = |part: &Part<'_>| part.text == ";" || syntax.brackets && part.is("go");
+    let separators = code.iter().take_while(|part| separates(part)).count();
+    let repeats = separators > 0
+        && code[separators - 1].is("go")
+        && code.get(separators).is_some_and(|part| {
+            let number = part.word && part.text.bytes().all(|byte| byte.is_ascii_digit());
+            let line = &text[code[separators - 1].range.end..part.range.start];
+            number && !line.contains('\n')
+        });
+    if repeats {
+        let what = "Aquí no se puede repetir un lote: escribe solo «go».";
+        let range = code[separators - 1].range.start..code[separators].range.end;
+        return Some(Problem::new(range, Severity::Error, what));
     }
+    code.drain(..separators);
     let error =
         |part: &Part<'_>, what: &str| Some(Problem::new(part.range.clone(), Severity::Error, what));
     let mut open = Vec::new();
@@ -131,7 +163,9 @@ pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Probl
         }
     }
     let first = code.first()?;
-    if first.word && !first.is_any(VERBS) && first.text.is_ascii() {
+    let known = first.is_any(VERBS)
+        || syntax.brackets && (first.is_any(SQLSERVER_VERBS) || calls(first, code.get(1)));
+    if first.word && !known && first.text.is_ascii() {
         let what = format!("Ninguna sentencia empieza por «{}».", first.text);
         let problem = Problem::new(first.range.clone(), Severity::Error, what);
         return Some(match similar(first.text, VERBS.iter().copied()) {
@@ -151,6 +185,7 @@ pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Probl
         || code
             .iter()
             .any(|part| part.is_any(UNKNOWN) || part.text == "!")
+        || syntax.brackets && is_unusual(&code)
         || code.windows(2).any(|pair| {
             // `char(65 using utf8mb4)` y `:nombre`.
             syntax.backticks && (pair[0].is("using") || pair[0].text == ":")
@@ -190,6 +225,53 @@ pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Probl
     error(part, &format!("No se esperaba «{}» aquí.", part.text))
 }
 
+/// SQL Server toma lo que no conoce por un procedimiento: `sp_who` o `dbo.p 1`.
+fn calls(first: &Part<'_>, next: Option<&Part<'_>>) -> bool {
+    let Some(next) = next else {
+        return first.text.contains('_');
+    };
+    let verbs = VERBS.iter().chain(SQLSERVER_VERBS).copied();
+    next.text == "." || (next.text != "(" && similar(first.text, verbs).is_none())
+}
+
+/// Tiene algo que SQL Server entiende y la biblioteca no: una palabra suya, un método
+/// (`f(x).m()`, `t::m()`), `$identity` u otra sentencia detrás sin un punto y coma.
+fn is_unusual(code: &[Part<'_>]) -> bool {
+    const OTHERS: &[&str] = &[
+        "alter", "commit", "create", "delete", "drop", "insert", "rollback", "set", "truncate",
+        "update",
+    ];
+    let mut depth = 0;
+    let mut queries = 0;
+    let mut joined = false;
+    for (at, part) in code.iter().enumerate() {
+        match part.text {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            "$" => return true,
+            _ => {}
+        }
+        let next = code.get(at + 1).map_or("", |next| next.text);
+        if part.is_any(SQLSERVER_UNKNOWN) || matches!((part.text, next), (")", ".") | (":", ":")) {
+            return true;
+        }
+        if depth == 0 && part.is("select") {
+            // El de un `with` o un `insert` es parte de la misma.
+            let own = code[0].is_any(&["with", "insert"]) && queries == 0;
+            queries += usize::from(!joined);
+            if !joined && at > 0 && !own {
+                return true;
+            }
+        }
+        let sets = part.is("set") && code.iter().any(|part| part.is("update"));
+        if depth == 0 && at > 0 && part.is_any(OTHERS) && !sets && !code[0].is("with") {
+            return true;
+        }
+        joined = part.is_any(&["union", "all", "except", "intersect"]);
+    }
+    false
+}
+
 /// Con las mayúsculas que se estaban usando.
 fn like(word: &str, written: &str) -> String {
     match written.chars().all(|c| c.is_ascii_uppercase()) {
@@ -200,7 +282,7 @@ fn like(word: &str, written: &str) -> String {
 
 /// Un texto, un nombre o un comentario sin su final: lo que se añada detrás será suyo.
 fn is_open(part: &Part<'_>, syntax: &Syntax) -> bool {
-    let quoted = part.text.starts_with(['\'', '"', '`', '$', 'e', 'E']) && !part.word;
+    let quoted = part.text.starts_with(['\'', '"', '`', '$', 'e', 'E', '[']) && !part.word;
     if !quoted && !part.text.starts_with("/*") {
         return false;
     }
@@ -327,6 +409,22 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_mistakes_are_found() {
+        for (text, place) in [
+            ("select [ab\nfrom t", "[ab"),
+            ("select a form t", "form"),
+            ("select 1\ngo 5", "go 5"),
+            ("select a from t wehre a = 1 and b = 2", "wehre"),
+            ("selct 1", "selct"),
+            ("go\nselect (1", "("),
+        ] {
+            let found = problems(text, &Syntax::SQLSERVER);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert_eq!(found[0].0, place);
+        }
+    }
+
+    #[test]
     fn what_the_server_accepts_is_not_marked() {
         let postgres = include_str!("../tests/valid/postgres.sql");
         assert_eq!(problems(postgres, &Syntax::POSTGRES), []);
@@ -334,6 +432,12 @@ mod tests {
         assert_eq!(problems(mysql, &Syntax::MYSQL), []);
         let schema = include_str!("../tests/valid/esquema-postgres.sql");
         assert_eq!(problems(schema, &Syntax::POSTGRES), []);
+        for text in [
+            include_str!("../tests/valid/esquema-sqlserver.sql"),
+            include_str!("../tests/valid/sqlserver.sql"),
+        ] {
+            assert_eq!(problems(text, &Syntax::SQLSERVER), []);
+        }
         assert_eq!(problems("rows 20", &Syntax::default()), []);
     }
 }

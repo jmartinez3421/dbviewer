@@ -459,10 +459,14 @@ async fn savepoints_undo_part_of_a_transaction() {
     let insert = "insert into #t values (1)";
     session.transaction(Transaction::Begin).await.unwrap();
     one(&mut *session, insert).await;
-    let save = Transaction::Savepoint(name.clone());
-    session.transaction(save).await.unwrap();
-    one(&mut *session, insert).await;
+    // Con el mismo nombre vale el último, también la segunda vez que se vuelve a él.
+    for _ in 0..2 {
+        let save = Transaction::Savepoint(name.clone());
+        session.transaction(save).await.unwrap();
+        one(&mut *session, insert).await;
+    }
     for command in [
+        Transaction::RollbackTo(name.clone()),
         Transaction::RollbackTo(name.clone()),
         Transaction::Release(name),
     ] {
@@ -471,7 +475,7 @@ async fn savepoints_undo_part_of_a_transaction() {
     }
     session.transaction(Transaction::Commit).await.unwrap();
     let output = one(&mut *session, "select * from #t").await;
-    assert_eq!(output.rows, [[Value::Int(1)]]);
+    assert_eq!(output.rows, [[Value::Int(1)], [Value::Int(1)]]);
 }
 
 #[tokio::test]

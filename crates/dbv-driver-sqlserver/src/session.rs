@@ -236,7 +236,10 @@ impl Session for MsSession {
                 Transaction::Rollback => "rollback".to_owned(),
                 Transaction::Savepoint(name) => format!("save transaction {}", savepoint(name)),
                 Transaction::RollbackTo(name) => {
-                    format!("rollback transaction {}", savepoint(name))
+                    // Al volver a un punto se gasta: sin ponerlo otra vez, la próxima
+                    // se iría a uno anterior con el mismo nombre.
+                    let name = savepoint(name);
+                    format!("rollback transaction {name}; save transaction {name}")
                 }
                 // Aquí los puntos no se olvidan, y no estorban.
                 Transaction::Release(_) => return Ok(self.state()),

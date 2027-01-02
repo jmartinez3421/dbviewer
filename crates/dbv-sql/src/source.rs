@@ -43,6 +43,19 @@ pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
                 if depth > 0 {
                     continue;
                 }
+                if syntax.brackets {
+                    match word.as_str() {
+                        // Otra sentencia detrás, o filas que ya no son las de la tabla.
+                        "select" | "insert" | "update" | "delete" | "merge" | "exec"
+                        | "execute" | "declare" | "if" | "print" | "apply" | "pivot"
+                        | "unpivot" | "for" => return None,
+                        "with" | "option" if from == Some(true) && !expects_name => {
+                            from = Some(false);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match word.as_str() {
                     "from" if from.is_some() => {
                         // `is distinct from` compara dos valores.
@@ -88,7 +101,11 @@ pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
                     ")" => depth = depth.checked_sub(1)?,
                     "." if listing && depth == 0 => expects_name = true,
                     _ if expects_name && depth == 0 => {
-                        name = Some(quoted(text)?.to_owned());
+                        let inside = quoted(text)?;
+                        name = Some(match text.starts_with('[') {
+                            true => inside.replace("]]", "]"),
+                            false => inside.to_owned(),
+                        });
                         quoted_until = Some(range.end);
                         expects_name = false;
                     }
@@ -116,8 +133,12 @@ fn collection(statement: &str) -> Option<String> {
 
 /// Lo que hay entre las comillas de un nombre.
 fn quoted(text: &str) -> Option<&str> {
-    let quote = text.chars().next().filter(|c| matches!(c, '"' | '`'))?;
-    text.strip_prefix(quote)?.strip_suffix(quote)
+    let open = text
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '`' | '['))?;
+    let close = if open == '[' { ']' } else { open };
+    text.strip_prefix(open)?.strip_suffix(close)
 }
 
 #[cfg(test)]
@@ -153,6 +174,19 @@ mod tests {
         }
         let mysql = single_table("select * from `a`.`b``c` force index (x)", &Syntax::MYSQL);
         assert_eq!(mysql.as_deref(), Some("b`c"));
+        for (sql, table) in [
+            (
+                "select top 5 * from a.[b]]c] x with (nolock) where d = 1 option (recompile)",
+                Some("b]c"),
+            ),
+            ("select * from #t", Some("#t")),
+            ("select * from t select * from u", None),
+            ("select * from t cross apply f(t.a)", None),
+            ("select * from t for json auto", None),
+        ] {
+            let found = single_table(sql, &Syntax::SQLSERVER);
+            assert_eq!(found.as_deref(), table, "{sql}");
+        }
     }
 
     #[test]
