@@ -12,5 +12,6 @@ workspace = true
 [dependencies]
 dbv-core.workspace = true
 dbv-mql.workspace = true
+dbv-rql.workspace = true
 sqlformat.workspace = true
 sqlparser.workspace = true

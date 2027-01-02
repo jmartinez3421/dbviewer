@@ -3,8 +3,8 @@ use std::{path::PathBuf, time::Duration};
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Session, SessionState, Stage,
+        Target, TestReport,
     },
     edit::Changer,
     error::{DbError, ErrorKind},
@@ -50,7 +50,7 @@ impl Connector for MongoConnector {
         Some(&MongoChanges)
     }
 
-    fn preview(&self, object: &[String]) -> String {
+    fn preview(&self, object: &[String], _: ObjectKind) -> String {
         match object {
             [database, name] => format!("{}.find({{}})", path(database, name)),
             _ => "show dbs".into(),

@@ -5,10 +5,11 @@ use std::ops::Range;
 use dbv_app::{
     complete::Completer,
     explorer::{Content, Explorer, Path, Row},
+    redis::type_name,
 };
 use dbv_core::{
     capabilities::Language,
-    connector::{DbResult, KeyKind, ObjectKind, Program, ProgramKind},
+    connector::{DbResult, KeyKind, ObjectKind, Program, ProgramKind, ValueKind},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Hsla,
@@ -37,8 +38,8 @@ pub(crate) const ROW: &str = "node";
 
 /// Lo que se pide desde el árbol.
 pub enum ExplorerEvent {
-    /// Ver las filas de un objeto.
-    Data(Path),
+    /// Ver las filas de un objeto, o las claves que contiene.
+    Data(Path, ObjectKind),
     /// Ver el texto que crea un objeto, ya leído, o por qué no se pudo leer.
     Definition(Path, DbResult<String>),
     /// Escribir una consulta en una base de datos.
@@ -52,8 +53,7 @@ pub enum ExplorerEvent {
 pub struct ExplorerView {
     explorer: Explorer,
     rows: Vec<Row>,
-    /// Los campos no están declarados: se deducen de lo que hay.
-    inferred: bool,
+    language: Language,
     filter: Entity<InputState>,
     /// DDL que se está leyendo. Pedir otro lo sustituye.
     defining: Option<Task<()>>,
@@ -91,7 +91,7 @@ impl ExplorerView {
         });
         Self {
             rows: explorer.rows(),
-            inferred: explorer.completer().syntax().language == Language::MongoDb,
+            language: explorer.completer().syntax().language,
             explorer,
             filter,
             defining: None,
@@ -130,7 +130,7 @@ impl ExplorerView {
     fn click(&mut self, path: &Path, kind: ObjectKind, clicks: usize, cx: &mut Context<Self>) {
         match clicks {
             // El primer clic de un doble clic ya abrió o cerró el objeto.
-            2 if !kind.is_container() => cx.emit(ExplorerEvent::Data(path.clone())),
+            2 if !kind.is_container() => cx.emit(ExplorerEvent::Data(path.clone(), kind)),
             _ => self.explorer.toggle(path),
         }
     }
@@ -173,6 +173,7 @@ impl ExplorerView {
             .gap_1()
             .text_sm();
         // Lo que no se puede abrir se alinea con el nombre de su nivel.
+        let keys = self.language == Language::Redis;
         let note = |text: &str| div().pl(px(18.)).truncate().child(text.to_owned());
         match &row.content {
             Content::Object { name, kind, open } => {
@@ -180,14 +181,24 @@ impl ExplorerView {
                 let (data, definition) = (path.clone(), path.clone());
                 let (target, database) = (path.clone(), path.clone());
                 let separate = kind == ObjectKind::Catalog && self.explorer.shows_databases();
-                let receives =
-                    self.importable && matches!(kind, ObjectKind::Table | ObjectKind::Collection);
+                // Las claves de Redis se leen y se añaden desde lo que las contiene.
+                let holds = keys && kind.is_container();
+                let receives = self.importable
+                    && match kind {
+                        ObjectKind::Table | ObjectKind::Collection => true,
+                        ObjectKind::Key(kind) => is_list(kind),
+                        _ => holds,
+                    };
                 let arrow = if open {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
                 };
-                line.aria_label(SharedString::from(format!("{name}, {}", describe(kind))))
+                let what = match kind {
+                    ObjectKind::Schema if keys => "carpeta",
+                    kind => describe(kind),
+                };
+                line.aria_label(SharedString::from(format!("{name}, {what}")))
                     .aria_expanded(open)
                     .cursor_pointer()
                     .hover(|line| line.bg(hover))
@@ -216,7 +227,10 @@ impl ExplorerView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Code)
-                                .tooltip("Ver el DDL")
+                                .tooltip(match keys {
+                                    true => "Ver cómo se crea",
+                                    false => "Ver el DDL",
+                                })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     cx.stop_propagation();
                                     view.define(definition.clone(), None, cx);
@@ -231,6 +245,7 @@ impl ExplorerView {
                                 .icon(IconName::Upload)
                                 .tooltip(match kind {
                                     ObjectKind::Collection => "Importar documentos de un archivo",
+                                    _ if holds => "Importar claves de un archivo",
                                     _ => "Importar filas de un archivo",
                                 })
                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -239,16 +254,20 @@ impl ExplorerView {
                                 })),
                         )
                     })
-                    .when(!kind.is_container(), |line| {
+                    .when(holds || !kind.is_container(), |line| {
                         line.child(
                             hidden(Button::new(("data", index)))
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Table2)
-                                .tooltip("Ver los datos")
+                                .tooltip(if holds {
+                                    "Ver sus claves"
+                                } else {
+                                    "Ver los datos"
+                                })
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.emit(ExplorerEvent::Data(data.clone()));
+                                    cx.emit(ExplorerEvent::Data(data.clone(), kind));
                                 })),
                         )
                     })
@@ -264,7 +283,8 @@ impl ExplorerView {
                         .text_color(muted)
                         .child(native_type.clone()),
                 )
-                .when(self.inferred, |line| {
+                // Los campos no están declarados: se deducen de lo que hay.
+                .when(self.language == Language::MongoDb, |line| {
                     line.tooltip(|window, cx| {
                         Tooltip::new("Deducido de una muestra de documentos").build(window, cx)
                     })
@@ -382,6 +402,14 @@ impl ExplorerView {
                 .text_color(muted)
                 .child(note("Vacío"))
                 .into_any_element(),
+            Content::Note(text) => {
+                let text = SharedString::from(text.clone());
+                line.aria_label(text.clone())
+                    .text_color(muted)
+                    .child(note(&text))
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .into_any_element()
+            }
             Content::Failed(message) => {
                 let message = SharedString::from(message.clone());
                 line.aria_label(message.clone())
@@ -410,7 +438,13 @@ fn describe(kind: ObjectKind) -> &'static str {
         ObjectKind::Table => "tabla",
         ObjectKind::View => "vista",
         ObjectKind::Collection => "colección",
+        ObjectKind::Key(kind) => type_name(kind),
     }
+}
+
+/// Guarda varias cosas del mismo tipo, a las que se pueden añadir otras.
+fn is_list(kind: ValueKind) -> bool {
+    !matches!(kind, ValueKind::Text | ValueKind::Json | ValueKind::Other)
 }
 
 fn describe_key(kind: KeyKind) -> &'static str {
@@ -467,7 +501,7 @@ fn key_color(kind: KeyKind, cx: &App) -> Hsla {
 fn color(kind: ObjectKind, cx: &App) -> Hsla {
     match kind {
         ObjectKind::Catalog | ObjectKind::Schema => cx.theme().muted_foreground,
-        ObjectKind::Table | ObjectKind::Collection => cx.theme().blue,
+        ObjectKind::Table | ObjectKind::Collection | ObjectKind::Key(_) => cx.theme().blue,
         ObjectKind::View => cx.theme().cyan,
     }
 }
@@ -479,6 +513,16 @@ fn icon(kind: ObjectKind) -> IconName {
         ObjectKind::Table => IconName::Table,
         ObjectKind::View => IconName::Eye,
         ObjectKind::Collection => IconName::Files,
+        ObjectKind::Key(kind) => match kind {
+            ValueKind::Text => IconName::Type,
+            ValueKind::Hash => IconName::Hash,
+            ValueKind::List => IconName::List,
+            ValueKind::Set => IconName::Layers,
+            ValueKind::SortedSet => IconName::ListOrdered,
+            ValueKind::Stream => IconName::Activity,
+            ValueKind::Json => IconName::Braces,
+            ValueKind::Other => IconName::Box,
+        },
     }
 }
 

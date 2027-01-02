@@ -15,7 +15,9 @@ dbv-driver-mock = { path = "crates/dbv-driver-mock" }
 dbv-driver-mongodb = { path = "crates/dbv-driver-mongodb" }
 dbv-driver-mysql = { path = "crates/dbv-driver-mysql" }
 dbv-driver-postgres = { path = "crates/dbv-driver-postgres" }
+dbv-driver-redis = { path = "crates/dbv-driver-redis" }
 dbv-mql = { path = "crates/dbv-mql" }
+dbv-rql = { path = "crates/dbv-rql" }
 dbv-sql = { path = "crates/dbv-sql" }
 dbv-storage = { path = "crates/dbv-storage" }
 dbv-transport = { path = "crates/dbv-transport" }
@@ -25,6 +27,7 @@ dbv-update = { path = "crates/dbv-update" }
 gpui-kit = { version = "=1.2.0", features = ["tree-sitter-sql"] }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+bytes = "1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 directories = "6"
 futures-util = { version = "0.3", default-features = false }

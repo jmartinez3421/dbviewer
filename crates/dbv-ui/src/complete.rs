@@ -96,6 +96,8 @@ impl CompletionProvider for Suggest {
         let syntax = self.0.syntax();
         let quotes: &[char] = match syntax.language {
             Language::MongoDb => &['"', '\'', '$'],
+            // También lo que suele separar las partes de una clave.
+            Language::Redis => &['"', '\'', ':', '-', '/', '{'],
             Language::Sql if syntax.backticks => &['`'],
             Language::Sql => &['"'],
         };
@@ -144,11 +146,13 @@ impl SignatureHelpProvider for Suggest {
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<Option<SignatureHelp>>> {
-        let found = call(&text.to_string(), offset, self.0.syntax());
+        let syntax = self.0.syntax();
+        let redis = syntax.language == Language::Redis;
+        let found = call(&text.to_string(), offset, syntax);
         let help = found.and_then(|(function, argument)| {
             let arguments = function.arguments.filter(|text| !text.is_empty())?;
             let parameters: Vec<_> = arguments
-                .split(", ")
+                .split(if redis { " " } else { ", " })
                 .map(|name| ParameterInformation {
                     label: ParameterLabel::Simple(name.to_owned()),
                     documentation: None,
@@ -158,7 +162,10 @@ impl SignatureHelpProvider for Suggest {
             let active = argument.min(parameters.len() - 1) as u32;
             Some(SignatureHelp {
                 signatures: vec![SignatureInformation {
-                    label: format!("{}({arguments})", function.name),
+                    label: match redis {
+                        true => format!("{} {arguments}", function.name),
+                        false => format!("{}({arguments})", function.name),
+                    },
                     documentation: None,
                     parameters: Some(parameters),
                     active_parameter: Some(active),
@@ -171,6 +178,9 @@ impl SignatureHelpProvider for Suggest {
     }
 
     fn is_signature_help_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text.starts_with(['(', ','])
+        match self.0.syntax().language {
+            Language::Redis => new_text == " ",
+            _ => new_text.starts_with(['(', ',']),
+        }
     }
 }

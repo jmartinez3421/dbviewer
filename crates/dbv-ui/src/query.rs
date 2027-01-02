@@ -1029,6 +1029,10 @@ fn warn_production(script: &Script, syntax: &Syntax) -> Option<String> {
                 "con el filtro vacío borra todos los documentos"
             }
             (Danger::Drops, Language::MongoDb) => "lo que se borra así no se puede recuperar",
+            (Danger::DeletesAll, Language::Redis) => "borra todas las claves",
+            (Danger::UpdatesAll | Danger::Drops, Language::Redis) => {
+                "detiene el servidor o cambia de quién copia los datos"
+            }
             (Danger::Truncates, _) => "un TRUNCATE vacía la tabla",
             (Danger::Replaces, _) => "sustituye la colección de destino si ya existe",
         };
@@ -1051,6 +1055,7 @@ pub fn starter(syntax: &Syntax) -> &'static str {
     match syntax.language {
         Language::Sql => "select 1",
         Language::MongoDb => "show collections",
+        Language::Redis => "KEYS *",
     }
 }
 
@@ -1206,7 +1211,8 @@ impl QueryView {
             .flex_shrink_0()
             .gap_1()
             .children(buttons.into_iter().flatten())
-            .child(
+            // En Redis, las órdenes de una transacción no se hacen hasta el final.
+            .children((self.tab.syntax().language != Language::Redis).then(|| {
                 Button::new("manual")
                     .ghost()
                     .small()
@@ -1214,8 +1220,8 @@ impl QueryView {
                     .label("Modo manual")
                     .tooltip("Los cambios no se guardan hasta que los confirmes")
                     .selected(manual)
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_manual(cx))),
-            )
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_manual(cx)))
+            }))
     }
 
     /// Aviso de que lo pedido tiene una consecuencia que quizá no se espera.

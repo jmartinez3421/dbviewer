@@ -75,6 +75,8 @@ pub enum Content {
     Program(Program),
     Loading,
     Empty,
+    /// Algo que hay que saber de lo que se ve encima.
+    Note(String),
     Failed(String),
 }
 
@@ -917,7 +919,8 @@ async fn answer(session: &mut dyn Session, question: Question<'_>) -> DbResult<A
         name: object.name,
         kind: object.kind,
     });
-    Ok(Answer::Page(items.collect(), listing.next))
+    let note = listing.note.map(|note| Item::Detail(Content::Note(note)));
+    Ok(Answer::Page(items.chain(note).collect(), listing.next))
 }
 
 fn lock(tree: &Mutex<Tree>) -> MutexGuard<'_, Tree> {

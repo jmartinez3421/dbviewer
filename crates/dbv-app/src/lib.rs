@@ -16,4 +16,5 @@ pub mod import;
 mod journal;
 mod mongo;
 pub mod panes;
+pub mod redis;
 pub mod tab;

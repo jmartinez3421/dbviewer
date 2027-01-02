@@ -13,7 +13,7 @@ use dbv_app::{
     tab::{End, Outcome, Phase},
 };
 use dbv_core::{
-    connector::BoxFuture,
+    connector::{BoxFuture, ObjectKind},
     files::Stamp,
     profile::{Color, StorageError},
     tabs::{SavedFile, SavedTab},
@@ -222,7 +222,7 @@ impl Workbench {
             &explorer,
             window,
             |bench, _, event, window, cx| match event {
-                ExplorerEvent::Data(path) => bench.show_data(path, window, cx),
+                ExplorerEvent::Data(path, kind) => bench.show_data(path, *kind, window, cx),
                 ExplorerEvent::Query(path) => {
                     let (database, _) = bench.source.locate(path);
                     bench.add(UNTITLED, "", database, window, cx);
@@ -234,7 +234,7 @@ impl Workbench {
                 }
                 ExplorerEvent::RunFile => bench.choose_file(None, bench.database(), cx),
                 ExplorerEvent::Definition(path, definition) => {
-                    let name = path.last().map_or("", String::as_str);
+                    let name = bench.source.title(path);
                     bench.failure = None;
                     match definition {
                         Ok(text) => {
@@ -1026,7 +1026,7 @@ impl Workbench {
             return;
         };
         if Kind::of(&path) == Kind::Script && !importer.has_scripts() {
-            let message = "A una colección van archivos JSON o CSV, no de SQL.";
+            let message = "Aquí van archivos JSON o CSV, no de SQL.";
             self.failure = Some(message.into());
             return;
         }
@@ -1111,11 +1111,17 @@ impl Workbench {
         cx.notify();
     }
 
-    fn show_data(&mut self, path: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let title = path.last().map_or("Datos", String::as_str);
+    fn show_data(
+        &mut self,
+        path: &[String],
+        kind: ObjectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.source.title(path);
         let (database, inside) = self.source.locate(path);
-        let text = self.source.preview(inside);
-        self.add(title, &text, database, window, cx);
+        let text = self.source.preview(inside, kind);
+        self.add(&title, &text, database, window, cx);
         self.tabs[self.active]
             .query
             .update(cx, |query, cx| query.run(cx));

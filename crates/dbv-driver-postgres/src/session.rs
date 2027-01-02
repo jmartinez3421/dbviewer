@@ -298,7 +298,11 @@ impl Session for PgSession {
                 .collect();
             let last = objects.last().filter(|_| more);
             let next = last.map(|object| Cursor(object.name.clone()));
-            Ok(Listing { objects, next })
+            Ok(Listing {
+                objects,
+                next,
+                note: None,
+            })
         })
     }
 

@@ -226,7 +226,7 @@ fn without<'a>(mut parts: Vec<Part<'a>>, start: usize, prefix: &str) -> Vec<Part
 
 /// Un nombre como hay que escribirlo: entre comillas solo si hace falta.
 pub fn identifier(name: &str, syntax: &Syntax) -> String {
-    if syntax.language == Language::MongoDb {
+    if syntax.language != Language::Sql {
         return name.to_owned();
     }
     let plain = |c: char| {

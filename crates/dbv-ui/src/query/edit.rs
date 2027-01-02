@@ -1,7 +1,10 @@
 //! Cambiar filas desde la tabla: escribir en una celda, añadir, borrar y revisar las
 //! sentencias antes de aplicarlas.
 
-use dbv_app::edit::{Editable, RowId, origin};
+use dbv_app::{
+    edit::{Editable, RowId, origin},
+    tab::separator,
+};
 use dbv_core::edit::NewValue;
 use gpui_kit::{Focusable as _, FontWeight, component::table::TableDelegate as _};
 
@@ -451,8 +454,9 @@ impl QueryView {
             Err(reason) => return self.refuse(reason, cx),
         };
         let (rows, statements): (Vec<_>, Vec<_>) = plan.into_iter().unzip();
-        let text = statements.join(";\n") + ";";
         let syntax = *self.tab.syntax();
+        let separator = separator(&syntax);
+        let text = statements.join(separator) + separator.trim_end();
         self.failure = None;
         self.review = Some(Review {
             statements,
@@ -470,7 +474,7 @@ impl QueryView {
             let start = text.len();
             text.push_str(statement);
             ranges.push(start..text.len());
-            text.push_str(";\n");
+            text.push_str(separator(self.tab.syntax()));
         }
         if !self.tab.apply(review.statements.clone()) {
             return;

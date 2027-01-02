@@ -6,7 +6,7 @@
 
 **Tus bases de datos, en una aplicación nativa y rápida para Mac.**
 
-Explora, consulta y edita PostgreSQL, MySQL y MongoDB desde la misma ventana.
+Explora, consulta y edita PostgreSQL, MySQL, MongoDB y Redis desde la misma ventana.
 
 <a href="https://github.com/jmartinez3421/ferroquery/releases/latest/download/Ferroquery.dmg"><img src="docs/imagenes/descargar.svg" width="240" alt="Descargar para Mac"></a>
 
@@ -52,6 +52,16 @@ Versión 0.4.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 - **Cambia los documentos en la tabla**, también los campos anidados, y revisa las órdenes antes de aplicarlas.
 - **Importa JSON y CSV** a una colección. Entiende los archivos de `mongoexport` y conserva los tipos.
 - **Pega tu cadena** `mongodb://` o `mongodb+srv://` y el formulario se rellena solo.
+
+### Ordenar las claves de Redis
+
+<img src="docs/imagenes/redis.png" alt="Las claves de Redis en carpetas a la izquierda y, a la derecha, la tabla con su tipo, su caducidad y su valor">
+
+- **Explora las claves en carpetas**, con un icono para cada tipo.
+- **Escribe cualquier orden**, con sugerencias de claves, campos y opciones.
+- **Cambia los valores en la tabla**, también los de listas, conjuntos, hashes, streams y JSON, y revisa las órdenes antes de aplicarlas.
+- **Escucha** lo que pasa con `SUBSCRIBE` y `MONITOR`.
+- **Exporta e importa** claves de todos los tipos en JSON o CSV, con su caducidad.
 
 ### Tener todas tus conexiones a mano
 

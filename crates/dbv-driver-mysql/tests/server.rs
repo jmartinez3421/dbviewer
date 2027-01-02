@@ -504,7 +504,7 @@ async fn the_preview_reads_objects_with_awkward_names() {
         run(&mut *session, text).await.unwrap();
     }
     let object = ["Mis `Datos`".to_owned(), "select.a`b".to_owned()];
-    let preview = MySqlConnector.preview(&object);
+    let preview = MySqlConnector.preview(&object, ObjectKind::Table);
     let output = run(&mut *session, &preview).await.unwrap();
     assert_eq!(output.rows, [[Value::Int(7)]]);
 }

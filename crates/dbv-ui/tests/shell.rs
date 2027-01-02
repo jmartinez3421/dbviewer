@@ -9,8 +9,8 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, SessionState, Stage,
-        Target, TestReport, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, ProgramKind, Session,
+        SessionState, Stage, Target, TestReport, TunnelAuth,
     },
     edit::ChangeSql,
     error::{DbError, ErrorKind},
@@ -55,8 +55,8 @@ impl Connector for FakePostgres {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.0.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.0.preview(object, kind)
     }
 
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
@@ -192,6 +192,35 @@ fn a_mongodb_without_users_is_saved(cx: &mut TestAppContext) {
     assert!(f.shows("localhost, localhost:27018"));
     let saved = stores.workspace.list().unwrap();
     assert_eq!(saved[0].target.options["tls"], "disable");
+}
+
+#[gpui_kit::test]
+fn a_redis_address_fills_the_form(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    f.click("new");
+    f.write("host", "rediss://:cl%40ve@claves.ejemplo.net:6390/3");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+    let saved = stores.workspace.list().unwrap();
+    let target = &saved[0].target;
+    assert_eq!(saved[0].engine, "redis");
+    assert_eq!((target.port, target.database.as_str()), (6390, "3"));
+    assert_eq!(target.options["tls"], "verify-full");
+    // Con contraseña y sin usuario, Redis entiende este.
+    assert_eq!(target.user, "default");
+    assert!(!format!("{saved:?}").contains("cl@ve"));
+    let secret = stores.secrets.get(&saved[0].id, SecretKind::Database);
+    assert_eq!(secret.unwrap().unwrap().expose(), "cl@ve");
+
+    f.click("new");
+    f.write("host", "redis://localhost");
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("profile", 1_usize)));
+    let saved = stores.workspace.list().unwrap();
+    let local = saved.iter().find(|saved| saved.target.host == "localhost");
+    let target = &local.unwrap().target;
+    assert_eq!((target.port, target.user.as_str()), (6379, ""));
+    assert_eq!(target.options["tls"], "disable");
 }
 
 #[gpui_kit::test]

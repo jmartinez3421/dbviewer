@@ -84,6 +84,12 @@ pub trait Changer: Send + Sync {
     /// Sentencia que aplica un cambio, sin separador al final.
     fn statement(&self, table: &Table, change: &Change) -> Result<String, String>;
 
+    /// Lugar de un cambio entre los demás, que por defecto van en el orden en que se
+    /// pidieron. Importa si unas filas se buscan por su posición.
+    fn rank(&self, _table: &Table, _change: &Change) -> i64 {
+        0
+    }
+
     /// `None` si guarda filas con columnas fijas.
     fn documents(&self) -> Option<&dyn Documents> {
         None

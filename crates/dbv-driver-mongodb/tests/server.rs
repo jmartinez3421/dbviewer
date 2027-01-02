@@ -746,7 +746,7 @@ async fn the_explorer_shows_what_there_is() {
     assert!(s.keys(&object("vista")).await.unwrap().is_empty());
     assert!(s.keys(&object("nada")).await.unwrap().is_empty());
 
-    let preview = MongoConnector.preview(&object("stats"));
+    let preview = MongoConnector.preview(&object("stats"), ObjectKind::View);
     assert_eq!(one(s, &preview).await.rows[0][0], Value::Int(1));
 
     // Lo que crea una colección sirve para crearla de nuevo.

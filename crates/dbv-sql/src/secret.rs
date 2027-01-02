@@ -13,6 +13,9 @@ pub fn defines_secret(statement: &str, syntax: &Syntax) -> bool {
     if syntax.language == Language::MongoDb {
         return dbv_mql::effect::defines_secret(statement);
     }
+    if syntax.language == Language::Redis {
+        return dbv_rql::effect::defines_secret(statement);
+    }
     let text = statement.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
     // Almacén de secretos de Supabase.
@@ -43,6 +46,7 @@ pub fn without_secrets(text: String, syntax: &Syntax) -> String {
             clean.push_str(match syntax.language {
                 Language::Sql => "-- ",
                 Language::MongoDb => "// ",
+                Language::Redis => "# ",
             });
             clean.push_str(REMOVED);
             copied = range.end;

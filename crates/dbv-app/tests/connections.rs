@@ -10,8 +10,8 @@ use dbv_app::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
-        TestReport, Tunnel, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Secret, Session, SessionState,
+        Stage, Target, TestReport, Tunnel, TunnelAuth,
     },
     error::{DbError, ErrorKind},
     favorites::{Favorite, Naming},
@@ -49,8 +49,8 @@ impl Connector for Strict {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.0.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.0.preview(object, kind)
     }
 
     fn namespace(&self, target: &Target) -> Vec<String> {

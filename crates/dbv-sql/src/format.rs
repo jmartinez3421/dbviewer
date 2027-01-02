@@ -7,8 +7,8 @@
 use dbv_core::capabilities::{Language, Syntax};
 use sqlformat::{Dialect, FormatOptions, QueryParams};
 
-use crate::mongo;
 use crate::split::{Token, statements, tokens, words};
+use crate::{mongo, redis};
 
 /// Funciones de MySQL que dejan de serlo con un espacio antes del paréntesis.
 const NO_SPACE: &[&str] = &[
@@ -66,6 +66,9 @@ pub struct Formatted {
 pub fn format(text: &str, syntax: &Syntax) -> Formatted {
     if syntax.language == Language::MongoDb {
         return mongo::format(text);
+    }
+    if syntax.language == Language::Redis {
+        return redis::format(text);
     }
     let mut out = String::with_capacity(text.len() * 2);
     let (mut copied, mut skipped) = (0, 0);

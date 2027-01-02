@@ -19,6 +19,7 @@ use dbv_driver_mock::{MockConnector, Profile};
 use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
+use dbv_driver_redis::RedisConnector;
 use dbv_sql as _;
 use dbv_storage::{
     files::LocalDisk, secrets::SystemSecrets, spill::EncryptedSpills, workspace::Workspace,
@@ -77,6 +78,7 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
             Arc::new(PostgresConnector),
             Arc::new(MySqlConnector),
             Arc::new(MongoConnector),
+            Arc::new(RedisConnector),
         ],
         workspace.clone(),
         Arc::new(SystemSecrets::new()),

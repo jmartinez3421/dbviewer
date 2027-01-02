@@ -14,7 +14,7 @@ use dbv_sql::{
 };
 use tokio::{runtime::Handle, sync::watch, time::timeout};
 
-use crate::{connections::finished, explorer::Catalog};
+use crate::{connections::finished, explorer::Catalog, redis::type_name};
 
 /// Las que caben en una lista que se pueda mirar. Escribir más la reduce.
 const MAX_SUGGESTIONS: usize = 50;
@@ -103,8 +103,10 @@ impl Completer {
     }
 
     async fn find_all(&self, text: &str, cursor: usize) -> Suggestions {
-        if self.syntax.language == Language::MongoDb {
-            return self.find_mongo(text, cursor).await;
+        match self.syntax.language {
+            Language::Sql => {}
+            Language::MongoDb => return self.find_mongo(text, cursor).await,
+            Language::Redis => return self.find_redis(text, cursor).await,
         }
         let Some(context) = context(text, cursor, &self.syntax) else {
             return Suggestions::default();
@@ -313,6 +315,9 @@ impl Completer {
 
     /// Localiza un objeto escrito entero o sin su esquema, sin distinguir mayúsculas.
     pub(crate) async fn find(&self, written: &[String]) -> Option<(Vec<String>, ObjectKind)> {
+        if self.syntax.language == Language::Redis {
+            return self.find_key(&written.concat()).await;
+        }
         let inside = [self.namespace.as_slice(), written].concat();
         for path in [inside.as_slice(), written] {
             let mut found: Option<(Vec<String>, ObjectKind)> = None;
@@ -345,6 +350,7 @@ impl Completer {
                 ObjectKind::Table => "tabla",
                 ObjectKind::View => "vista",
                 ObjectKind::Collection => "colección",
+                ObjectKind::Key(kind) => type_name(*kind),
             };
             self.name(name, detail, Kind::Table)
         };

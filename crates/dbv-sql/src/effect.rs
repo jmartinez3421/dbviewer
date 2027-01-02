@@ -3,8 +3,8 @@
 
 use dbv_core::capabilities::{Language, Syntax};
 
-use crate::mongo;
 use crate::split::{Token, tokens, words};
+use crate::{mongo, redis};
 
 /// Indica si alguna de las sentencias, ejecutadas en orden, confirmaría por su cuenta
 /// cambios que aún se podían revertir. `open` es si ya hay una transacción y `manual`,
@@ -95,6 +95,9 @@ pub fn restructures(text: &str, syntax: &Syntax) -> bool {
     if syntax.language == Language::MongoDb {
         return dbv_mql::effect::restructures(text);
     }
+    if syntax.language == Language::Redis {
+        return dbv_rql::effect::restructures(text);
+    }
     let text = text.to_ascii_lowercase();
     let first = words(&text, syntax).next();
     first.is_some_and(|word| matches!(word, "create" | "alter" | "drop" | "rename"))
@@ -117,6 +120,9 @@ pub enum Danger {
 pub fn danger(text: &str, syntax: &Syntax) -> Option<Danger> {
     if syntax.language == Language::MongoDb {
         return mongo::danger(text);
+    }
+    if syntax.language == Language::Redis {
+        return redis::danger(text);
     }
     let text = text.to_ascii_lowercase();
     let mut all = words(&text, syntax);

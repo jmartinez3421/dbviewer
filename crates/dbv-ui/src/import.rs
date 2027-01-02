@@ -5,7 +5,7 @@ use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 use dbv_app::import::{
     Destination, End, Import, Importer, Layout, Open, Progress, Rows, Script, Sheet,
 };
-use dbv_core::edit::FieldKind;
+use dbv_core::{capabilities::Language, edit::FieldKind};
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
@@ -223,6 +223,10 @@ impl ImportView {
     fn title(&self) -> String {
         let file = self.path.file_name().unwrap_or_default().to_string_lossy();
         let title = match &self.target {
+            Some(target) if target.is_empty() => format!("Importar {file}"),
+            Some(target) if self.importer.syntax().language == Language::Redis => {
+                format!("Importar {file} en {}", target.concat())
+            }
             Some(target) => format!("Importar {file} en {}", target.join(".")),
             None => format!("Ejecutar {file}"),
         };
@@ -253,6 +257,9 @@ impl ImportView {
                         "Parte de lo que ya se había ejecutado no se ha revertido.",
                         Tone::Warning,
                     ),
+                    true if !self.importer.is_atomic() => {
+                        ("Lo que ya se había importado se queda.", Tone::Warning)
+                    }
                     true => (
                         "No se ha podido quitar todo lo que ya se había añadido.",
                         Tone::Warning,
@@ -309,6 +316,11 @@ impl ImportView {
             }
         } else if let Content::Rows { to, .. } = &self.content {
             warnings.push(match to {
+                Destination::Table { .. } if !self.importer.is_atomic() => {
+                    "Si algo falla, lo que ya se hubiera importado se queda. Lo que ya existe no \
+                     se cambia."
+                        .to_owned()
+                }
                 Destination::Table { .. } => "Se añaden todas las filas o ninguna.".to_owned(),
                 Destination::Documents { .. } => {
                     "Si algo falla, se quitan los documentos que ya se hubieran añadido.".to_owned()

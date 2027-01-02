@@ -36,8 +36,9 @@ pub trait Connector: Send + Sync {
     /// Cómo se escriben sus scripts.
     fn syntax(&self) -> Syntax;
 
-    /// Consulta que lee todas las filas de un objeto, dado por su ruta completa.
-    fn preview(&self, object: &[String]) -> String;
+    /// Consulta que lee todas las filas de un objeto, dado por su ruta completa. Un almacén
+    /// de claves también lee así las que hay en un contenedor.
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String;
 
     /// Cómo se escribe el SQL que cambia filas sueltas. `None` si el motor no lo admite.
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {
@@ -361,6 +362,8 @@ pub struct Cursor(pub String);
 pub struct Listing {
     pub objects: Vec<Object>,
     pub next: Option<Cursor>,
+    /// Algo que hay que saber del listado, como que no está entero.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,6 +379,22 @@ pub enum ObjectKind {
     Table,
     View,
     Collection,
+    /// Una clave de un almacén de claves y valores.
+    Key(ValueKind),
+}
+
+/// Lo que guarda una clave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueKind {
+    Text,
+    Hash,
+    List,
+    Set,
+    SortedSet,
+    Stream,
+    Json,
+    /// Una clase que el conector no conoce.
+    Other,
 }
 
 impl ObjectKind {

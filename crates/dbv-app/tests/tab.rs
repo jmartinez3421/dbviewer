@@ -17,8 +17,8 @@ use dbv_app::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Session, SessionState, Stage,
+        Target, TestReport,
     },
     edit::ChangeSql,
     error::ErrorKind,
@@ -46,8 +46,8 @@ impl Connector for Counting {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.inner.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.inner.preview(object, kind)
     }
 
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {

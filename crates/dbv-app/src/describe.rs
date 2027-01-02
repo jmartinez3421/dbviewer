@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use dbv_core::connector::BoxFuture;
+use dbv_core::{capabilities::Language, connector::BoxFuture};
 use dbv_sql::{
     functions::function,
     roles::{Name, Role, Statement, TableUse, read, segments},
@@ -68,6 +68,9 @@ impl Completer {
         if *role == Role::Function {
             let found = function(&text[range.clone()], &self.syntax)?;
             let title = match found.arguments {
+                Some(arguments) if self.syntax.language == Language::Redis => {
+                    format!("{} {arguments}", found.name)
+                }
                 Some(arguments) => format!("{}({arguments})", found.name),
                 None => found.name.to_owned(),
             };
@@ -129,7 +132,10 @@ impl Completer {
         columns.truncate(MAX_COLUMNS);
         Some(Description {
             range,
-            title: path.join("."),
+            title: match self.syntax.language {
+                Language::Redis => path.concat(),
+                _ => path.join("."),
+            },
             columns,
             more,
         })

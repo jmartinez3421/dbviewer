@@ -6,9 +6,10 @@
 use std::{future::pending, panic::resume_unwind, sync::Arc, time::Duration};
 
 use dbv_core::{
+    capabilities::Language,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
-        TestReport,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Secret, Session, SessionState,
+        Stage, Target, TestReport,
     },
     error::{DbError, ErrorKind},
     files::Disk,
@@ -126,6 +127,15 @@ impl Source {
         }
     }
 
+    /// Cómo se llama un objeto fuera del árbol. El nombre de una clave incluye sus carpetas.
+    pub fn title(&self, path: &[String]) -> String {
+        let (_, inside) = self.locate(path);
+        match self.connector.syntax().language {
+            Language::Redis if !inside.is_empty() => inside.concat(),
+            _ => path.last().cloned().unwrap_or_default(),
+        }
+    }
+
     /// Sus datos son los de verdad.
     pub fn is_production(&self) -> bool {
         self.production
@@ -184,8 +194,8 @@ impl Source {
     }
 
     /// Consulta que lee todas las filas de un objeto, dentro de su base de datos.
-    pub fn preview(&self, object: &[String]) -> String {
-        self.connector.preview(object)
+    pub fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.connector.preview(object, kind)
     }
 }
 

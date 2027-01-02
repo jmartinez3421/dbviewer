@@ -36,6 +36,10 @@ pub fn origin(columns: &[Column], statement: &str, syntax: &Syntax) -> Result<Ve
                 "Solo se pueden editar los documentos de un find() que pida sus \
                                   campos tal como están."
             }
+            Language::Redis => {
+                "Solo se puede editar una clave entera, leída con GET, HGETALL, LRANGE, SMEMBERS, \
+                 ZRANGE … WITHSCORES, XRANGE o JSON.GET, o la lista que da KEYS."
+            }
             Language::Sql => "Solo se pueden editar las filas de un SELECT sobre una única tabla.",
         }
         .into()),
@@ -148,12 +152,17 @@ impl Editable {
         }))
     }
 
-    /// Las sentencias que hacen los cambios, en el orden en que se pidieron, con su fila.
+    /// Las sentencias que hacen los cambios, con su fila. Van en el orden en que se pidieron,
+    /// salvo que el motor necesite otro.
     pub fn plan(&self, changes: &Changes) -> Result<Vec<(RowId, String)>, String> {
         let mut entries: Vec<_> = changes.state.rows.iter().collect();
         entries.sort_by_key(|(_, entry)| entry.turn);
-        let plan = entries.into_iter().map(|(row, entry)| {
-            let change = self.change(entry);
+        let changes = entries.into_iter();
+        let mut changes: Vec<_> = changes
+            .map(|(row, entry)| (row, self.change(entry)))
+            .collect();
+        changes.sort_by_key(|(_, change)| self.changer.rank(&self.table, change));
+        let plan = changes.into_iter().map(|(row, change)| {
             let text = self.changer.statement(&self.table, &change)?;
             Ok((*row, text))
         });
