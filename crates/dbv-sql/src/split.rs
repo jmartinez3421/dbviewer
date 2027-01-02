@@ -7,13 +7,16 @@ use std::ops::Range;
 
 use dbv_core::capabilities::{Language, Syntax};
 
-use crate::mongo;
+use crate::{mongo, redis};
 
 /// Lugar de cada sentencia, sin el separador ni los espacios de alrededor. Los
 /// comentarios de delante forman parte de ella; los que están solos se ignoran.
 pub fn statements(text: &str, syntax: &Syntax) -> Vec<Range<usize>> {
     if syntax.language == Language::MongoDb {
         return dbv_mql::split::statements(text);
+    }
+    if syntax.language == Language::Redis {
+        return dbv_rql::lex::statements(text);
     }
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
@@ -73,6 +76,9 @@ pub fn at(statements: &[Range<usize>], cursor: usize) -> Option<usize> {
 pub fn statement_is(statement: &str, word: &str, syntax: &Syntax) -> bool {
     if syntax.language == Language::MongoDb {
         return mongo::first_word(statement) == Some(word);
+    }
+    if syntax.language == Language::Redis {
+        return redis::first_word(statement).is_some_and(|first| first.eq_ignore_ascii_case(word));
     }
     let mut tokens =
         tokens(statement, syntax).skip_while(|(token, _)| matches!(token, Token::Space));

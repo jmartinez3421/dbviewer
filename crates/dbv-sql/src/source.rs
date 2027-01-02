@@ -16,6 +16,9 @@ pub fn single_table(statement: &str, syntax: &Syntax) -> Option<String> {
     if syntax.language == Language::MongoDb {
         return collection(statement);
     }
+    if syntax.language == Language::Redis {
+        return dbv_rql::source::read(statement).map(|source| dbv_rql::write::name(&source.key));
+    }
     let mut depth = 0_usize;
     let mut started = false;
     // `None` antes de `from` y `Some(false)` detrás de sus tablas.

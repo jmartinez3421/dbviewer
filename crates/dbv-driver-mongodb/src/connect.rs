@@ -50,7 +50,7 @@ impl Connector for MongoConnector {
         Some(&MongoChanges)
     }
 
-    fn preview(&self, object: &[String]) -> String {
+    fn preview(&self, object: &[String], _: ObjectKind) -> String {
         match object {
             [database, name] => format!("{}.find({{}})", path(database, name)),
             _ => "show dbs".into(),

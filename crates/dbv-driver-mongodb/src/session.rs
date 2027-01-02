@@ -399,6 +399,7 @@ impl Session for MongoSession {
             Ok(Listing {
                 objects,
                 next: None,
+                note: None,
             })
         })
     }

@@ -14,6 +14,7 @@ use sqlparser::{
 use crate::{
     mongo,
     parts::{Part, parts},
+    redis,
     split::tokens,
 };
 
@@ -93,6 +94,9 @@ const COMMON: &[&str] = &[
 pub fn problem(text: &str, range: Range<usize>, syntax: &Syntax) -> Option<Problem> {
     if syntax.language == Language::MongoDb {
         return mongo::problem(text, range);
+    }
+    if syntax.language == Language::Redis {
+        return redis::problem(text, range);
     }
     let dialect: &dyn Dialect = match (syntax.dollar_quotes, syntax.backticks) {
         (true, _) => &PostgreSqlDialect {},

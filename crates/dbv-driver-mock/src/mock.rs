@@ -158,7 +158,7 @@ impl Connector for MockConnector {
         self.syntax
     }
 
-    fn preview(&self, _: &[String]) -> String {
+    fn preview(&self, _: &[String], _: ObjectKind) -> String {
         "rows 1000".into()
     }
 
@@ -415,12 +415,14 @@ impl Session for MockSession {
                 return Ok(Listing {
                     objects,
                     next: None,
+                    note: None,
                 });
             }
             if parent != ["principal"] {
                 return Ok(Listing {
                     objects: vec![],
                     next: None,
+                    note: None,
                 });
             }
             let start = match cursor {
@@ -437,7 +439,11 @@ impl Session for MockSession {
                 .map(|name| Object { name, kind: leaf })
                 .collect();
             let next = (end < self.tables).then(|| Cursor(end.to_string()));
-            Ok(Listing { objects, next })
+            Ok(Listing {
+                objects,
+                next,
+                note: None,
+            })
         })
     }
 

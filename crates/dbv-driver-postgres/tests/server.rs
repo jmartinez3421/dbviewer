@@ -472,7 +472,7 @@ async fn the_preview_reads_objects_with_awkward_names() {
         run(&mut *session, text).await.unwrap();
     }
     let object = [r#"Mis "Datos""#.to_owned(), r#"select.a"b"#.to_owned()];
-    let preview = PostgresConnector.preview(&object);
+    let preview = PostgresConnector.preview(&object, ObjectKind::Table);
     let output = run(&mut *session, &preview).await.unwrap();
     assert_eq!(output.rows, [[Value::Int(7)]]);
 }

@@ -49,8 +49,8 @@ impl Connector for Strict {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.0.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.0.preview(object, kind)
     }
 
     fn namespace(&self, target: &Target) -> Vec<String> {

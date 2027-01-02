@@ -184,8 +184,8 @@ impl Source {
     }
 
     /// Consulta que lee todas las filas de un objeto, dentro de su base de datos.
-    pub fn preview(&self, object: &[String]) -> String {
-        self.connector.preview(object)
+    pub fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.connector.preview(object, kind)
     }
 }
 

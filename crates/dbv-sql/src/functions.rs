@@ -5,6 +5,7 @@ use dbv_core::capabilities::{Language, Syntax};
 use crate::{
     mongo,
     parts::{Part, parts},
+    redis,
     split::{at, statements},
 };
 
@@ -132,6 +133,9 @@ pub fn function(name: &str, syntax: &Syntax) -> Option<Function> {
     if syntax.language == Language::MongoDb {
         return mongo::function(name);
     }
+    if syntax.language == Language::Redis {
+        return redis::function(name);
+    }
     let mut all = functions(syntax).copied();
     all.find(|function| function.name.eq_ignore_ascii_case(name))
 }
@@ -140,6 +144,9 @@ pub fn function(name: &str, syntax: &Syntax) -> Option<Function> {
 pub fn call(text: &str, cursor: usize, syntax: &Syntax) -> Option<(Function, usize)> {
     if syntax.language == Language::MongoDb {
         return mongo::call(text, cursor);
+    }
+    if syntax.language == Language::Redis {
+        return redis::call(text, cursor);
     }
     let all = statements(text, syntax);
     let range = all[at(&all, cursor)?].clone();

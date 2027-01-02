@@ -1849,6 +1849,7 @@ dependencies = [
  "dbv-core",
  "dbv-driver-mock",
  "dbv-mql",
+ "dbv-rql",
  "dbv-sql",
  "getrandom 0.4.4",
  "serde",
@@ -1917,7 +1918,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbv-driver-redis"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "dbv-core",
+ "dbv-driver-mock",
+ "dbv-rql",
+ "dbv-transport",
+ "percent-encoding",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "dbv-mql"
+version = "0.0.0"
+
+[[package]]
+name = "dbv-rql"
 version = "0.0.0"
 
 [[package]]
@@ -1926,6 +1950,7 @@ version = "0.0.0"
 dependencies = [
  "dbv-core",
  "dbv-mql",
+ "dbv-rql",
  "sqlformat",
  "sqlparser",
 ]

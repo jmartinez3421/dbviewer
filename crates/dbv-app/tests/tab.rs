@@ -46,8 +46,8 @@ impl Connector for Counting {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.inner.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.inner.preview(object, kind)
     }
 
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {

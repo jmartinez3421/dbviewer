@@ -55,8 +55,8 @@ impl Connector for FakePostgres {
         Syntax::default()
     }
 
-    fn preview(&self, object: &[String]) -> String {
-        self.0.preview(object)
+    fn preview(&self, object: &[String], kind: ObjectKind) -> String {
+        self.0.preview(object, kind)
     }
 
     fn change_sql(&self) -> Option<&'static dyn ChangeSql> {

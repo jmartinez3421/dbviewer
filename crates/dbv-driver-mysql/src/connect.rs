@@ -31,7 +31,7 @@ impl Connector for MySqlConnector {
         Syntax::MYSQL
     }
 
-    fn preview(&self, object: &[String]) -> String {
+    fn preview(&self, object: &[String], _: ObjectKind) -> String {
         let path: Vec<_> = object.iter().map(|name| quote(name)).collect();
         format!("select * from {}", path.join("."))
     }

@@ -40,6 +40,8 @@ pub enum Language {
     Sql,
     /// El de su consola. Las demás reglas de [`Syntax`] no le afectan.
     MongoDb,
+    /// El de su consola, con una orden en cada línea.
+    Redis,
 }
 
 /// Reglas para leer un script, separar sus sentencias y saber qué harían.
@@ -92,6 +94,12 @@ impl Syntax {
         delimiter_command: false,
         ddl_commits: false,
         explain: "explain ",
+    };
+
+    pub const REDIS: Self = Self {
+        language: Language::Redis,
+        explain: "",
+        ..Self::MONGODB
     };
 
     pub const MYSQL: Self = Self {

@@ -10,6 +10,7 @@ use dbv_core::capabilities::{Language, Syntax};
 use crate::{
     mongo,
     parts::{Part, parts},
+    redis,
     split::statements,
 };
 
@@ -84,6 +85,9 @@ pub fn segments(text: &str, syntax: &Syntax) -> Vec<Range<usize>> {
 pub fn read(text: &str, range: Range<usize>, syntax: &Syntax) -> Statement {
     if syntax.language == Language::MongoDb {
         return mongo::read(text, range);
+    }
+    if syntax.language == Language::Redis {
+        return redis::read(text, range);
     }
     let mut reader = Reader {
         text,
