@@ -73,6 +73,12 @@ Versión 0.5.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 - **Un color para cada una**, el que elijas, también a la vista mientras trabajas en ella.
 - **Conexiones de producción** bien marcadas, que piden confirmación antes de un `drop` o un `delete` sin `where`.
 
+<details>
+<summary>Ver la importación desde DBeaver</summary>
+<br>
+<img src="docs/imagenes/dbeaver.png" alt="Las conexiones encontradas en DBeaver, con casillas para elegir cuáles importar y los scripts de cada una">
+</details>
+
 ### Elegir cómo se ve
 
 <img src="docs/imagenes/temas.png" alt="La misma consulta en seis temas del editor, dos claros y cuatro oscuros">
@@ -108,7 +114,9 @@ Cuando haya una versión nueva, Ferroquery te avisará y se actualizará sola si
 ### 0.5.0
 
 - Redis: explorar las claves en carpetas, ejecutar cualquier orden, editar, importar y exportar.
+- Importar de DBeaver las conexiones de PostgreSQL y MySQL, con sus contraseñas, túneles SSH y scripts.
 - Cada conexión lleva el logotipo de su tecnología y el color que elijas.
+- PostgreSQL: cada archivo SQL recuerda su base de datos, y se puede cifrar solo si el servidor lo admite.
 
 ### 0.4.0
 
