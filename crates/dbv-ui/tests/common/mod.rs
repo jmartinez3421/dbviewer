@@ -164,6 +164,14 @@ impl Fixture<'_> {
         })
     }
 
+    /// Está elegido, entre varios.
+    pub fn checked(&mut self, id: impl Into<gpui_kit::ElementId>) -> bool {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).checked() == Some(true)
+        })
+    }
+
     pub fn is_open(&mut self) -> bool {
         self.cx.run_until_parked();
         let window = self.window;

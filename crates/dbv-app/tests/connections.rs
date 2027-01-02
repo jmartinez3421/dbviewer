@@ -136,6 +136,7 @@ fn profile(password: PasswordMode) -> Profile {
         password,
         history: true,
         production: false,
+        color: None,
     }
 }
 
