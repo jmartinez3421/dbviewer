@@ -97,6 +97,38 @@ const MYSQL: &[Function] = &[
     f("year", "fecha"),
 ];
 
+#[rustfmt::skip]
+const SQLSERVER: &[Function] = &[
+    f("abs", "número"), f("avg", "expresión"), f("ceiling", "número"), f("charindex", "busca, texto, desde"),
+    f("checksum", "valor, …"), f("choose", "posición, valor, …"), f("coalesce", "valor, alternativa, …"),
+    f("concat", "valor, …"), f("concat_ws", "separador, valor, …"), f("convert", "tipo, valor, estilo"),
+    f("count", "expresión"), f("count_big", "expresión"), bare("current_timestamp"), bare("current_user"),
+    f("datalength", "expresión"), f("dateadd", "unidad, cantidad, fecha"),
+    f("datediff", "unidad, desde, hasta"), f("datediff_big", "unidad, desde, hasta"),
+    f("datefromparts", "año, mes, día"), f("datename", "unidad, fecha"), f("datepart", "unidad, fecha"),
+    f("datetrunc", "unidad, fecha"), f("day", "fecha"), f("db_id", "'base'"), f("db_name", "id"),
+    f("dense_rank", ""), f("eomonth", "fecha, meses"), f("error_message", ""), f("error_number", ""),
+    f("exp", "número"), f("first_value", "expresión"), f("floor", "número"), f("format", "valor, 'formato', 'cultura'"),
+    f("getdate", ""), f("getutcdate", ""), f("greatest", "valor, …"), f("hashbytes", "'algoritmo', valor"),
+    f("iif", "condición, si, si_no"), f("isdate", "texto"), f("isjson", "texto"),
+    f("isnull", "valor, alternativa"), f("isnumeric", "texto"), f("json_modify", "json, 'ruta', valor"),
+    f("json_query", "json, 'ruta'"), f("json_value", "json, 'ruta'"), f("lag", "expresión, filas, alternativa"),
+    f("last_value", "expresión"), f("lead", "expresión, filas, alternativa"), f("least", "valor, …"),
+    f("left", "texto, largo"), f("len", "texto"), f("log", "número, base"), f("lower", "texto"),
+    f("ltrim", "texto"), f("max", "expresión"), f("min", "expresión"), f("month", "fecha"), f("newid", ""),
+    f("ntile", "grupos"), f("nullif", "valor, igual_a"), f("object_id", "'nombre', 'tipo'"),
+    f("object_name", "id"), f("openjson", "json, 'ruta'"), f("patindex", "'%patrón%', texto"),
+    f("percent_rank", ""), f("power", "base, exponente"), f("quotename", "nombre, comillas"), f("rand", "semilla"),
+    f("rank", ""), f("replace", "texto, busca, cambia"), f("replicate", "texto, veces"), f("reverse", "texto"),
+    f("right", "texto, largo"), f("round", "número, decimales"), f("row_number", ""), f("rtrim", "texto"),
+    f("scope_identity", ""), f("sign", "número"), f("space", "largo"), f("sqrt", "número"),
+    f("stdev", "expresión"), f("string_agg", "expresión, separador"), f("string_split", "texto, separador"),
+    f("stuff", "texto, desde, largo, cambia"), f("substring", "texto, desde, largo"), f("sum", "expresión"),
+    f("switchoffset", "fecha, zona"), bare("system_user"), f("sysdatetime", ""), f("sysdatetimeoffset", ""),
+    f("sysutcdatetime", ""), f("todatetimeoffset", "fecha, zona"), f("translate", "texto, letras, cambios"),
+    f("trim", "texto"), f("try_convert", "tipo, valor, estilo"), f("upper", "texto"), f("year", "fecha"),
+];
+
 /// Tipos que se sugieren detrás de `::` y en `cast(… as …)`.
 #[rustfmt::skip]
 const POSTGRES_TYPES: &[&str] = &[
@@ -111,17 +143,32 @@ const MYSQL_TYPES: &[&str] = &[
     "signed", "time", "unsigned", "year",
 ];
 
+#[rustfmt::skip]
+const SQLSERVER_TYPES: &[&str] = &[
+    "bigint", "binary", "bit", "char", "date", "datetime", "datetime2", "datetimeoffset", "decimal",
+    "float", "int", "json", "money", "nchar", "numeric", "nvarchar", "nvarchar(max)", "real",
+    "smalldatetime", "smallint", "smallmoney", "sql_variant", "time", "tinyint", "uniqueidentifier",
+    "varbinary", "varchar", "varchar(max)", "xml",
+];
+
 pub fn functions(syntax: &Syntax) -> impl Iterator<Item = &'static Function> {
     let own = match (syntax.dollar_quotes, syntax.backticks) {
         (true, _) => POSTGRES,
         (_, true) => MYSQL,
         _ => &[],
     };
-    COMMON.iter().chain(own)
+    // Muchas de las comunes no existen en SQL Server.
+    let (common, own) = match syntax.brackets {
+        true => (SQLSERVER, &[][..]),
+        false => (COMMON, own),
+    };
+    common.iter().chain(own)
 }
 
 pub fn types(syntax: &Syntax) -> &'static [&'static str] {
-    if syntax.backticks {
+    if syntax.brackets {
+        SQLSERVER_TYPES
+    } else if syntax.backticks {
         MYSQL_TYPES
     } else {
         POSTGRES_TYPES

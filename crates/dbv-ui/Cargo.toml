@@ -17,6 +17,7 @@ dbv-driver-mongodb.workspace = true
 dbv-driver-mysql.workspace = true
 dbv-driver-postgres.workspace = true
 dbv-driver-redis.workspace = true
+dbv-driver-sqlserver.workspace = true
 dbv-sql.workspace = true
 dbv-storage.workspace = true
 dbv-transport.workspace = true

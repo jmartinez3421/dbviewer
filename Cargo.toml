@@ -16,6 +16,7 @@ dbv-driver-mongodb = { path = "crates/dbv-driver-mongodb" }
 dbv-driver-mysql = { path = "crates/dbv-driver-mysql" }
 dbv-driver-postgres = { path = "crates/dbv-driver-postgres" }
 dbv-driver-redis = { path = "crates/dbv-driver-redis" }
+dbv-driver-sqlserver = { path = "crates/dbv-driver-sqlserver" }
 dbv-mql = { path = "crates/dbv-mql" }
 dbv-rql = { path = "crates/dbv-rql" }
 dbv-sql = { path = "crates/dbv-sql" }
@@ -36,6 +37,8 @@ keyring-core = "1"
 # La misma que usa el editor de gpui-kit.
 lsp-types = "0.97"
 mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
+# Sin sus opciones usa el TLS del sistema en todas partes. No hace falta entrar con Windows.
+mssql-tds = { version = "0.5", default-features = false }
 mysql_async = { version = "0.37", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 percent-encoding = "2.3"

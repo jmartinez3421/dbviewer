@@ -279,6 +279,11 @@ impl Inserts {
         let fallback = [fallback.to_owned()];
         let path = table.map_or(&fallback[..], |table| &table.path);
         // Así las filas se pueden llevar a otra base de datos.
+        let path = match path {
+            // En SQL Server también lleva la base de datos.
+            [_, inside @ ..] if inside.len() == 2 => inside,
+            _ => path,
+        };
         let path = match path.strip_prefix(namespace) {
             Some(rest) if !rest.is_empty() => rest,
             _ => path,
@@ -306,13 +311,13 @@ impl Inserts {
     }
 
     /// Lo que va detrás de una fila, o de la última.
-    fn close(&mut self, last: bool) -> &'static str {
+    fn close(&mut self, last: bool) -> String {
         let full = self.rows >= INSERT_ROWS || self.bytes >= INSERT_BYTES;
         if self.rows == 0 || !(full || last) {
-            return "";
+            return String::new();
         }
         (self.rows, self.bytes) = (0, 0);
-        ";\n"
+        format!("{};\n", self.insert.tail())
     }
 }
 

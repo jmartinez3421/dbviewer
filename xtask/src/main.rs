@@ -18,6 +18,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("dbv-transport", &["dbv-core"]),
     ("dbv-driver-postgres", &["dbv-core", "dbv-transport"]),
     ("dbv-driver-mysql", &["dbv-core", "dbv-transport"]),
+    ("dbv-driver-sqlserver", &["dbv-core", "dbv-transport"]),
     (
         "dbv-driver-mongodb",
         &["dbv-core", "dbv-mql", "dbv-transport"],
@@ -38,6 +39,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "dbv-driver-mock",
             "dbv-driver-mongodb",
             "dbv-driver-mysql",
+            "dbv-driver-sqlserver",
             "dbv-driver-postgres",
             "dbv-driver-redis",
             "dbv-sql",

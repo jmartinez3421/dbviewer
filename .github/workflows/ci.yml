@@ -47,6 +47,15 @@ jobs:
           done
           exit 1
       - run: cargo test -p dbv-driver-mongodb --locked -- --ignored
+      - name: Arrancar SQL Server
+        run: |
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Clave_2027 mcr.microsoft.com/mssql/server:2022-latest
+          for _ in $(seq 60); do
+            docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Clave_2027 -Q 'select 1' && exit 0
+            sleep 2
+          done
+          exit 1
+      - run: cargo test -p dbv-driver-sqlserver --locked -- --ignored
       # El último, y uno antiguo con contraseña, que no conoce RESP3.
       - name: Arrancar Redis
         run: |

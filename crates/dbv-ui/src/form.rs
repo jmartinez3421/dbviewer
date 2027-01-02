@@ -30,6 +30,7 @@ use crate::{icons, style};
 
 const MONGODB: &str = "mongodb";
 const REDIS: &str = "redis";
+const SQLSERVER: &str = "sqlserver";
 
 struct Engine {
     id: &'static str,
@@ -37,7 +38,7 @@ struct Engine {
     port: u16,
 }
 
-const ENGINES: [Engine; 4] = [
+const ENGINES: [Engine; 5] = [
     Engine {
         id: "postgres",
         label: "PostgreSQL o Supabase",
@@ -47,6 +48,11 @@ const ENGINES: [Engine; 4] = [
         id: "mysql",
         label: "MySQL",
         port: 3306,
+    },
+    Engine {
+        id: SQLSERVER,
+        label: "SQL Server",
+        port: 1433,
     },
     Engine {
         id: MONGODB,
@@ -114,7 +120,8 @@ pub struct ConnectionForm {
     sentinel: bool,
     /// Nombre del grupo que vigilan esos Sentinel.
     group: Entity<InputState>,
-    /// El árbol enseña todas las bases de datos. Solo en PostgreSQL: los demás ya lo hacen.
+    /// El árbol enseña todas las bases de datos. Solo se elige en PostgreSQL y SQL
+    /// Server: los demás ya lo hacen.
     all_databases: bool,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
@@ -249,6 +256,10 @@ impl ConnectionForm {
 
     fn is_postgres(&self) -> bool {
         ENGINES[self.engine].id == "postgres"
+    }
+
+    fn is_sqlserver(&self) -> bool {
+        ENGINES[self.engine].id == SQLSERVER
     }
 
     fn is_mongo(&self) -> bool {
@@ -414,7 +425,12 @@ impl ConnectionForm {
             false => options.insert(sentinel::GROUP.into(), group),
         };
         // En Redis las bases de datos no tienen nombre: viéndolas se sabe cuáles se usan.
-        let all = self.all_databases && self.is_postgres() || self.is_redis();
+        let all = match ENGINES[self.engine].id {
+            // Sin elegir ninguna se entra en la del sistema, que no suele interesar.
+            SQLSERVER => self.all_databases || database.is_empty(),
+            "postgres" => self.all_databases,
+            id => id == REDIS,
+        };
         match all {
             true => options.insert(Target::ALL_DATABASES.into(), "true".into()),
             false => options.remove(Target::ALL_DATABASES),
@@ -566,7 +582,7 @@ impl ConnectionForm {
                 .items_center()
                 .gap_2()
                 .h(px(34.))
-                .px_3()
+                .px_2p5()
                 .border_1()
                 .border_color(border)
                 // Entre dos botones hay una sola raya, y el elegido tiene las suyas enteras:
@@ -779,7 +795,8 @@ fn describe(report: &TestReport) -> Vec<Message> {
     }
     if let Some((Stage::Tls, Err(_))) = report.stages.last() {
         let hint = "Si el certificado no es de una autoridad pública, indica su archivo. \
-                    En un servidor de tu propio equipo puedes elegir «Sin cifrar».";
+                    En un servidor de tu propio equipo puedes elegir «Cifrar sin comprobar» o, \
+                    si no lo admite, «Sin cifrar».";
         messages.push(Message::Info(hint.into()));
     }
     messages
@@ -902,7 +919,7 @@ impl Render for ConnectionForm {
                         database,
                         &self.database,
                     )))
-                    .when(self.is_postgres(), |form| {
+                    .when(self.is_postgres() || self.is_sqlserver(), |form| {
                         form.child(
                             Checkbox::new("all-databases")
                                 .label("Mostrar todas las bases de datos del servidor")
@@ -944,6 +961,7 @@ impl Render for ConnectionForm {
                             "postgres" => {
                                 "Archivo de la autoridad (opcional, hace falta en Supabase)"
                             }
+                            SQLSERVER => "Archivo del certificado del servidor (opcional)",
                             _ => "Archivo de la autoridad (opcional)",
                         };
                         form.child(row().child(field("authority", label, &self.authority)))

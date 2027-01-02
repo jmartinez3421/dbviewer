@@ -2,7 +2,10 @@
 
 use dbv_core::capabilities::{Language, Syntax};
 
-use crate::split::{statements, words};
+use crate::{
+    split::{statements, words},
+    tsql,
+};
 
 /// Ocupa el lugar de una sentencia que no se guarda.
 const REMOVED: &str = "Aquí había una sentencia con una contraseña, que no se guarda.\n";
@@ -15,6 +18,9 @@ pub fn defines_secret(statement: &str, syntax: &Syntax) -> bool {
     }
     if syntax.language == Language::Redis {
         return dbv_rql::effect::defines_secret(statement);
+    }
+    if syntax.brackets {
+        return tsql::defines_secret(statement);
     }
     let text = statement.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));

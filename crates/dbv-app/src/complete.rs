@@ -8,7 +8,8 @@ use dbv_core::{
 };
 use dbv_sql::{
     complete::{
-        Context, ForeignKey, KEYWORDS, Place, Table, context, foreign_key, identifier, quoted,
+        Context, ForeignKey, Place, Table, context, foreign_key, identifier, is_reserved, keywords,
+        quoted,
     },
     functions::{functions, types},
 };
@@ -199,7 +200,7 @@ impl Completer {
                     names.any(|taken| taken.eq_ignore_ascii_case(name))
                 };
                 let (table, called) = if short || taken(name) {
-                    let alias = alias(name, taken);
+                    let alias = alias(name, &self.syntax, taken);
                     (format!("{written} {alias}"), alias)
                 } else {
                     (written, self.identifier(name))
@@ -387,8 +388,7 @@ impl Completer {
     /// Palabras clave y funciones, en mayúsculas si se está escribiendo así.
     fn words(&self, context: &Context, text: &str) -> Vec<Suggestion> {
         let prefix = &context.prefix;
-        let keywords = KEYWORDS.iter();
-        let mut found: Vec<_> = keywords
+        let mut found: Vec<_> = keywords(&self.syntax)
             .map(|name| word(name, prefix, "", Kind::Word))
             .collect();
         if context.place == Place::Start {
@@ -438,7 +438,7 @@ fn clause(text: String) -> Suggestion {
 }
 
 /// Iniciales de una tabla que no use ya otra.
-fn alias(table: &str, taken: impl Fn(&str) -> bool) -> String {
+fn alias(table: &str, syntax: &Syntax, taken: impl Fn(&str) -> bool) -> String {
     let mut last = '_';
     let mut initials = String::new();
     for c in table.chars() {
@@ -451,7 +451,7 @@ fn alias(table: &str, taken: impl Fn(&str) -> bool) -> String {
     if initials.is_empty() {
         initials.push('t');
     }
-    let free = |alias: &String| !taken(alias) && !KEYWORDS.contains(&alias.as_str());
+    let free = |alias: &String| !taken(alias) && !is_reserved(alias, syntax);
     let numbered = (2..).map(|n| format!("{initials}{n}"));
     let mut names = std::iter::once(initials.clone()).chain(numbered);
     names.find(free).unwrap_or(initials)
@@ -495,7 +495,7 @@ fn rank(suggestion: &Suggestion, prefix: &str) -> Option<u8> {
     // `c.nombre` se busca como `nombre`.
     let name = match suggestion.kind {
         Kind::Column => label.rsplit('.').next().unwrap_or(&label),
-        Kind::Clause => label.trim_start_matches(['"', '`']),
+        Kind::Clause => label.trim_start_matches(['"', '`', '[']),
         _ => &label,
     };
     if name.starts_with(prefix) || label.starts_with(prefix) {

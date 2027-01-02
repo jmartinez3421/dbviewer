@@ -8,12 +8,13 @@ use std::ops::Range;
 use dbv_core::capabilities::{Language, Syntax};
 
 use crate::{
-    parts::{Part, parts, quote},
+    parts::{Part, closing, parts, quotes},
     split::{at, statements},
+    tsql,
 };
 
-/// Palabras que no sirven como nombre sin comillas ni como alias. También se sugieren.
-pub const KEYWORDS: &[&str] = &[
+/// Palabras que no sirven como nombre sin comillas ni como alias.
+const KEYWORDS: &[&str] = &[
     "all",
     "alter",
     "analyze",
@@ -100,6 +101,64 @@ pub const KEYWORDS: &[&str] = &[
     "with",
 ];
 
+/// De las anteriores, las que no son de SQL Server.
+const NOT_SQLSERVER: &[&str] = &[
+    "analyze",
+    "explain",
+    "false",
+    "ilike",
+    "interval",
+    "lateral",
+    "limit",
+    "natural",
+    "returning",
+    "true",
+    "using",
+    "window",
+];
+
+/// Las demás que SQL Server reserva.
+#[rustfmt::skip]
+const SQLSERVER: &[&str] = &[
+    "add", "authorization", "backup", "break", "browse", "bulk", "cascade", "checkpoint", "close",
+    "clustered", "coalesce", "collate", "compute", "contains", "containstable", "continue",
+    "convert", "current", "current_date", "current_time", "current_timestamp", "current_user",
+    "cursor", "database", "dbcc", "deallocate", "declare", "deny", "disk", "distributed",
+    "double", "dump", "errlvl", "escape", "exec", "execute", "exit", "external", "file",
+    "fillfactor", "freetext", "freetexttable", "function", "goto", "holdlock", "identity",
+    "identity_insert", "identitycol", "if", "kill", "lineno", "load", "merge", "national",
+    "nocheck", "nonclustered", "nullif", "of", "off", "offsets", "open", "opendatasource",
+    "openquery", "openrowset", "openxml", "option", "over", "percent", "pivot", "plan",
+    "precision", "print", "proc", "procedure", "public", "raiserror", "read", "readtext",
+    "reconfigure", "replication", "restore", "restrict", "return", "revert", "rowcount",
+    "rowguidcol", "rule", "save", "schema", "securityaudit", "session_user", "setuser",
+    "shutdown", "statistics", "system_user", "tablesample", "textsize", "to", "top", "tran",
+    "transaction", "trigger", "try_convert", "tsequal", "unpivot", "updatetext", "use", "user",
+    "varying", "waitfor", "while", "within", "writetext",
+];
+
+/// Lo que se sugiere de lo que escribe SQL Server, además de sus palabras reservadas.
+const SUGGESTED: &[&str] = &["apply", "begin try", "nocount", "output", "throw"];
+
+/// Las que se sugieren al escribir.
+pub fn keywords(syntax: &Syntax) -> impl Iterator<Item = &'static str> {
+    let (own, more) = match syntax.brackets {
+        true => (SQLSERVER, SUGGESTED),
+        false => (&[][..], &[][..]),
+    };
+    let all = KEYWORDS.iter().filter(|word| is_reserved(word, syntax));
+    all.chain(own).chain(more).copied()
+}
+
+/// No sirve como nombre sin comillas ni como alias.
+pub fn is_reserved(word: &str, syntax: &Syntax) -> bool {
+    let has = |list: &[&str]| list.iter().any(|other| word.eq_ignore_ascii_case(other));
+    match syntax.brackets {
+        true => has(KEYWORDS) && !has(NOT_SQLSERVER) || has(SQLSERVER),
+        false => has(KEYWORDS),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     /// Dónde empieza la palabra que se está escribiendo.
@@ -167,7 +226,9 @@ pub fn context(text: &str, cursor: usize, syntax: &Syntax) -> Option<Context> {
             return None;
         }
     }
-    if prefix.starts_with(|c: char| c.is_ascii_digit()) {
+    // Las variables no se conocen.
+    let variable = syntax.brackets && text[..start].ends_with('@');
+    if variable || prefix.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let parts: Vec<Part<'_>> = parts.into_iter().filter(|part| !part.is_space()).collect();
@@ -192,7 +253,8 @@ fn quoted_at(text: &str, range: Range<usize>, cursor: usize, syntax: &Syntax) ->
     let mut parts = parts(text, range, syntax);
     let part = parts.find(|part| part.range.end >= cursor && part.range.start < cursor)?;
     let inside = text.get(part.range.start + 1..cursor)?;
-    let fits = !inside.contains(['\n', quote(syntax)]);
+    let close = closing(part.text.chars().next()?, syntax)?;
+    let fits = !inside.contains(['\n', close]);
     (part.is_quoted(syntax) && fits).then_some(part.range.start)
 }
 
@@ -200,7 +262,8 @@ fn quoted_at(text: &str, range: Range<usize>, cursor: usize, syntax: &Syntax) ->
 /// resto de la sentencia.
 fn inside_quotes(text: &str, open: usize, cursor: usize, syntax: &Syntax) -> Option<Context> {
     let prefix = &text[open + 1..cursor];
-    let closed = text[cursor..].starts_with(quote(syntax));
+    let close = closing(text[open..].chars().next()?, syntax)?;
+    let closed = text[cursor..].starts_with(close);
     let plain = |c: char| match c.is_alphanumeric() {
         true => c.to_string(),
         false => "_".repeat(c.len_utf8()),
@@ -234,11 +297,16 @@ pub fn identifier(name: &str, syntax: &Syntax) -> String {
         c == '_'
             || c.is_ascii_lowercase()
             || c.is_ascii_digit()
-            || (syntax.backticks && c.is_ascii_uppercase())
+            || ((syntax.backticks || syntax.brackets) && c.is_ascii_uppercase())
     };
     let digit = name.starts_with(|c: char| c.is_ascii_digit());
-    let reserved = KEYWORDS.contains(&name.to_ascii_lowercase().as_str());
-    if !name.is_empty() && !digit && !reserved && name.chars().all(plain) {
+    // `#tabla` y `##tabla` son las temporales.
+    let plain_name = match syntax.brackets {
+        true => name.trim_start_matches('#'),
+        false => name,
+    };
+    let reserved = is_reserved(name, syntax);
+    if !plain_name.is_empty() && !digit && !reserved && plain_name.chars().all(plain) {
         return name.to_owned();
     }
     quoted(name, syntax)
@@ -246,8 +314,9 @@ pub fn identifier(name: &str, syntax: &Syntax) -> String {
 
 /// Un nombre entre comillas.
 pub fn quoted(name: &str, syntax: &Syntax) -> String {
-    let quote = quote(syntax).to_string();
-    format!("{quote}{}{quote}", name.replace(&quote, &quote.repeat(2)))
+    let (open, close) = quotes(syntax);
+    let close = close.to_string();
+    format!("{open}{}{close}", name.replace(&close, &close.repeat(2)))
 }
 
 /// Con qué columnas de otra tabla se corresponden las de una.
@@ -292,6 +361,7 @@ fn statement(text: &str, cursor: usize, syntax: &Syntax) -> Option<Range<usize>>
     let after = text.get(range.end..cursor).unwrap_or_default();
     Some(match after.trim().is_empty() {
         true => range.start..range.end.max(cursor),
+        false if syntax.brackets => range.end + tsql::after_separators(after)..cursor,
         // Puede ser un comentario sin sentencia: también hay que reconocerlo.
         false => range.end + after.len() - after.trim_start().len() + 1..cursor,
     })
@@ -301,7 +371,7 @@ impl Part<'_> {
     /// El cursor está dentro de un texto, un comentario o un nombre entre comillas.
     fn covers(&self, cursor: usize) -> bool {
         let text = self.text;
-        if text.trim().is_empty() || text.len() == 1 && !text.starts_with(['\'', '"', '`']) {
+        if text.trim().is_empty() || text.len() == 1 && !text.starts_with(['\'', '"', '`', '[']) {
             return false;
         }
         let line = text.starts_with("--") || text.starts_with('#');
@@ -310,6 +380,7 @@ impl Part<'_> {
             Some(last @ ('\'' | '"' | '`')) => {
                 text.len() > 1 && text.contains(last) && text.find(last) != Some(text.len() - 1)
             }
+            Some(']') => true,
             Some('/') => text.len() > 3,
             Some('$') => text.len() > 3,
             _ => false,
@@ -349,7 +420,7 @@ fn place(before: &[Part<'_>], syntax: &Syntax) -> Place {
     if last.is("join") {
         return Place::Join;
     }
-    if last.is_any(&["from", "into", "update", "table", "truncate"]) {
+    if last.is_any(&["from", "into", "update", "table", "truncate", "apply"]) {
         return Place::Table;
     }
     if last.text == "," {
@@ -377,7 +448,7 @@ fn tables(parts: &[Part<'_>], syntax: &Syntax) -> Vec<Table> {
     let mut at = 0;
     while at < parts.len() {
         let list = parts[at].is("from");
-        let starts = list || parts[at].is_any(&["join", "into", "update", "table"]);
+        let starts = list || parts[at].is_any(&["join", "into", "update", "table", "apply"]);
         at += 1;
         if !starts {
             continue;
@@ -396,6 +467,7 @@ fn tables(parts: &[Part<'_>], syntax: &Syntax) -> Vec<Table> {
             if !found.contains(&table) {
                 found.push(table);
             }
+            at = after_hints(parts, at, syntax);
             if !list || parts.get(at).is_none_or(|part| part.text != ",") {
                 break;
             }
@@ -405,11 +477,30 @@ fn tables(parts: &[Part<'_>], syntax: &Syntax) -> Vec<Table> {
     found
 }
 
+/// Detrás de `with (nolock)`, si está.
+fn after_hints(parts: &[Part<'_>], at: usize, syntax: &Syntax) -> usize {
+    let is = |at: usize, symbol| parts.get(at).is_some_and(|part| part.text == symbol);
+    let with = parts.get(at).is_some_and(|part| part.is("with"));
+    if !syntax.brackets || !with || !is(at + 1, "(") {
+        return at;
+    }
+    let mut depth = 0;
+    for (place, part) in parts.iter().enumerate().skip(at + 1) {
+        match part.text {
+            "(" => depth += 1,
+            ")" if depth == 1 => return place + 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+    }
+    parts.len()
+}
+
 /// Una tabla con su alias, y la posición de lo que sigue.
 fn table(parts: &[Part<'_>], mut at: usize, syntax: &Syntax) -> Option<(Table, usize)> {
     let name = |at: usize| {
         let part = parts.get(at)?;
-        let keyword = part.word && KEYWORDS.iter().any(|word| part.is(word));
+        let keyword = part.word && is_reserved(part.text, syntax);
         part.name(syntax).filter(|_| !keyword)
     };
     let mut path = vec![name(at)?];
@@ -560,6 +651,16 @@ mod tests {
             assert_eq!(identifier(name, &Syntax::POSTGRES), postgres);
             assert_eq!(identifier(name, &Syntax::MYSQL), mysql);
         }
+        for (name, sqlserver) in [
+            ("Clientes", "Clientes"),
+            ("limit", "limit"),
+            ("user", "[user]"),
+            ("mi ]t", "[mi ]]t]"),
+            ("#t", "#t"),
+            ("a#", "[a#]"),
+        ] {
+            assert_eq!(identifier(name, &Syntax::SQLSERVER), sqlserver);
+        }
     }
 
     #[test]
@@ -570,6 +671,33 @@ mod tests {
         let context = at_mark("select `No| from t", &Syntax::MYSQL).unwrap();
         assert_eq!((context.start, context.end), (7, 10));
         assert!(at_mark("select \"No|\" from t", &Syntax::MYSQL).is_none());
+        let context = at_mark("select [No|] from t", &Syntax::SQLSERVER).unwrap();
+        assert_eq!((context.start, context.end, context.quoted), (7, 11, true));
+        let context = at_mark("select \"No| from t", &Syntax::SQLSERVER).unwrap();
+        assert_eq!((context.start, context.end), (7, 10));
+    }
+
+    #[test]
+    fn sql_server_has_its_own_places() {
+        let place = |text| at_mark(text, &Syntax::SQLSERVER).map(|found| found.place);
+        for (text, expected) in [
+            ("select 1\ngo\nsel|", Some(Place::Start)),
+            ("select 1;\n-- a|", None),
+            ("select * from a cross apply |", Some(Place::Table)),
+            ("select @va|", None),
+            ("select [a] |", Some(Place::Expression)),
+            ("select [a|", Some(Place::Expression)),
+            (
+                "select d.[a].| from t",
+                Some(Place::Member(vec!["d".into(), "a".into()])),
+            ),
+        ] {
+            assert_eq!(place(text), expected, "{text}");
+        }
+        let text = "select | from [mi t] x with (nolock) join #b on 1 = 1";
+        let tables = at_mark(text, &Syntax::SQLSERVER).unwrap().tables;
+        let names: Vec<_> = tables.iter().map(Table::name).collect();
+        assert_eq!(names, ["x", "#b"]);
     }
 
     #[test]
@@ -592,9 +720,9 @@ mod tests {
 
     #[test]
     fn any_cursor_is_accepted() {
-        let text = "select 'ñ', $a$ x $a$ -- é\nfrom `a`.\"b\" /* ç */ where e'\\'; delimiter // x";
+        let text = "select 'ñ', $a$ x $a$ -- é\nfrom `a`.\"b\" [c]] d]. /* ç */ where e'\\'; delimiter // x";
         for cursor in 0..=text.len() {
-            for syntax in [Syntax::POSTGRES, Syntax::MYSQL] {
+            for syntax in [Syntax::POSTGRES, Syntax::MYSQL, Syntax::SQLSERVER] {
                 let _ = context(text, cursor, &syntax);
                 let _ = context(&text[..text.floor_char_boundary(cursor)], cursor, &syntax);
             }

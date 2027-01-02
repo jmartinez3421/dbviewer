@@ -91,15 +91,16 @@ pub fn format(text: &str, syntax: &Syntax) -> Formatted {
 fn statement(text: &str, syntax: &Syntax) -> Option<String> {
     let mut words = words(text, syntax);
     let creates = words.next()?.eq_ignore_ascii_case("create");
-    if creates && words.any(|word| word.eq_ignore_ascii_case("begin")) {
+    if (creates || syntax.brackets) && words.any(|word| word.eq_ignore_ascii_case("begin")) {
         // El cuerpo de un procedimiento no es una consulta.
         return None;
     }
     let (masked, hidden) = mask(text, syntax);
     let options = FormatOptions {
-        dialect: match syntax.dollar_quotes {
-            true => Dialect::PostgreSql,
-            false => Dialect::Generic,
+        dialect: match (syntax.dollar_quotes, syntax.brackets) {
+            (true, _) => Dialect::PostgreSql,
+            (_, true) => Dialect::SQLServer,
+            _ => Dialect::Generic,
         },
         ..FormatOptions::default()
     };
@@ -138,6 +139,15 @@ fn mask<'a>(text: &'a str, syntax: &'a Syntax) -> (String, Vec<(String, &'a str)
             hide(&mut masked, operator);
             masked.push(' ');
             copied = range.start + operator.len();
+        } else if syntax.brackets && part.len() > 1 && part.starts_with(['#', '0']) {
+            // `#temporal` y `0x0F`
+            hide(&mut masked, part);
+        } else if syntax.brackets && rest.starts_with("@@") {
+            // `@@rowcount`
+            let name = rest[2..].find(|c: char| c != '_' && !c.is_alphanumeric());
+            let end = name.map_or(rest.len(), |end| end + 2);
+            hide(&mut masked, &rest[..end]);
+            copied = range.start + end;
         } else {
             masked.push_str(part);
         }
@@ -147,8 +157,9 @@ fn mask<'a>(text: &'a str, syntax: &'a Syntax) -> (String, Vec<(String, &'a str)
 
 /// Lo que cuenta de una sentencia: todo menos los espacios que se pueden cambiar.
 fn meaning(text: &str, syntax: &Syntax) -> Vec<String> {
-    // `a.b`, `$1` y, en MySQL, `@variable`.
-    let prefix = |c: char| matches!(c, '.' | '$') || (syntax.hash_comments && c == '@');
+    // `a.b`, `$1` y, en MySQL y SQL Server, `@variable`.
+    let variables = syntax.hash_comments || syntax.brackets;
+    let prefix = |c: char| matches!(c, '.' | '$') || (variables && c == '@');
     let quoted = |part: &str| part.starts_with(['\'', '"']);
     let mut found: Vec<String> = Vec::new();
     let mut joined = false;
@@ -221,6 +232,13 @@ mod tests {
             "select j->'$.a',j->>'$.b' from `t`.`u` limit 3,4",
         ] {
             lines(text, &Syntax::MYSQL);
+        }
+        for text in [
+            "select top 5 [a b],@v,@@rowcount,N'ñ',0x0F,x.[c]]d] from #t x with(nolock) where a<>1",
+            "declare @a int=1 select @a+1 as b",
+            "select * from t cross apply f(t.a) for json path,root('x')",
+        ] {
+            lines(text, &Syntax::SQLSERVER);
         }
     }
 

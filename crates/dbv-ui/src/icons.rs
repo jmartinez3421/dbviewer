@@ -70,7 +70,7 @@ icon_assets!(
 pub const LOGO: &str = "ferroquery.svg";
 
 /// Logotipos de los motores. Solo cuenta su silueta: el color lo pone quien los dibuja.
-const ENGINES: [(&str, &str, &[u8]); 4] = [
+const ENGINES: [(&str, &str, &[u8]); 5] = [
     (
         "postgres",
         "engines/postgres.svg",
@@ -80,6 +80,11 @@ const ENGINES: [(&str, &str, &[u8]); 4] = [
         "mysql",
         "engines/mysql.svg",
         include_bytes!("../assets/engines/mysql.svg"),
+    ),
+    (
+        "sqlserver",
+        "engines/sqlserver.svg",
+        include_bytes!("../assets/engines/sqlserver.svg"),
     ),
     (
         "mongodb",
@@ -142,7 +147,7 @@ mod tests {
     #[test]
     fn every_engine_has_its_logo() {
         let paths = Icons.list("engines/").unwrap();
-        for engine in ["postgres", "mysql", "mongodb", "redis"] {
+        for engine in ["postgres", "mysql", "sqlserver", "mongodb", "redis"] {
             let path = format!("engines/{engine}.svg");
             assert!(matches!(Icons.load(&path), Ok(Some(_))), "{path}");
             assert!(paths.iter().any(|listed| *listed == path), "{path}");

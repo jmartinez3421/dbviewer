@@ -11,7 +11,7 @@ use crate::{
     mongo,
     parts::{Part, parts},
     redis,
-    split::statements,
+    split::{statements, words},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,6 +100,7 @@ pub fn read(text: &str, range: Range<usize>, syntax: &Syntax) -> Statement {
         explaining: false,
         distinct: false,
         after_hint: false,
+        sub: SqlServer::default(),
     };
     let mut comments = Vec::new();
     for part in parts(text, range, syntax) {
@@ -192,6 +193,54 @@ const VERBS: &[&str] = &[
     "delete", "insert", "merge", "replace", "select", "table", "update", "values", "with",
 ];
 
+/// De las anteriores, las que en SQL Server son nombres corrientes.
+#[rustfmt::skip]
+const FREE: &[&str] = &[
+    "distinctrow", "div", "false", "ilike", "isnull", "lateral", "limit", "natural", "notnull",
+    "only", "regexp", "returning", "rlike", "similar", "straight_join", "true", "window", "xor",
+];
+
+/// Las de SQL Server que no leen ni cambian filas.
+#[rustfmt::skip]
+const SQLSERVER: &[&str] = &[
+    "backup", "break", "catch", "close", "clustered", "columnstore", "continue", "cursor", "dbcc",
+    "delay", "deny", "disk", "dynamic", "exec", "fast_forward", "fetch", "fillfactor", "go",
+    "goto", "identity_insert", "local", "log", "login", "next", "nocheck", "nocount",
+    "nonclustered", "nowait", "off", "open", "output", "password", "period", "persisted",
+    "print", "proc", "raiserror", "readonly", "recompile", "restore", "rowguidcol", "save",
+    "schemabinding", "scroll", "sparse", "static", "statistics", "synonym", "system_time",
+    "system_versioning", "throw", "top", "tran", "try", "waitfor", "xact_abort",
+];
+
+/// Con ellas empieza otra sentencia aunque no haya un punto y coma delante.
+#[rustfmt::skip]
+const STARTS: &[&str] = &[
+    "alter", "backup", "begin", "break", "close", "commit", "continue", "create", "dbcc",
+    "deallocate", "declare", "delete", "deny", "drop", "else", "end", "exec", "execute", "fetch",
+    "go", "goto", "grant", "if", "insert", "kill", "merge", "open", "print", "raiserror",
+    "restore", "return", "revoke", "rollback", "save", "select", "set", "throw", "truncate",
+    "update", "use", "waitfor", "while",
+];
+
+/// Estas no acaban hasta el punto y coma: dentro llevan palabras de las de arriba.
+const LONG: &[&str] = &[
+    "alter", "backup", "create", "deny", "drop", "grant", "restore", "revoke",
+];
+
+/// Detrás de `for` en una consulta.
+#[rustfmt::skip]
+const FORMAT: &[&str] = &[
+    "absent", "auto", "base64", "binary", "browse", "elements", "explicit",
+    "include_null_values", "json", "path", "raw", "root", "type", "without_array_wrapper", "xml",
+    "xmlschema", "xsinil",
+];
+
+/// Reciben una unidad de tiempo lo primero.
+#[rustfmt::skip]
+const DATES: &[&str] = &[
+    "date_bucket", "dateadd", "datediff", "datediff_big", "datename", "datepart", "datetrunc",
+];
+
 /// Lo que hay entre unos paréntesis, o fuera de todos.
 #[derive(Default)]
 struct Level {
@@ -211,6 +260,10 @@ struct Level {
     source: bool,
     /// Empieza la definición de una columna.
     defines: bool,
+    /// Detrás de `for json` o `for xml` solo hay palabras clave.
+    formats: bool,
+    /// Está en la lista de un `select`.
+    selects: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +277,23 @@ enum Inside {
     Aliases,
     /// Las columnas de un `create table`.
     Definitions,
+}
+
+/// Lo que solo hace falta en SQL Server.
+#[derive(Default)]
+struct SqlServer {
+    /// Crea algo con código, y aún no se ha llegado a él.
+    header: bool,
+    /// Alguna de sus sentencias no lee ni cambia filas.
+    changes: bool,
+    /// Alguna sí.
+    reads: bool,
+    /// Los `case` abiertos.
+    cases: usize,
+    /// Lo siguiente entre paréntesis son palabras clave.
+    hints: bool,
+    /// Lo siguiente entre paréntesis es de `pivot`.
+    pivots: bool,
 }
 
 struct Reader<'a> {
@@ -242,15 +312,22 @@ struct Reader<'a> {
     distinct: bool,
     /// Lo siguiente entre paréntesis son índices o particiones.
     after_hint: bool,
+    sub: SqlServer,
 }
 
 impl Reader<'_> {
     fn read(&mut self) {
         let mut at = 0;
         while at < self.parts.len() {
+            if self.syntax.brackets {
+                self.start(at);
+            }
             let next = self.step(at);
             debug_assert!(next > at);
             at = next;
+        }
+        if self.syntax.brackets {
+            self.finish();
         }
         // Una columna puede llamarse igual que una tabla, pero es más raro.
         let names: HashSet<String> = self.sources().map(str::to_lowercase).collect();
@@ -267,6 +344,135 @@ impl Reader<'_> {
             }
             !source
         });
+    }
+
+    /// En SQL Server, lo que hay en `at` puede empezar otra sentencia.
+    fn start(&mut self, at: usize) {
+        if self.is(at, "case") {
+            self.sub.cases += 1;
+        }
+        let in_case = self.sub.cases > 0;
+        if self.is(at, "end") {
+            self.sub.cases = self.sub.cases.saturating_sub(1);
+        }
+        if at == 0 || in_case || self.levels.len() > 1 || self.symbol(at - 1, ".") {
+            return;
+        }
+        if self.sub.header {
+            let code = self.is(at, "as") && !self.is_any(at - 1, &["execute", "exec"]);
+            if !code && !self.is_any(at, &["begin", "return"]) {
+                return;
+            }
+            self.sub.header = false;
+            if code {
+                // Lo que siga ya es código.
+                self.verb = "begin".into();
+                return;
+            }
+        } else if LONG.contains(&self.verb.as_str()) {
+            return;
+        }
+        if self.begins(at) {
+            self.verb.clear();
+            self.data = false;
+            self.distinct = false;
+            self.levels = vec![Level::default()];
+        }
+    }
+
+    /// Una palabra con la que empieza otra sentencia, y que aquí no es parte de la misma.
+    fn begins(&self, at: usize) -> bool {
+        let part = &self.parts[at];
+        if !part.is_any(STARTS) {
+            return false;
+        }
+        let before = |words: &[&str]| self.is_any(at - 1, words);
+        let next = |words: &[&str]| self.is_any(at + 1, words);
+        let word = part.text.to_ascii_lowercase();
+        let called = self.symbol(at + 1, "(");
+        !match word.as_str() {
+            "set" => {
+                let option = next(&[
+                    "nocount",
+                    "identity_insert",
+                    "xact_abort",
+                    "transaction",
+                    "language",
+                    "dateformat",
+                    "datefirst",
+                    "rowcount",
+                    "statistics",
+                    "showplan_all",
+                ]);
+                matches!(self.verb.as_str(), "update" | "merge" | "with") && !option
+            }
+            // Dentro de un `merge`, `update(columna)`, `for update`…
+            "insert" | "update" | "delete" => {
+                before(&["then", "for", "after", "on", "of"]) || (called && word == "update")
+            }
+            "select" => before(&["union", "all", "except", "intersect"]),
+            "fetch" => before(&["rows", "row"]),
+            "open" | "close" | "save" | "go" | "throw" => called || self.symbol(at + 1, ","),
+            _ => false,
+        }
+    }
+
+    /// Las tablas temporales, las variables y las filas de un cambio no están en la base
+    /// de datos, y en `delete c from clientes c` el primer nombre es un alias.
+    fn finish(&mut self) {
+        let found = &mut self.found;
+        found.data = self.sub.reads && !self.sub.changes;
+        let aliases: HashSet<String> = found
+            .tables
+            .iter()
+            .filter(|table| table.path.len() > 1 || table.alias.is_some())
+            .filter_map(|table| Some(table.alias.as_ref()?.text.to_lowercase()))
+            .collect();
+        found.tables.retain(|table| {
+            let [name] = table.path.as_slice() else {
+                return true;
+            };
+            let lower = name.text.to_lowercase();
+            let alias = table.alias.is_none() && aliases.contains(&lower);
+            let passing =
+                lower.starts_with(['#', '@']) || ["inserted", "deleted"].contains(&lower.as_str());
+            if passing {
+                found.opaque = true;
+                found.defined.insert(lower);
+                let alias = table.alias.as_ref().map(|name| name.text.to_lowercase());
+                found.defined.extend(alias);
+            }
+            !alias && !passing
+        });
+        let rows = ["inserted", "deleted", "$action"].map(str::to_owned);
+        found.defined.extend(rows);
+    }
+
+    /// La palabra es clave en cualquier sitio.
+    fn is_reserved(&self, word: &str) -> bool {
+        RESERVED.contains(&word) && !(self.syntax.brackets && FREE.contains(&word))
+    }
+
+    /// Una función que se escribe sin paréntesis.
+    fn is_bare(&self, word: &str) -> bool {
+        const OWN: &[&str] = &[
+            "current_timestamp",
+            "current_user",
+            "session_user",
+            "system_user",
+            "user",
+        ];
+        match self.syntax.brackets {
+            true => OWN.contains(&word),
+            false => BARE.contains(&word),
+        }
+    }
+
+    /// `top 5`, `top @n`: lo que sigue no es un alias.
+    fn is_top(&self, at: usize) -> bool {
+        self.syntax.brackets
+            && (at > 0 && self.is(at - 1, "top")
+                || at > 1 && self.symbol(at - 1, "@") && self.is(at - 2, "top"))
     }
 
     /// Cómo se llaman las tablas en el resto de la sentencia.
@@ -347,26 +553,48 @@ impl Reader<'_> {
         if self.is_name(at) {
             return self.step_name(at);
         }
-        let part = &self.parts[at];
-        if part.word {
+        if self.parts[at].word {
             return self.mark(at, Role::Number);
         }
         if self.is_text(at) {
-            let dollars = self.syntax.dollar_quotes && part.text.starts_with('$');
+            let dollars = self.syntax.dollar_quotes && self.parts[at].text.starts_with('$');
             self.level().after = false;
             if dollars && !self.data {
                 return self.body(at);
             }
             return self.mark(at, Role::String);
         }
+        if self.syntax.brackets && self.symbol(at, "@") && self.touches(at) && self.level().expects
+        {
+            // Una variable con filas.
+            let next = at + 1;
+            let into = self.is(at - 1, "into");
+            let range = self.parts[at].range.start..self.parts[next].range.end;
+            let text = format!("@{}", self.parts[next].text);
+            let name = Name {
+                text,
+                quoted: false,
+                range,
+            };
+            let level = self.level();
+            (level.expects, level.after) = (false, !into);
+            if self.data {
+                let path = vec![name];
+                self.found.tables.push(TableUse { path, alias: None });
+            }
+            self.mark(at, Role::Parameter);
+            return self.mark(next, Role::Parameter);
+        }
         // `$1`, `:nombre`, `@variable`, `@@opción`.
+        let part = &self.parts[at];
         let cast = part.text == ":" && at > 0 && self.symbol(at - 1, ":");
         if matches!(part.text, "$" | ":" | "@") && !cast && self.touches(at) {
             let next = at + 1;
             if self.symbol(at, "@") && self.symbol(next, "@") {
                 return self.mark(at, Role::Parameter);
             }
-            let named = self.parts[next].word && (!self.symbol(at, "@") || self.syntax.backticks);
+            let named = self.parts[next].word
+                && (!self.symbol(at, "@") || self.syntax.backticks || self.syntax.brackets);
             if named {
                 self.mark(at, Role::Parameter);
                 let mut end = self.mark(next, Role::Parameter);
@@ -437,21 +665,30 @@ impl Reader<'_> {
         let hint = std::mem::take(&mut self.after_hint);
         let explaining = self.explaining;
         let creates = self.verb == "create";
+        let hints = std::mem::take(&mut self.sub.hints);
+        let pivots = std::mem::take(&mut self.sub.pivots);
+        let top = self.syntax.brackets && opener == "top";
+        // `update top (5) tabla`
+        let expects = top && self.level().expects;
+        // `declare @t table (…)`
+        let table = self.syntax.brackets && opener == "table" && !self.data;
         let level = self.level();
-        let source = level.expects;
+        let source = (level.expects && !top && !table) || pivots;
         let inside = match opener.as_str() {
             _ if matches!(level.inside, Inside::Names | Inside::Keywords) => level.inside,
-            _ if hint => Inside::Names,
+            _ if hint || pivots => Inside::Names,
+            _ if hints => Inside::Keywords,
             _ if explaining => Inside::Keywords,
             "xmlelement" | "xmlforest" | "xmlattributes" | "json_table" | "xmltable"
             | "operator" => Inside::Names,
             _ if level.after || renames || (level.with && before == Some(Role::Table)) => {
                 Inside::Aliases
             }
+            _ if table => Inside::Definitions,
             _ if creates && before == Some(Role::Table) && level.defines => Inside::Definitions,
             _ => Inside::Anything,
         };
-        level.expects = false;
+        level.expects = expects;
         level.after = false;
         self.levels.push(Level {
             opener,
@@ -468,7 +705,8 @@ impl Reader<'_> {
     fn close(&mut self, at: usize) -> usize {
         if self.levels.len() > 1 {
             let closed = self.levels.pop().expect("hay más de uno");
-            self.distinct = closed.opener == "on";
+            self.distinct =
+                closed.opener == "on" || (self.syntax.brackets && closed.opener == "top");
             // Unos paréntesis alrededor de varias tablas no son una fuente nueva.
             if closed.source && !closed.from {
                 self.found.opaque = true;
@@ -496,6 +734,11 @@ impl Reader<'_> {
         // Un nombre detrás de `)` y un punto es un campo de lo anterior.
         if at > 0 && self.symbol(at - 1, ".") {
             return self.mark(at, Role::Column);
+        }
+        if self.syntax.brackets
+            && let Some(next) = self.step_sqlserver(at)
+        {
+            return next;
         }
         // Nombres de otras cosas.
         let other = ["over", "window", "collate", "constraint"];
@@ -533,6 +776,56 @@ impl Reader<'_> {
         self.identifier(at, end)
     }
 
+    /// Lo que solo tiene sentido en SQL Server.
+    fn step_sqlserver(&mut self, at: usize) -> Option<usize> {
+        let word = self.parts[at].text.to_ascii_lowercase();
+        let before = |words: &[&str]| at > 0 && self.is_any(at - 1, words);
+        let begins = at > 0 && self.symbol(at - 1, "(");
+        // `geography::Point(…)`
+        if self.symbol(at + 1, ":") && self.symbol(at + 2, ":") {
+            return Some(self.mark(at, Role::Type));
+        }
+        if self.casts(at) && self.symbol(at + 1, "(") {
+            return Some(self.mark(at, Role::Function));
+        }
+        // `next value for secuencia`
+        if self.is(at, "next") && self.is(at + 1, "value") {
+            let next = self.mark(at, Role::Keyword);
+            return Some(self.mark(next, Role::Keyword));
+        }
+        if before(&["for"]) && at > 2 && self.is(at - 2, "value") && self.is(at - 3, "next") {
+            let end = self.path(at);
+            return Some(self.mark_path(at, end, Role::Schema, Role::Plain));
+        }
+        if begins && DATES.contains(&self.opener()) {
+            return Some(self.mark(at, Role::Keyword));
+        }
+        let converts = begins && ["convert", "try_convert"].contains(&self.opener());
+        if converts
+            || (before(&["as"]) && ["parse", "try_parse"].contains(&self.opener()))
+            || (self.verb == "declare" && at > 1 && self.symbol(at - 2, "@") && word != "table")
+                && word != "cursor"
+        {
+            let end = self.path(at);
+            return Some(self.mark_path(at, end, Role::Schema, Role::Type));
+        }
+        if !self.data && before(&["exec", "execute"]) && word != "as" {
+            let end = self.path(at);
+            return Some(self.mark_path(at, end, Role::Schema, Role::Function));
+        }
+        let level = self.levels.last().expect("siempre queda el de fuera");
+        if level.formats && FORMAT.contains(&word.as_str()) {
+            return Some(self.mark(at, Role::Keyword));
+        }
+        // `select total = sum(precio)`
+        let listed = before(&["select", "distinct"]) || at > 0 && self.symbol(at - 1, ",");
+        if level.selects && listed && self.symbol(at + 1, "=") {
+            self.define(at);
+            return Some(self.mark(at, Role::Alias));
+        }
+        None
+    }
+
     /// Posición del último nombre de una serie separada por puntos.
     fn path(&self, at: usize) -> usize {
         let mut end = at;
@@ -556,8 +849,10 @@ impl Reader<'_> {
         if level.expects {
             (level.expects, level.defines) = (false, true);
             let into = at > 0 && self.is(at - 1, "into");
-            let inserts = into || !self.data;
-            self.level().after = self.data && (!into || self.verb == "merge");
+            let creates = self.syntax.brackets && into && self.verb == "select";
+            let bare = self.syntax.brackets && self.verb == "insert";
+            let inserts = into || bare || !self.data;
+            self.level().after = self.data && !bare && (!into || self.verb == "merge");
             let (last, rest) = match called && !inserts {
                 true => (Role::Function, Role::Schema),
                 false => (Role::Table, Role::Schema),
@@ -568,6 +863,9 @@ impl Reader<'_> {
                 self.found.opaque = true;
                 self.level().after = false;
                 self.level().expects = true;
+            } else if creates {
+                // `select … into nueva`
+                self.define(end);
             } else if !dotted {
                 let path = (at..=end).step_by(2).map(|at| self.name(at)).collect();
                 self.found.tables.push(TableUse { path, alias: None });
@@ -664,10 +962,14 @@ impl Reader<'_> {
         let Some(before) = at.checked_sub(1) else {
             return false;
         };
+        if self.is_top(before) {
+            return false;
+        }
         (self.symbol(before, ")") && !self.distinct)
             || self.symbol(before, "]")
             || self.is(before, "end")
-            || self.is_any(before, &["null", "true", "false"])
+            || self.is(before, "null")
+            || (!self.syntax.brackets && self.is_any(before, &["true", "false"]))
             || matches!(
                 self.before(),
                 Some(
@@ -695,16 +997,35 @@ impl Reader<'_> {
             self.verb.clear();
             return self.keyword(at);
         }
+        if first && self.syntax.brackets && word == "update" && self.is(at + 1, "statistics") {
+            return Some(Role::Keyword);
+        }
         if first {
             self.verb = word.to_owned();
             self.explaining = word == "explain"
                 || (matches!(word, "describe" | "desc") && self.is_any(at + 1, VERBS));
             self.data = VERBS.contains(&word);
-            self.level().expects =
-                matches!(word, "table" | "truncate" | "update" | "describe" | "desc");
+            self.level().expects = matches!(
+                word,
+                "table" | "truncate" | "update" | "describe" | "desc" | "statistics"
+            );
             self.level().from = word == "update";
             (self.level().with, self.level().naming) = (word == "with", word == "with");
             self.found.data = self.data;
+            self.sub.reads |= self.data;
+            self.sub.changes |= LONG.contains(&word)
+                || matches!(word, "exec" | "execute" | "truncate" | "use" | "go");
+            self.sub.header = self.syntax.brackets && matches!(word, "create" | "alter") && {
+                let rest = &self.text[self.parts[at].range.end..];
+                let mut next = words(rest, self.syntax).take(3);
+                next.any(|word| {
+                    let has = |other: &&str| word.eq_ignore_ascii_case(other);
+                    ["proc", "procedure", "function", "trigger"].iter().any(has)
+                })
+            };
+            if self.data && self.syntax.brackets {
+                self.follow_sqlserver(at, word);
+            }
             if self.explaining || self.data {
                 return Some(Role::Keyword);
             }
@@ -728,7 +1049,11 @@ impl Reader<'_> {
         if self.casts(at) || (before(&["as"]) && matches!(opener, "cast" | "try_cast")) {
             return None;
         }
-        if opener == "convert" && TYPES.contains(&word) && self.symbol(at - 1, ",") {
+        if opener == "convert"
+            && !self.syntax.brackets
+            && TYPES.contains(&word)
+            && self.symbol(at - 1, ",")
+        {
             return Some(Role::Type);
         }
         // `f(nombre => valor)`
@@ -743,7 +1068,7 @@ impl Reader<'_> {
         if !self.data {
             return self.structure(at, word, called);
         }
-        if BARE.contains(&word) && !called {
+        if self.is_bare(word) && !called {
             return Some(Role::Function);
         }
         if TYPES.contains(&word) && !before(&["at"]) {
@@ -769,15 +1094,42 @@ impl Reader<'_> {
         let next = |words: &[&str]| self.is_any(at + 1, words);
         let before = |words: &[&str]| at > 0 && self.is_any(at - 1, words);
         let after = self.levels.last().is_some_and(|level| level.after);
+        if self.syntax.brackets {
+            let verb = self.verb.as_str();
+            let changes = matches!(verb, "insert" | "update" | "delete" | "merge" | "with");
+            match word {
+                "top" => {
+                    return before(&[
+                        "select", "distinct", "all", "insert", "update", "delete", "merge",
+                    ]);
+                }
+                "percent" => {
+                    return at > 0
+                        && (self.is_top(at - 1) || (self.distinct && self.symbol(at - 1, ")")));
+                }
+                "ties" => return before(&["with"]),
+                "apply" => return before(&["cross", "outer"]),
+                "option" | "pivot" | "unpivot" => return called,
+                "output" => return changes && !self.symbol(at + 1, "."),
+                "target" | "source" => return before(&["by"]),
+                "system_time" => return before(&["for"]),
+                "of" => return before(&["as", "update"]),
+                "only" => return before(&["row", "rows"]),
+                "user" => return !after && !called,
+                "interval" => return false,
+                _ if FORMAT.contains(&word) && before(&["for"]) => return true,
+                _ => {}
+            }
+        }
         match word {
             // También son funciones.
             "left" | "right" if called && !after => false,
             "insert" if called && self.verb != "merge" => false,
             "values" if called && matches!(opener, "values") => false,
-            _ if RESERVED.contains(&word) => true,
+            _ if self.is_reserved(word) => true,
             "time" if before(&["at"]) => true,
             "user" => !after && !called && self.syntax.dollar_quotes,
-            _ if BARE.contains(&word) && !called => !after,
+            _ if self.is_bare(word) && !called => !after,
             "boolean" if opener == "against" => true,
             _ if TYPES.contains(&word) => self.is_text(at + 1) || (word == "interval" && !called),
             "array" => called || self.symbol(at + 1, "["),
@@ -887,7 +1239,14 @@ impl Reader<'_> {
         if self.level().expects
             && !matches!(
                 word,
-                "if" | "not" | "exists" | "only" | "concurrently" | "table" | "select"
+                "if" | "not"
+                    | "exists"
+                    | "only"
+                    | "concurrently"
+                    | "table"
+                    | "select"
+                    | "truncate"
+                    | "statistics"
             )
         {
             return None;
@@ -895,10 +1254,12 @@ impl Reader<'_> {
         if TYPES.contains(&word) && !(word == "name" && level == 1) {
             return Some(Role::Type);
         }
-        if BARE.contains(&word) && word != "user" {
+        if self.is_bare(word) && word != "user" {
             return Some(Role::Function);
         }
-        let known = RESERVED.contains(&word) || STRUCTURE.contains(&word);
+        let known = self.is_reserved(word)
+            || STRUCTURE.contains(&word)
+            || (self.syntax.brackets && SQLSERVER.contains(&word));
         if !known || (called && matches!(word, "replace" | "left" | "right" | "insert")) {
             return None;
         }
@@ -911,8 +1272,11 @@ impl Reader<'_> {
                 (self.level().with, self.level().naming) = (word == "with", word == "with");
                 self.follow(at, word, "");
             }
+            // `fetch next from cursor`
+            "from" | "into" if self.syntax.brackets && self.verb == "fetch" => {}
             "table" | "view" | "truncate" | "references" | "into" | "from" | "update" => {
-                let events = self.verb == "create" && word == "update";
+                let verbs = ["create", "grant", "deny", "revoke"];
+                let events = verbs.contains(&self.verb.as_str()) && word == "update";
                 self.level().expects = !events;
                 self.level().defines = true;
             }
@@ -990,6 +1354,35 @@ impl Reader<'_> {
             "on" => self.level().expects = false,
             _ => {}
         }
+        if self.syntax.brackets {
+            self.follow_sqlserver(at, word);
+        }
+    }
+
+    fn follow_sqlserver(&mut self, at: usize, word: &str) {
+        let called = self.symbol(at + 1, "(");
+        // `delete tabla` e `insert tabla (…)`, sin `from` ni `into`.
+        let names = matches!(word, "delete" | "insert" | "merge")
+            && !self.is(at.wrapping_sub(1), "then")
+            && !self.is_any(at + 1, &["from", "into", "output"]);
+        let formats = self.is_any(at + 1, &["json", "xml", "browse"]);
+        let result = at > 0 && self.symbol(at - 1, ")");
+        let level = self.levels.last_mut().expect("siempre queda el de fuera");
+        match word {
+            "select" => level.selects = true,
+            "from" | "into" | "where" | "order" | "group" | "union" => level.selects = false,
+            "apply" => level.expects = true,
+            _ if names => level.expects = true,
+            "pivot" | "unpivot" => {
+                self.sub.pivots = true;
+                self.found.opaque = true;
+            }
+            "option" => self.sub.hints = true,
+            "with" if called && result => self.after_hint = true,
+            "with" if called => self.sub.hints = true,
+            "for" => level.formats = formats,
+            _ => {}
+        }
     }
 }
 
@@ -1052,6 +1445,39 @@ mod tests {
         assert_eq!(words(Role::String), "$$ $$");
     }
 
+    #[test]
+    fn sql_server_has_its_own_words() {
+        let words = |text, role| with_role(text, &Syntax::SQLSERVER, role).join(" ");
+        let text = "select top (5) c.[Id], n = len(@a), convert(date, creado, 120) from dbo.t c \
+                    with (nolock) cross apply dbo.f(c.id) x where datediff(day, a, b) > 1 \
+                    for json path, root('x')";
+        assert_eq!(words(text, Role::Table), "t");
+        assert_eq!(words(text, Role::Column), "[Id] creado id a b");
+        assert_eq!(words(text, Role::Alias), "c n c c x");
+        assert_eq!(words(text, Role::Function), "len convert f datediff");
+        assert_eq!(words(text, Role::Type), "date");
+        assert_eq!(words(text, Role::Parameter), "@ a");
+        assert_eq!(
+            words(text, Role::Keyword),
+            "select top from with nolock cross apply where day for json path root"
+        );
+        // Sin puntos y comas.
+        let text = "declare @a int = 1 set nocount on select a from t insert u (b) values (@a) \
+                    exec dbo.p @a delete x from v x where 1 = 1 select c into #z from w";
+        assert_eq!(words(text, Role::Table), "t u x v #z w");
+        assert_eq!(words(text, Role::Column), "a b c");
+        assert_eq!(words(text, Role::Function), "p");
+        let found = statements_of(text, &Syntax::SQLSERVER);
+        let tables = |statement: &Statement| -> Vec<String> {
+            let last = |table: &TableUse| table.path.last().unwrap().text.clone();
+            statement.tables.iter().map(last).collect()
+        };
+        assert_eq!(tables(&found[0]), ["t", "u", "v", "w"]);
+        let text = "create procedure dbo.p @a int as begin select a from t where b = @a end";
+        assert_eq!(words(text, Role::Table), "t");
+        assert_eq!(words(text, Role::Column), "a b");
+    }
+
     /// Las tablas y las columnas de los ejemplos existen, así que confundir cualquier otra
     /// palabra con una de ellas se nota aquí.
     #[test]
@@ -1063,6 +1489,8 @@ mod tests {
             "palabras",
             "palabras raras",
             "lineas",
+            "historia",
+            "numeros",
             "pg_class",
             "pg_namespace",
             "tables",
@@ -1097,6 +1525,11 @@ mod tests {
             "xmin",
             "xmax",
             "mi columna",
+            "u",
+            "n",
+            "doble",
+            "g",
+            "Lat",
         ];
         for (text, syntax) in [
             (
@@ -1104,6 +1537,10 @@ mod tests {
                 Syntax::POSTGRES,
             ),
             (include_str!("../tests/valid/mysql.sql"), Syntax::MYSQL),
+            (
+                include_str!("../tests/valid/sqlserver.sql"),
+                Syntax::SQLSERVER,
+            ),
         ] {
             for statement in statements_of(text, &syntax) {
                 let known = |name: &str| statement.defined.contains(&name.to_lowercase());
@@ -1128,7 +1565,10 @@ mod tests {
                     );
                     if let [.., owner, _] = path.as_slice() {
                         let of = |t: &&TableUse| t.path.last().unwrap().text == owner.text;
-                        let fine = known(&owner.text)
+                        // `columna.Propiedad`
+                        let field = syntax.brackets && columns.contains(&owner.text.as_str());
+                        let fine = field
+                            || known(&owner.text)
                             || owner.text == "excluded"
                             || sources.iter().any(of);
                         assert!(fine, "de {}: {source:?}", owner.text);
@@ -1143,9 +1583,15 @@ mod tests {
         let all = concat!(
             include_str!("../tests/valid/postgres.sql"),
             include_str!("../tests/valid/esquema-mysql.sql"),
+            include_str!("../tests/valid/sqlserver.sql"),
             "select ((a.b. from ,, as as . ( ) ) ) join on ñ.é $$ x $ @ : ::"
         );
-        for syntax in [Syntax::POSTGRES, Syntax::MYSQL, Syntax::default()] {
+        for syntax in [
+            Syntax::POSTGRES,
+            Syntax::MYSQL,
+            Syntax::SQLSERVER,
+            Syntax::default(),
+        ] {
             // Como si se escribiera letra a letra.
             for statement in all.split_inclusive(';') {
                 for end in (0..=statement.len()).filter(|end| statement.is_char_boundary(*end)) {

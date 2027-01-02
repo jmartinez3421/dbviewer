@@ -13,7 +13,7 @@
 | Comando | Qué hace |
 | --- | --- |
 | `cargo run --release -p dbv-ui` | Abre la aplicación |
-| `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://`, `mongodb://`, `mongodb+srv://`, `redis://` y `rediss://` |
+| `cargo run --release -p dbv-ui -- postgres://usuario@servidor/base` | Abre una consulta sin guardar la conexión, también con `mysql://`, `sqlserver://`, `mongodb://`, `mongodb+srv://`, `redis://` y `rediss://` |
 | `cargo run --release -p dbv-ui -- mock` | Abre una consulta con un motor simulado, que entiende órdenes como `rows 1000000` |
 | `cargo xtask package` | Crea el instalador para este Mac, en `target/package/Ferroquery.dmg`, y lo abre |
 | `cargo xtask package --universal` | Crea el que se publica, para Apple Silicon e Intel |
@@ -21,6 +21,7 @@
 | `cargo xtask update-key` | Crea la clave de firma, la guarda en los secretos de GitHub y cambia la pública |
 | `cargo test --workspace` | Ejecuta las pruebas |
 | `cargo test -p dbv-ui --test servers -- --ignored` | Exporta e importa contra servidores locales de cada tecnología |
+| `cargo test -p dbv-driver-sqlserver -- --ignored` | Prueba el conector contra el SQL Server local que arranca `.github/workflows/ci.yml`, o el del puerto `SQLSERVER_PORT` |
 | `cargo test -p dbv-driver-mongodb -- --ignored` | Prueba el conector contra dos MongoDB locales, como los que arranca `.github/workflows/ci.yml` |
 | `cargo test -p dbv-driver-redis -- --ignored` | Lo mismo con dos Redis, uno actual y uno antiguo, y el grupo de Sentinel que arranca `crates/dbv-driver-redis/tests/sentinel.sh` |
 | `cargo xtask check-deps` | Comprueba que ningún módulo rompe la arquitectura |

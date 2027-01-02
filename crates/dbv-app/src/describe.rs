@@ -166,7 +166,7 @@ impl Completer {
         if !listed || !is(star + 1, &[",", "from"]) {
             return None;
         }
-        let owner = owned.then(|| word(first).trim_matches(['"', '`']));
+        let owner = owned.then(|| word(first).trim_matches(['"', '`', '[', ']']));
         let several = statement.tables.len() > 1;
         let mut names = Vec::new();
         for table in &statement.tables {

@@ -20,28 +20,28 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 
 «Importar de DBeaver», encima de la lista de conexiones, busca sus datos en este Mac y enseña lo que hay para elegir qué se importa. DBeaver no cambia, y se puede repetir: las conexiones que ya tienes salen sin marcar.
 
-- **Conexiones** de PostgreSQL, MySQL, MariaDB y Redis, con su usuario, el cifrado, el túnel SSH, el color y la marca de producción. Las de otros motores se nombran, pero no se importan.
+- **Conexiones** de PostgreSQL, MySQL, MariaDB, SQL Server y Redis, con su usuario, el cifrado, el túnel SSH, el color y la marca de producción. Las de otros motores se nombran, pero no se importan.
 - **Contraseñas**: las que DBeaver tenía guardadas pasan al llavero de macOS. Las demás se piden al abrir la conexión. Si el proyecto de DBeaver tiene su propia contraseña, no se pueden leer.
-- **Scripts**: quedan en «Archivos», dentro de su conexión y con sus carpetas. Los de Redis pasan a terminar en `.redis`. En PostgreSQL y Redis, cada uno se abre en la base de datos en la que se usaba. Los que no son de ninguna conexión importada se guardan en `~/Ferroquery/Scripts de DBeaver`. Si ya hay otro archivo con ese nombre, no se sustituye: el nuevo lleva un número.
-- **Lo que hay que revisar** se dice junto a cada conexión: certificados de cliente, proxys y varios saltos de SSH, que Ferroquery no admite, y los servidores de Redis con Sentinel o Cluster.
+- **Scripts**: quedan en «Archivos», dentro de su conexión y con sus carpetas. Los de Redis pasan a terminar en `.redis`. En PostgreSQL, SQL Server y Redis, cada uno se abre en la base de datos en la que se usaba. Los que no son de ninguna conexión importada se guardan en `~/Ferroquery/Scripts de DBeaver`. Si ya hay otro archivo con ese nombre, no se sustituye: el nuevo lleva un número.
+- **Lo que hay que revisar** se dice junto a cada conexión: certificados de cliente, proxys y varios saltos de SSH, que Ferroquery no admite, las cuentas de Windows y las instancias con nombre de SQL Server, y los servidores de Redis con Sentinel o Cluster.
 - No se importan el historial de consultas, los marcadores, los diagramas ni las carpetas en las que DBeaver agrupa las conexiones.
 - Si no encuentra los datos, «Buscar en otra carpeta» admite la carpeta `DBeaverData`, un espacio de trabajo o un proyecto.
 
 ## Distinguir las conexiones
 
-Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL, verde en MongoDB y rojo en Redis.
+Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL, morado en SQL Server, verde en MongoDB y rojo en Redis.
 
 ## Ver todas las bases de datos
 
 - En MySQL, MongoDB y Redis, el árbol siempre enseña todas las bases de datos a las que llega el usuario.
-- En PostgreSQL, marca «Mostrar todas las bases de datos del servidor» al crear o editar la conexión. Sin marcar, se ve solo la indicada. Las plantillas, como `template1`, no aparecen, ni tampoco las que el usuario no puede abrir.
+- En PostgreSQL y SQL Server, marca «Mostrar todas las bases de datos del servidor» al crear o editar la conexión. Sin marcar, se ve solo la indicada. En SQL Server, si no indicas ninguna, se ven todas. Las plantillas, como `template1`, no aparecen, ni tampoco las que el usuario no puede abrir.
 - Cada pestaña trabaja en una base de datos: se ve, y se cambia, junto a «Modo manual». Al abrir una tabla, la pestaña queda en la suya. Una pestaña nueva se abre en la misma que la activa, y el botón que aparece al pasar por una base de datos del árbol abre una en ella.
 - Cambiar de base de datos es otra conexión: se pierden los resultados, las variables y las tablas temporales de la pestaña. Con una transacción abierta o cambios sin aplicar, antes hay que terminarlos.
 - Un archivo SQL se ejecuta en la base de datos de la pestaña activa, que se indica antes de empezar.
 
 ## Filtrar objetos
 
-El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la conexión abierta: lee en segundo plano los esquemas o bases de datos que falten. En PostgreSQL, las demás bases de datos solo se buscan si el árbol las enseña. En los internos del motor, como `pg_catalog`, solo busca si los abres.
+El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la conexión abierta: lee en segundo plano los esquemas o bases de datos que falten. En PostgreSQL y SQL Server, las demás bases de datos solo se buscan si el árbol las enseña. En los internos del motor, como `pg_catalog`, solo busca si los abres.
 
 ## Funciones, procedimientos y disparadores
 
@@ -65,7 +65,7 @@ El filtro del árbol busca tablas, vistas, funciones y procedimientos en toda la
 - Un clic abre el archivo en una pestaña, sin ejecutarlo. `cmd-S` lo guarda; en una pestaña que no es de un archivo, pregunta el nombre para crear uno. Un punto en la pestaña indica cambios sin guardar. Al salir de la aplicación no se pierden, y al cerrar la pestaña se pregunta.
 - Si otro programa cambia un archivo abierto, se vuelve a leer. Si además tenía cambios sin guardar, se pregunta con cuál quedarse: nunca se sustituye sin avisar.
 - Solo se ven los `.sql`, los `.js` y `.mongodb` en MongoDB o los `.redis` en Redis, y las carpetas. Lo que empieza por un punto no se enseña. El editor abre archivos de hasta 10 MB en UTF-8.
-- En PostgreSQL, un archivo se vuelve a abrir en la base de datos en la que se usó por última vez.
+- En PostgreSQL y SQL Server, un archivo se vuelve a abrir en la base de datos en la que se usó por última vez.
 - Los archivos se guardan tal como los escribes, también con las contraseñas que contengan. Al borrar una conexión, su carpeta se queda en el disco.
 
 ## Editar filas
@@ -85,6 +85,16 @@ Una consulta sobre una sola tabla se puede editar si el resultado incluye su cla
 - Importar filas con su propio número no adelanta la secuencia de PostgreSQL: si después fallan los `insert` por clave repetida, hay que ajustarla con `setval`.
 - El botón de al lado del filtro ejecuta un archivo SQL de hasta 256 MB, también los de `mysqldump` y los de `pg_dump --inserts`. Si el archivo maneja sus propias transacciones, o cambia la estructura en MySQL, un fallo no deshace lo anterior; se avisa antes de empezar.
 - Importar usa su propia conexión: no ve las tablas temporales ni los cambios sin confirmar de las pestañas.
+
+## SQL Server
+
+- Está probado con SQL Server 2022 y 2025, y debería servir desde el 2016. Se entra con un usuario y una contraseña de SQL Server: las cuentas de Windows y las de Microsoft Entra no se admiten.
+- Una instancia con nombre, como `servidor\SQLEXPRESS`, se abre por su puerto: escríbelo en la conexión, porque Ferroquery no lo busca.
+- **Cifrado.** Los servidores que no tienen un certificado de una autoridad conocida, que son casi todos los locales, necesitan «Cifrar sin comprobar». Para comprobarlo, indica el archivo del certificado del propio servidor.
+- **Lotes.** Una línea con solo `GO` separa un lote del siguiente. `GO 5`, para repetirlo, no se admite. Dentro de un lote, las sentencias separadas por puntos y comas se ejecutan de una en una, salvo desde un `declare`: las variables solo duran lo que su lote, así que lo que sigue va entero.
+- Los nombres con espacios o que son palabras reservadas se escriben entre corchetes, y el editor los pone.
+- El aviso antes de un `drop` o un `delete` sin `where` también mira las sentencias que van seguidas sin punto y coma. Las tablas temporales no cuentan.
+- Al importar filas con su propio número en una columna `identity`, se conserva. Lo que exporta «Exportar SQL» también lo hace.
 
 ## MongoDB
 
