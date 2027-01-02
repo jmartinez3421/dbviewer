@@ -13,16 +13,17 @@ use std::{
 
 use dbv_core::{
     favorites::{Favorite, FavoriteStore, Naming},
+    files::{FolderState, FolderStore},
     history::{Ending, HistoryStore, Past},
     panes::PaneStore,
     profile::{Profile, ProfileId, ProfileStore, StorageError},
     settings::SettingStore,
-    tabs::{SavedTab, TabStore},
+    tabs::{SavedFile, SavedTab, TabStore},
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, params};
 
 /// Versión del formato. Cada cambio añade un paso a [`migrate`].
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 /// Consultas que se conservan entre todas las conexiones.
 const MAX_HISTORY: u32 = 10_000;
@@ -242,6 +243,17 @@ fn migrate(db: &mut Connection, from: u32) -> rusqlite::Result<()> {
     if from < 7 {
         transaction.execute_batch("ALTER TABLE tab ADD COLUMN database TEXT")?;
     }
+    if from < 8 {
+        transaction.execute_batch(
+            "CREATE TABLE folder (
+                profile TEXT PRIMARY KEY,
+                data TEXT NOT NULL
+            ) STRICT;
+            ALTER TABLE tab ADD COLUMN file TEXT;
+            ALTER TABLE tab ADD COLUMN base INTEGER;
+            ALTER TABLE tab ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     transaction.pragma_update(None, "user_version", VERSION)?;
     transaction.commit()
 }
@@ -315,6 +327,7 @@ impl ProfileStore for Workspace {
             transaction.execute("DELETE FROM history WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM tab WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM favorite WHERE profile = ?1", [&id.0])?;
+            transaction.execute("DELETE FROM folder WHERE profile = ?1", [&id.0])?;
             transaction.execute("DELETE FROM profile WHERE id = ?1", [&id.0])?;
             transaction.commit()
         })
@@ -426,12 +439,24 @@ impl HistoryStore for Workspace {
     }
 }
 
+/// Lo que lee [`saved_tab`].
+const TAB: &str = "key, title, text, database, file, base, dirty";
+
 fn saved_tab(row: &Row<'_>) -> rusqlite::Result<SavedTab> {
+    let file = row.get::<_, Option<String>>(4)?.map(|path| {
+        Ok::<_, rusqlite::Error>(SavedFile {
+            path: path.into(),
+            // SQLite solo tiene enteros con signo.
+            base: row.get::<_, Option<i64>>(5)?.map(i64::cast_unsigned),
+            dirty: row.get(6)?,
+        })
+    });
     Ok(SavedTab {
         key: row.get(0)?,
         title: row.get(1)?,
         text: row.get(2)?,
         database: row.get(3)?,
+        file: file.transpose()?,
     })
 }
 
@@ -439,13 +464,13 @@ impl TabStore for Workspace {
     fn open_tabs(&self, id: &ProfileId) -> Result<(Vec<SavedTab>, usize), StorageError> {
         let db = self.db();
         let mut statement = db
-            .prepare(
-                "SELECT key, title, text, database, changed FROM tab
-                 WHERE profile = ?1 AND closed IS NULL ORDER BY id",
-            )
+            .prepare(&format!(
+                "SELECT {TAB}, changed FROM tab
+                 WHERE profile = ?1 AND closed IS NULL ORDER BY id"
+            ))
             .map_err(tab_failure)?;
         let rows = statement
-            .query_map([&id.0], |row| Ok((saved_tab(row)?, row.get::<_, i64>(4)?)))
+            .query_map([&id.0], |row| Ok((saved_tab(row)?, row.get::<_, i64>(7)?)))
             .map_err(tab_failure)?;
         let rows: Vec<_> = rows.collect::<Result<_, _>>().map_err(tab_failure)?;
         let last = rows.iter().enumerate().max_by_key(|(_, (_, at))| *at);
@@ -454,19 +479,25 @@ impl TabStore for Workspace {
     }
 
     fn save_tab(&self, id: &ProfileId, tab: &SavedTab, at: SystemTime) -> Result<(), StorageError> {
+        let file = tab.file.as_ref();
         let save = |db: &Connection| {
             db.execute(
-                "INSERT INTO tab (key, profile, title, text, changed, database)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO tab
+                 (key, profile, title, text, changed, database, file, base, dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (key) DO UPDATE
-                 SET title = ?3, text = ?4, changed = ?5, database = ?6",
+                 SET title = ?3, text = ?4, changed = ?5, database = ?6,
+                     file = ?7, base = ?8, dirty = ?9",
                 params![
                     tab.key,
                     id.0,
                     tab.title,
                     tab.text,
                     millis(since_epoch(at)),
-                    tab.database
+                    tab.database,
+                    file.map(|file| file.path.to_string_lossy()),
+                    file.and_then(|file| file.base).map(u64::cast_signed),
+                    file.is_some_and(|file| file.dirty),
                 ],
             )
         };
@@ -489,10 +520,12 @@ impl TabStore for Workspace {
     fn reopen_tab(&self, id: &ProfileId) -> Result<Option<SavedTab>, StorageError> {
         let reopen = |db: &Connection| {
             db.query_row(
-                "UPDATE tab SET closed = NULL WHERE id =
-                 (SELECT id FROM tab WHERE profile = ?1 AND closed IS NOT NULL
-                  AND trim(text) <> '' ORDER BY closed DESC, id DESC LIMIT 1)
-                 RETURNING key, title, text, database",
+                &format!(
+                    "UPDATE tab SET closed = NULL WHERE id =
+                     (SELECT id FROM tab WHERE profile = ?1 AND closed IS NOT NULL
+                      AND trim(text) <> '' ORDER BY closed DESC, id DESC LIMIT 1)
+                     RETURNING {TAB}"
+                ),
                 [&id.0],
                 saved_tab,
             )
@@ -570,6 +603,54 @@ impl FavoriteStore for Workspace {
         self.change(|db| db.execute(delete, [&id.0, name]))
             .map(drop)
             .map_err(favorite_failure)
+    }
+}
+
+fn folder_failure(error: impl std::fmt::Display) -> StorageError {
+    StorageError(format!(
+        "No se pudo guardar o leer la carpeta de la conexión: {error}"
+    ))
+}
+
+impl FolderStore for Workspace {
+    fn folder(&self, id: &ProfileId) -> Result<FolderState, StorageError> {
+        let query = "SELECT data FROM folder WHERE profile = ?1";
+        let found = self
+            .db()
+            .query_row(query, [&id.0], |row| row.get::<_, String>(0));
+        match found.optional().map_err(folder_failure)? {
+            Some(data) => serde_json::from_str(&data).map_err(folder_failure),
+            None => Ok(FolderState::default()),
+        }
+    }
+
+    fn save_folder(&self, id: &ProfileId, state: &FolderState) -> Result<(), StorageError> {
+        let data = serde_json::to_string(state).map_err(folder_failure)?;
+        let save = |db: &Connection| {
+            db.execute(
+                "INSERT INTO folder (profile, data) VALUES (?1, ?2)
+                 ON CONFLICT (profile) DO UPDATE SET data = ?2",
+                [&id.0, &data],
+            )
+        };
+        self.record(save).map(drop).map_err(folder_failure)
+    }
+
+    fn other_roots(&self, id: &ProfileId) -> Result<Vec<PathBuf>, StorageError> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT data FROM folder WHERE profile <> ?1")
+            .map_err(folder_failure)?;
+        let rows = statement
+            .query_map([&id.0], |row| row.get::<_, String>(0))
+            .map_err(folder_failure)?;
+        let mut roots = Vec::new();
+        for data in rows {
+            let data = data.map_err(folder_failure)?;
+            let state: FolderState = serde_json::from_str(&data).map_err(folder_failure)?;
+            roots.extend(state.root);
+        }
+        Ok(roots)
     }
 }
 
@@ -818,7 +899,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "DROP TABLE history; DROP TABLE tab; DROP TABLE pane; DROP TABLE setting;
-             DROP TABLE favorite;
+             DROP TABLE favorite; DROP TABLE folder;
              PRAGMA user_version = 1",
         )
         .unwrap();
@@ -843,7 +924,31 @@ mod tests {
             title: "Consulta".into(),
             text: text.into(),
             database: None,
+            file: None,
         }
+    }
+
+    #[test]
+    fn folders_survive_a_restart_and_are_forgotten_with_their_connection() {
+        let (_directory, path) = saved();
+        let (one, two) = (ProfileId("1".into()), ProfileId("2".into()));
+        let workspace = open(&path);
+        assert_eq!(workspace.folder(&one).unwrap(), FolderState::default());
+        let state = FolderState {
+            root: Some("/consultas/uno".into()),
+            order: [("".into(), vec!["b.sql".into(), "a.sql".into()])].into(),
+            open: ["informes".into()].into(),
+        };
+        workspace.save_folder(&one, &state).unwrap();
+        drop(workspace);
+
+        let workspace = open(&path);
+        assert_eq!(workspace.folder(&one).unwrap(), state);
+        let roots = workspace.other_roots(&two).unwrap();
+        assert_eq!(roots, [PathBuf::from("/consultas/uno")]);
+        assert!(workspace.other_roots(&one).unwrap().is_empty());
+        workspace.delete(&one).unwrap();
+        assert!(workspace.other_roots(&two).unwrap().is_empty());
     }
 
     #[test]
@@ -930,6 +1035,11 @@ mod tests {
             .unwrap();
         let other = SavedTab {
             database: Some("otra".into()),
+            file: Some(SavedFile {
+                path: "/consultas/uno/c.sql".into(),
+                base: Some(u64::MAX - 1),
+                dirty: true,
+            }),
             ..tab("c", "tres")
         };
         workspace.save_tab(&id, &other, at(3)).unwrap();

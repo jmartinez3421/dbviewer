@@ -1,16 +1,25 @@
 //! Una conexión abierta: su árbol de objetos y sus pestañas.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use dbv_app::{
     connections::Source,
     drafts::Drafts,
+    files::{Files, Look, Saved, fingerprint},
     import::{Importer, Kind},
     tab::{End, Outcome, Phase},
 };
-use dbv_core::{connector::BoxFuture, profile::StorageError, tabs::SavedTab};
+use dbv_core::{
+    connector::BoxFuture,
+    files::Stamp,
+    profile::StorageError,
+    tabs::{SavedFile, SavedTab},
+};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, PathPromptOptions,
     Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     Window, actions,
@@ -29,6 +38,7 @@ use gpui_kit::{
 use crate::{
     explorer::{ExplorerEvent, ExplorerView},
     favorites::{self, FavoritesView, Opened, SaveBar, SaveBarEvent},
+    files::{self, FilesEvent, FilesView},
     history::{Chosen, HistoryView},
     import::{ImportEvent, ImportView},
     panes::Pane,
@@ -37,7 +47,7 @@ use crate::{
     themes,
 };
 
-actions!(workbench, [ReopenTab, SaveFavorite]);
+actions!(workbench, [ReopenTab, SaveFavorite, SaveFile]);
 
 const CONTEXT: &str = "Workbench";
 
@@ -50,10 +60,20 @@ pub const REOPEN_KEYS: &str = if cfg!(target_os = "macos") {
 
 /// Atajo para guardar la pestaña en favoritos.
 pub const FAVORITE_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-s"
+} else {
+    "ctrl-shift-s"
+};
+
+/// Atajo para guardar la pestaña en su archivo, o en uno nuevo.
+pub const SAVE_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-s"
 } else {
     "ctrl-s"
 };
+
+/// Cada cuánto se mira si otro programa cambió los archivos.
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// Como mucho, lo que se puede perder si la aplicación termina de golpe.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -63,8 +83,10 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(REOPEN_KEYS, ReopenTab, Some(CONTEXT)),
         KeyBinding::new(FAVORITE_KEYS, SaveFavorite, Some(CONTEXT)),
+        KeyBinding::new(SAVE_KEYS, SaveFile, Some(CONTEXT)),
     ]);
     cx.bind_keys(favorites::keys());
+    cx.bind_keys(files::keys());
 }
 
 /// Ya se puede dejar la conexión.
@@ -102,9 +124,40 @@ struct Tab {
     query: Entity<QueryView>,
     /// `None` si es la de la conexión.
     database: Option<String>,
-    /// Tiene cambios sin guardar.
+    /// El que se está editando.
+    file: Option<OpenFile>,
+    /// Tiene cambios sin guardar en el espacio de trabajo.
     unsaved: bool,
     _edits: Subscription,
+}
+
+/// Un archivo abierto en una pestaña.
+struct OpenFile {
+    path: PathBuf,
+    /// Huella de lo que había en él la última vez que se leyó o se guardó.
+    base: Option<u64>,
+    /// `None` si hay que volver a leerlo.
+    stamp: Option<Stamp>,
+    /// La pestaña tiene cambios que no están en él.
+    dirty: bool,
+    problem: Option<FileProblem>,
+    /// Cuenta lo que se escribe y se guarda. Lo que se leyó antes ya no vale.
+    version: u64,
+    saving: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileProblem {
+    /// Otro programa lo cambió, y en la pestaña hay cambios sin guardar.
+    Changed,
+    Missing,
+}
+
+/// Lo que enseña el panel de la izquierda.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Objects,
+    Files,
 }
 
 /// Lo que está a la vista en lugar de la pestaña activa.
@@ -119,6 +172,9 @@ pub struct Workbench {
     name: SharedString,
     source: Source,
     explorer: Entity<ExplorerView>,
+    /// `None` si la aplicación no puede usar el disco.
+    files: Option<(Entity<FilesView>, Subscription)>,
+    side: Side,
     tabs: Vec<Tab>,
     active: usize,
     panel: Option<Panel>,
@@ -137,6 +193,9 @@ pub struct Workbench {
     reopening: Option<Task<()>>,
     /// Espera a que se confirmen las transacciones antes de cerrar.
     committing: Option<Task<()>>,
+    opening: Option<Task<()>>,
+    _watch: Task<()>,
+    _activation: Subscription,
     _events: Subscription,
 }
 
@@ -184,10 +243,35 @@ impl Workbench {
                 }
             },
         );
+        let files = source.files().cloned().map(|files| {
+            let view = cx.new(|cx| FilesView::new(files, cx));
+            let events = cx.subscribe_in(&view, window, Self::attend_files);
+            (view, events)
+        });
+        let watch = cx.spawn_in(window, async move |bench, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                let looked = bench.update_in(cx, |bench, window, cx| {
+                    if window.is_window_active() {
+                        bench.look_at_disk(window, cx);
+                    }
+                });
+                if looked.is_err() {
+                    break;
+                }
+            }
+        });
+        let activation = cx.observe_window_activation(window, |bench, window, cx| {
+            if window.is_window_active() {
+                bench.look_at_disk(window, cx);
+            }
+        });
         let mut bench = Self {
             name: name.into(),
             source,
             explorer,
+            files,
+            side: Side::Objects,
             tabs: Vec::new(),
             active: 0,
             panel: None,
@@ -199,6 +283,9 @@ impl Workbench {
             saving: None,
             reopening: None,
             committing: None,
+            opening: None,
+            _watch: watch,
+            _activation: activation,
             _events: events,
         };
         let restored = bench.source.restored();
@@ -248,6 +335,7 @@ impl Workbench {
             title: title.to_owned(),
             text: text.to_owned(),
             database,
+            file: None,
         };
         self.restore(tab, window, cx);
         if !text.is_empty() {
@@ -357,9 +445,19 @@ impl Workbench {
             title: tab.title.into(),
             query,
             database,
+            file: tab.file.map(|file| OpenFile {
+                path: file.path,
+                base: file.base,
+                stamp: None,
+                dirty: file.dirty,
+                problem: None,
+                version: 0,
+                saving: false,
+            }),
             unsaved: false,
             _edits: edits,
         });
+        self.look_at(self.tabs.len() - 1, window, cx);
         self.active = self.tabs.len() - 1;
         self.panel = None;
         self.naming = None;
@@ -371,6 +469,11 @@ impl Workbench {
     fn edited(&mut self, query: &Entity<QueryView>, cx: &mut Context<Self>) {
         for tab in self.tabs.iter_mut().filter(|tab| tab.query == *query) {
             tab.unsaved = true;
+            if let Some(file) = &mut tab.file {
+                file.dirty = true;
+                file.version += 1;
+                cx.notify();
+            }
         }
         // Se cuenta desde el primer cambio: escribir sin parar no lo retrasa.
         if self.saving.is_none() {
@@ -387,6 +490,7 @@ impl Workbench {
         for written in written {
             self.report(written, cx);
         }
+        cx.notify();
     }
 
     /// Pone en la cola los cambios pendientes.
@@ -396,11 +500,22 @@ impl Workbench {
         let unsaved = self.tabs.iter_mut().filter(|tab| tab.unsaved);
         let written = unsaved.map(|tab| {
             tab.unsaved = false;
+            let text = tab.query.read(cx).text(cx);
+            let file = tab.file.as_mut().map(|file| {
+                // Puede que se haya deshecho todo.
+                file.dirty = file.base != Some(fingerprint(&text));
+                SavedFile {
+                    path: file.path.clone(),
+                    base: file.base,
+                    dirty: file.dirty,
+                }
+            });
             drafts.save(SavedTab {
                 key: tab.key.clone(),
                 title: tab.title.to_string(),
-                text: tab.query.read(cx).text(cx).to_string(),
+                text: text.to_string(),
                 database: tab.database.clone(),
+                file,
             })
         });
         written.collect()
@@ -416,6 +531,407 @@ impl Workbench {
             }
         })
         .detach();
+    }
+
+    fn files(&self) -> Option<Files> {
+        self.source.files().cloned()
+    }
+
+    fn position(&self, query: &Entity<QueryView>) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.query == *query)
+    }
+
+    fn attend_files(
+        &mut self,
+        _: &Entity<FilesView>,
+        event: &FilesEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FilesEvent::Open(path) => self.open_file(path.clone(), window, cx),
+            FilesEvent::Moved(from, to) => {
+                for tab in &mut self.tabs {
+                    let Some(file) = &mut tab.file else {
+                        continue;
+                    };
+                    let Ok(inside) = file.path.strip_prefix(from) else {
+                        continue;
+                    };
+                    // Unir una ruta vacía le añadiría una barra al final.
+                    file.path = match inside.as_os_str().is_empty() {
+                        true => to.clone(),
+                        false => to.join(inside),
+                    };
+                    file.version += 1;
+                    tab.title = file_title(&file.path);
+                    tab.unsaved = true;
+                }
+                self.save(cx);
+            }
+            FilesEvent::Gone(path) => {
+                // El texto se queda en la pestaña, ya sin archivo.
+                for tab in &mut self.tabs {
+                    if tab
+                        .file
+                        .take_if(|file| file.path.starts_with(path))
+                        .is_some()
+                    {
+                        tab.unsaved = true;
+                    }
+                }
+                self.save(cx);
+            }
+            FilesEvent::Saved { query, path, text } => {
+                let Some(index) = self.position(query) else {
+                    return;
+                };
+                let tab = &mut self.tabs[index];
+                tab.title = file_title(path);
+                tab.file = Some(OpenFile {
+                    path: path.clone(),
+                    base: Some(fingerprint(text)),
+                    stamp: None,
+                    dirty: false,
+                    problem: None,
+                    version: 0,
+                    saving: false,
+                });
+                // También averigua si se ha seguido escribiendo.
+                tab.unsaved = true;
+                self.save(cx);
+                self.focus_editor(window, cx);
+            }
+        }
+    }
+
+    /// Abre un archivo en una pestaña, sin ejecutarlo, o va a la que ya lo tiene.
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let mut files = self.tabs.iter().map(|tab| tab.file.as_ref());
+        if let Some(index) = files.position(|file| file.is_some_and(|file| file.path == path)) {
+            self.active = index;
+            self.panel = None;
+            self.naming = None;
+            self.closing = None;
+            self.failure = None;
+            self.focus_editor(window, cx);
+            return cx.notify();
+        }
+        let Some(files) = self.files() else {
+            return;
+        };
+        let read = files.read(&path);
+        self.opening = Some(cx.spawn_in(window, async move |bench, cx| {
+            let read = read.await;
+            let _ = bench.update_in(cx, |bench, window, cx| match read {
+                Ok(contents) => {
+                    let tab = SavedTab {
+                        key: Drafts::new_key(),
+                        title: file_title(&path).to_string(),
+                        text: contents.text,
+                        database: bench.database(),
+                        file: Some(SavedFile {
+                            path,
+                            base: Some(contents.print),
+                            dirty: false,
+                        }),
+                    };
+                    bench.restore(tab, window, cx);
+                    bench.tabs[bench.active].unsaved = true;
+                    bench.save(cx);
+                    bench.focus_editor(window, cx);
+                }
+                Err(error) => {
+                    bench.failure = Some(error.0.into());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Otros programas también cambian los archivos.
+    fn look_at_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side == Side::Files
+            && let Some((view, _)) = &self.files
+        {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        for index in 0..self.tabs.len() {
+            self.look_at(index, window, cx);
+        }
+    }
+
+    /// Mira si el archivo de una pestaña ha cambiado en el disco.
+    fn look_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(files), Some(tab)) = (self.files(), self.tabs.get(index)) else {
+            return;
+        };
+        let Some(file) = tab.file.as_ref().filter(|file| !file.saving) else {
+            return;
+        };
+        let (query, version) = (tab.query.clone(), file.version);
+        let look = files.look(&file.path, file.stamp);
+        cx.spawn_in(window, async move |bench, cx| {
+            // Si no se puede leer, se dirá al guardar.
+            let Ok(look) = look.await else {
+                return;
+            };
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                bench.looked(&query, version, look, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn looked(
+        &mut self,
+        query: &Entity<QueryView>,
+        version: u64,
+        look: Look,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.position(query) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        // Si entretanto se escribió o se guardó, se volverá a mirar.
+        let current = |file: &&mut OpenFile| file.version == version && !file.saving;
+        let Some(file) = tab.file.as_mut().filter(current) else {
+            return;
+        };
+        let problem = file.problem;
+        match look {
+            Look::Same => return,
+            Look::Missing => {
+                file.stamp = None;
+                file.problem = Some(FileProblem::Missing);
+            }
+            Look::Changed(contents) => {
+                file.stamp = Some(contents.stamp);
+                let same = query.read(cx).text(cx) == contents.text;
+                if !same && file.dirty {
+                    let known = file.base == Some(contents.print);
+                    file.problem = (!known).then_some(FileProblem::Changed);
+                } else {
+                    file.problem = None;
+                    if !same || file.dirty || file.base != Some(contents.print) {
+                        file.base = Some(contents.print);
+                        file.dirty = false;
+                        tab.unsaved = true;
+                    }
+                    if !same {
+                        set_text(query, contents.text, window, cx);
+                    }
+                }
+            }
+        }
+        if tab.unsaved {
+            self.save(cx);
+        } else if tab.file.as_ref().map(|file| file.problem) != Some(problem) {
+            cx.notify();
+        }
+    }
+
+    /// Guarda la pestaña activa en su archivo. Si no tiene, pregunta el nombre de uno.
+    fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.file.is_some() {
+            return self.save_tab(self.active, false, window, cx);
+        }
+        let Some((view, _)) = &self.files else {
+            return;
+        };
+        let name = match tab.title.as_ref() {
+            UNTITLED => "",
+            title => title,
+        };
+        let query = tab.query.clone();
+        view.update(cx, |view, cx| view.ask_save(query, name, window, cx));
+        self.side = Side::Files;
+        self.panel = None;
+        self.naming = None;
+        cx.notify();
+    }
+
+    /// Con `leave`, cierra la pestaña cuando se haya guardado.
+    fn save_tab(&mut self, index: usize, leave: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(files) = self.files() else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        let Some(file) = tab.file.as_mut().filter(|file| !file.saving) else {
+            return;
+        };
+        let (query, text) = (tab.query.clone(), tab.query.read(cx).text(cx));
+        file.saving = true;
+        file.version += 1;
+        self.failure = None;
+        let saved = files.save(&file.path, &text, file.base);
+        cx.spawn_in(window, async move |bench, cx| {
+            let saved = saved.await;
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                let Some(index) = bench.position(&query) else {
+                    return;
+                };
+                let tab = &mut bench.tabs[index];
+                let Some(file) = &mut tab.file else {
+                    return;
+                };
+                file.saving = false;
+                file.version += 1;
+                match saved {
+                    Ok(Saved::Done(stamp)) => {
+                        file.base = Some(fingerprint(&text));
+                        file.stamp = Some(stamp);
+                        file.problem = None;
+                        tab.unsaved = true;
+                        bench.save(cx);
+                        if let Some((view, _)) = &bench.files {
+                            view.update(cx, |view, cx| view.refresh(cx));
+                        }
+                        if leave {
+                            bench.close(Closing::Tab(index), false, window, cx);
+                        }
+                    }
+                    Ok(Saved::Changed) => {
+                        file.problem = Some(FileProblem::Changed);
+                        bench.active = index;
+                        bench.closing = None;
+                    }
+                    Err(error) => bench.failure = Some(error.0.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Resuelve que el archivo de la pestaña activa cambiara fuera: con `mine`, lo
+    /// sustituye; si no, lo carga.
+    fn settle(&mut self, mine: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(files), Some(tab)) = (self.files(), self.tabs.get(self.active)) else {
+            return;
+        };
+        let Some(file) = &tab.file else {
+            return;
+        };
+        let (query, read) = (tab.query.clone(), files.read(&file.path));
+        cx.spawn_in(window, async move |bench, cx| {
+            let read = read.await;
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                let Some(index) = bench.position(&query) else {
+                    return;
+                };
+                let tab = &mut bench.tabs[index];
+                let Some(file) = &mut tab.file else {
+                    return;
+                };
+                file.version += 1;
+                match read {
+                    Ok(contents) => {
+                        file.base = Some(contents.print);
+                        file.stamp = Some(contents.stamp);
+                        file.problem = None;
+                        tab.unsaved = true;
+                        if mine {
+                            bench.save_tab(index, false, window, cx);
+                        } else {
+                            set_text(&query, contents.text, window, cx);
+                            bench.save(cx);
+                        }
+                    }
+                    Err(error) => bench.failure = Some(error.0.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_file_problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let file = self.tabs.get(self.active)?.file.as_ref()?;
+        let problem = file.problem.filter(|_| self.panel.is_none())?;
+        let text = match problem {
+            FileProblem::Changed => {
+                "Otro programa ha cambiado este archivo, y aquí hay cambios sin guardar."
+            }
+            FileProblem::Missing => "Este archivo ya no está en su carpeta.",
+        };
+        let notice = style::notice("file-problem", Tone::Warning, text, cx).child(div().flex_1());
+        Some(match problem {
+            FileProblem::Changed => notice
+                .child(
+                    Button::new("load-theirs")
+                        .small()
+                        .label("Cargar el del disco")
+                        .on_click(cx.listener(|bench, _, window, cx| {
+                            bench.settle(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("save-mine")
+                        .small()
+                        .label("Guardar lo mío")
+                        .on_click(cx.listener(|bench, _, window, cx| {
+                            bench.settle(true, window, cx);
+                        })),
+                ),
+            FileProblem::Missing => notice.child(
+                Button::new("save-again")
+                    .small()
+                    .label("Volver a crearlo")
+                    .on_click(cx.listener(|bench, _, window, cx| bench.save_file(window, cx))),
+            ),
+        })
+    }
+
+    fn render_side(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((files, _)) = &self.files else {
+            return self.explorer.clone().into_any_element();
+        };
+        let choice = |id, icon, label, side, cx: &mut Context<Self>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .label(label)
+                .selected(self.side == side)
+                .on_click(cx.listener(move |bench, _, window, cx| {
+                    bench.side = side;
+                    bench.look_at_disk(window, cx);
+                    cx.notify();
+                }))
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                style::bar(cx)
+                    .child(choice(
+                        "side-objects",
+                        IconName::Database,
+                        "Objetos",
+                        Side::Objects,
+                        cx,
+                    ))
+                    .child(choice(
+                        "side-files",
+                        IconName::FileCode,
+                        "Archivos",
+                        Side::Files,
+                        cx,
+                    )),
+            )
+            .child(div().flex_1().min_h_0().child(match self.side {
+                Side::Objects => self.explorer.clone().into_any_element(),
+                Side::Files => files.clone().into_any_element(),
+            }))
+            .into_any_element()
     }
 
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,11 +1135,24 @@ impl Workbench {
         if matches!(closing, Closing::Everything(_)) && self.is_importing(cx) {
             return true;
         }
+        if self.unsaved_file(closing) {
+            return true;
+        }
         let mut closed = self.closed_by(closing).iter();
         closed.any(|tab| {
             let query = tab.query.read(cx);
             query.in_transaction() || query.has_changes(cx)
         })
+    }
+
+    /// Cerrar esa pestaña dejaría cambios fuera de su archivo. Al salir no se pregunta:
+    /// la pestaña vuelve como estaba.
+    fn unsaved_file(&self, closing: Closing) -> bool {
+        let Closing::Tab(index) = closing else {
+            return false;
+        };
+        let file = self.tabs.get(index).and_then(|tab| tab.file.as_ref());
+        file.is_some_and(|file| file.dirty)
     }
 
     /// Confirma las transacciones de lo que se va a cerrar y después lo cierra. Si
@@ -723,7 +1252,10 @@ impl Workbench {
                 changed |= query.has_changes(cx);
             }
             let importing = matches!(closing, Closing::Everything(_)) && self.is_importing(cx);
+            // Lo del archivo se pregunta cuando no hay nada más grave.
+            let file = !open && !changed && self.unsaved_file(closing);
             let question = match (closing, open, changed) {
+                _ if file => "El archivo tiene cambios sin guardar.",
                 _ if importing => "Hay una importación en marcha, que se cancelaría.",
                 (Closing::Tab(_), _, false) => "La pestaña tiene una transacción abierta.",
                 (Closing::Everything(_), _, false) => "Hay pestañas con una transacción abierta.",
@@ -744,6 +1276,16 @@ impl Workbench {
             });
             style::notice("closing", Tone::Warning, question, cx)
                 .child(div().flex_1())
+                .children(file.then(|| {
+                    Button::new("save-leave")
+                        .small()
+                        .label("Guardar y cerrar")
+                        .on_click(cx.listener(move |bench, _, window, cx| {
+                            if let Closing::Tab(index) = closing {
+                                bench.save_tab(index, true, window, cx);
+                            }
+                        }))
+                }))
                 .children(commits.then(|| {
                     Button::new("commit-leave")
                         .small()
@@ -829,10 +1371,14 @@ impl Workbench {
             .bg(theme.tab_bar)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let active = index == self.active && self.panel.is_none();
+                let dirty = tab.file.as_ref().is_some_and(|file| file.dirty);
                 div()
                     .id(("tab", index))
                     .role(Role::Tab)
-                    .aria_label(tab.title.clone())
+                    .aria_label(match dirty {
+                        true => format!("{}, sin guardar", tab.title).into(),
+                        false => tab.title.clone(),
+                    })
                     .aria_selected(active)
                     .test_support()
                     .flex()
@@ -864,11 +1410,15 @@ impl Workbench {
                         cx.notify();
                     }))
                     .child(
-                        Icon::new(IconName::SquareTerminal)
-                            .xsmall()
-                            .text_color(if active { accent } else { muted }),
+                        Icon::new(match tab.file {
+                            Some(_) => IconName::FileCode,
+                            None => IconName::SquareTerminal,
+                        })
+                        .xsmall()
+                        .text_color(if active { accent } else { muted }),
                     )
                     .child(div().min_w_0().truncate().child(tab.title.clone()))
+                    .children(dirty.then(|| style::dot(Tone::Warning, cx)))
                     .child(
                         Button::new(("close-tab", index))
                             .ghost()
@@ -950,6 +1500,18 @@ impl Workbench {
     }
 }
 
+/// El nombre del archivo.
+fn file_title(path: &Path) -> SharedString {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned().into()
+}
+
+/// Cambia el texto de un editor sin que cuente como escrito.
+fn set_text(query: &Entity<QueryView>, text: String, window: &mut Window, cx: &mut App) {
+    let editor = query.read(cx).editor().clone();
+    editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+}
+
 /// Marca de una conexión de producción.
 pub(crate) fn production(id: impl Into<ElementId>, cx: &App) -> gpui_kit::AnyElement {
     style::badge(id, Tone::Danger, "Producción", cx)
@@ -969,12 +1531,21 @@ impl Render for Workbench {
                 tab.map(|tab| tab.query.clone().into_any_element())
             }
         };
+        if let Some((view, _)) = &self.files {
+            let tab = self.tabs.get(self.active);
+            let file = tab.and_then(|tab| tab.file.as_ref());
+            let path = file.map(|file| file.path.clone());
+            view.update(cx, |view, cx| view.set_current(path.as_deref(), cx));
+        }
         let panes = Some(self.source.panes());
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(|bench, _: &ReopenTab, window, cx| bench.reopen(window, cx)))
             .on_action(cx.listener(|bench, _: &SaveFavorite, window, cx| {
                 bench.name_favorite(window, cx);
+            }))
+            .on_action(cx.listener(|bench, _: &SaveFile, window, cx| {
+                bench.save_file(window, cx);
             }))
             .size_full()
             .flex()
@@ -989,7 +1560,7 @@ impl Render for Workbench {
                 div().flex_1().min_h_0().child(
                     EXPLORER
                         .remember(h_resizable("workbench"), panes)
-                        .child(EXPLORER.panel(panes).child(self.explorer.clone()))
+                        .child(EXPLORER.panel(panes).child(self.render_side(cx)))
                         .child(
                             resizable_panel().child(
                                 div()
@@ -998,6 +1569,7 @@ impl Render for Workbench {
                                     .flex_col()
                                     .child(self.render_tabs(cx))
                                     .children(self.naming.as_ref().map(|(bar, _)| bar.clone()))
+                                    .children(self.render_file_problem(cx))
                                     .child(div().flex_1().min_h_0().children(content)),
                             ),
                         ),

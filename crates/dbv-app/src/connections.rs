@@ -11,6 +11,7 @@ use dbv_core::{
         TestReport,
     },
     error::{DbError, ErrorKind},
+    files::Disk,
     profile::{
         PasswordMode, Profile, ProfileId, ProfileStore, SecretKind, SecretStore, StorageError,
     },
@@ -20,8 +21,8 @@ use dbv_core::{
 use tokio::{runtime::Handle, task::JoinHandle, time::timeout};
 
 use crate::{
-    drafts::Drafts, explorer::Explorer, favorites::Favorites, history::History, import::Importer,
-    journal::Queue, panes::Panes, tab::Tab,
+    drafts::Drafts, explorer::Explorer, favorites::Favorites, files::Files, history::History,
+    import::Importer, journal::Queue, panes::Panes, tab::Tab,
 };
 
 /// Tiempo para abrir una conexión, con todas sus etapas.
@@ -34,6 +35,8 @@ pub struct Connections {
     profiles: Arc<dyn ProfileStore>,
     secrets: Arc<dyn SecretStore>,
     journal: Queue,
+    store: Arc<dyn Journal>,
+    files: Option<(Queue, Arc<dyn Disk>)>,
     results: Arc<ResultStore>,
 }
 
@@ -83,6 +86,7 @@ pub struct Source {
     history: History,
     drafts: Drafts,
     favorites: Favorites,
+    files: Option<Files>,
     panes: Panes,
     restored: Result<(Vec<SavedTab>, usize), StorageError>,
     results: Arc<ResultStore>,
@@ -142,6 +146,11 @@ impl Source {
         &self.favorites
     }
 
+    /// Sus archivos de consultas, si la aplicación puede usar el disco.
+    pub fn files(&self) -> Option<&Files> {
+        self.files.as_ref()
+    }
+
     /// Tamaño de los paneles.
     pub fn panes(&self) -> &Panes {
         &self.panes
@@ -190,6 +199,8 @@ impl Connections {
         results: Arc<ResultStore>,
     ) -> Self {
         Self {
+            files: None,
+            store: journal.clone(),
             journal: Queue::new(&runtime, journal),
             runtime,
             connectors: connectors.into(),
@@ -197,6 +208,14 @@ impl Connections {
             secrets,
             results,
         }
+    }
+
+    /// Cada conexión tendrá una carpeta con archivos de consultas.
+    pub fn with_files(mut self, disk: Arc<dyn Disk>) -> Self {
+        // Con su propia cola: un disco lento no debe retrasar lo demás.
+        let queue = Queue::new(&self.runtime, self.store.clone());
+        self.files = Some((queue, disk));
+        self
     }
 
     pub fn new_id() -> ProfileId {
@@ -306,6 +325,11 @@ impl Connections {
                         profile.id.clone(),
                         connector.syntax(),
                     ),
+                    files: this.files.as_ref().map(|(queue, disk)| {
+                        let (id, name) = (profile.id.clone(), profile.name.clone());
+                        let language = connector.syntax().language;
+                        Files::new(queue.clone(), disk.clone(), id, name, language)
+                    }),
                     drafts: Drafts::new(this.journal.clone(), profile.id, connector.syntax()),
                     panes: Panes::new(this.journal.clone()),
                     restored: Ok(Default::default()),

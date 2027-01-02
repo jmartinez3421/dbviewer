@@ -75,6 +75,7 @@ Siete temas, claros y oscuros, que distinguen tablas, columnas, alias y funcione
 | **Todas las bases de datos** | Las del servidor en el mismo árbol, y cada pestaña en la que elijas |
 | **Filtro global** | Encuentra cualquier tabla de la conexión, aunque no hayas abierto su esquema |
 | **Importar y exportar** | CSV, JSON y SQL, también los archivos de `mysqldump`, `pg_dump --inserts` y `mongoexport` |
+| **Archivos SQL por conexión** | Carpetas y archivos `.sql` normales en tu Mac, que se ordenan arrastrando |
 | **Favoritos e historial** | Guarda las consultas que repites y recupera las que ejecutaste |
 | **Nada se pierde** | Las pestañas se guardan mientras escribes; una cerrada se recupera durante 7 días |
 | **Transacciones** | Modo manual por pestaña, con confirmar y deshacer |

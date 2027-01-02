@@ -41,7 +41,7 @@ pub(crate) fn keys() -> [KeyBinding; 1] {
 }
 
 /// Campo con un nombre ya escrito y seleccionado, listo para cambiarlo.
-fn name_input<V: 'static>(
+pub(crate) fn name_input<V: 'static>(
     name: &str,
     window: &mut Window,
     cx: &mut Context<V>,

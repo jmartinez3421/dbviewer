@@ -20,7 +20,9 @@ use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
 use dbv_sql as _;
-use dbv_storage::{secrets::SystemSecrets, spill::EncryptedSpills, workspace::Workspace};
+use dbv_storage::{
+    files::LocalDisk, secrets::SystemSecrets, spill::EncryptedSpills, workspace::Workspace,
+};
 use dbv_transport as _;
 use dbv_ui::{
     connection::{self, Connection},
@@ -31,7 +33,7 @@ use dbv_ui::{
     update::{self, CheckForUpdates, Updater},
     workbench,
 };
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 use gpui_kit::{
     App, AppContext as _, Menu, MenuItem, QuitMode, TaskExt as _, TitlebarOptions, WindowOptions,
 };
@@ -81,6 +83,15 @@ fn open_shell(runtime: &Handle, results: Arc<ResultStore>, cx: &mut App) {
         workspace,
         results,
     );
+    // En la carpeta personal y no en Documentos, para la que macOS pide permiso cada
+    // vez que cambia una aplicación sin firma.
+    let connections = match UserDirs::new() {
+        Some(user) => {
+            let home = user.home_dir().join("Ferroquery");
+            connections.with_files(Arc::new(LocalDisk::new(home)))
+        }
+        None => connections,
+    };
     let preferences = connections.clone();
     let save = move |id: &str| preferences.save_setting(themes::SETTING, id.to_owned());
     themes::init(theme.as_deref(), save, cx);

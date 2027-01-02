@@ -34,6 +34,7 @@ keyring-core = "1"
 lsp-types = "0.97"
 mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 mysql_async = { version = "0.37", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 percent-encoding = "2.3"
 postcard = { version = "1", features = ["use-std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

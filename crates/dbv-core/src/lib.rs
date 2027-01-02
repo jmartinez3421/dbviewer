@@ -9,6 +9,7 @@ pub mod edit;
 pub mod error;
 pub mod export;
 pub mod favorites;
+pub mod files;
 pub mod history;
 pub mod page;
 pub mod panes;
