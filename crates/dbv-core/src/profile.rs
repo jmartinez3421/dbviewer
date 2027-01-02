@@ -25,6 +25,38 @@ pub struct Profile {
     /// Se distingue de las demás y pide confirmación antes de lo más destructivo.
     #[serde(default)]
     pub production: bool,
+    /// El que eligió el usuario. Sin él se usa el de su motor.
+    #[serde(default)]
+    pub color: Option<Color>,
+}
+
+/// Color con el que se distingue una conexión. El tono exacto lo pone la interfaz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Color {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+    Gray,
+}
+
+impl Color {
+    pub const ALL: [Self; 9] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Teal,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+        Self::Gray,
+    ];
 }
 
 fn enabled() -> bool {
@@ -133,6 +165,7 @@ mod tests {
                 password: PasswordMode::Ask,
                 history: true,
                 production: false,
+                color: None,
             };
             assert!(profile.saved().is_empty());
             // Sin usuario no hay nada que comprobar en la base de datos.

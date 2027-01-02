@@ -15,7 +15,7 @@ use dbv_app::{
 use dbv_core::{
     connector::BoxFuture,
     files::Stamp,
-    profile::StorageError,
+    profile::{Color, StorageError},
     tabs::{SavedFile, SavedTab},
 };
 use gpui_kit::{
@@ -170,6 +170,7 @@ enum Panel {
 
 pub struct Workbench {
     name: SharedString,
+    color: Color,
     source: Source,
     explorer: Entity<ExplorerView>,
     /// `None` si la aplicación no puede usar el disco.
@@ -202,7 +203,13 @@ pub struct Workbench {
 impl EventEmitter<Left> for Workbench {}
 
 impl Workbench {
-    pub fn new(name: String, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        name: String,
+        color: Color,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let explorer = source.explorer();
         let importer = source.importer(None);
         let scripts = importer.as_ref().is_some_and(Importer::has_scripts);
@@ -268,6 +275,7 @@ impl Workbench {
         });
         let mut bench = Self {
             name: name.into(),
+            color,
             source,
             explorer,
             files,
@@ -1332,6 +1340,18 @@ impl Workbench {
                     })),
             )
             .child(style::divider(cx))
+            .child(
+                div()
+                    .id("connection-color")
+                    .role(Role::Image)
+                    .aria_label(format!("Color: {}", style::color_name(self.color)))
+                    .test_support()
+                    .flex_shrink_0()
+                    .ml_1()
+                    .size(px(10.))
+                    .rounded_full()
+                    .bg(style::paint(self.color, cx)),
+            )
             .child(
                 div()
                     .min_w_0()

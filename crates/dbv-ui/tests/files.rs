@@ -37,6 +37,7 @@ fn profile(id: &str, name: &str) -> Profile {
         password: PasswordMode::Ask,
         history: true,
         production: false,
+        color: None,
     }
 }
 
