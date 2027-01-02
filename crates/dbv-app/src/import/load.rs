@@ -17,7 +17,7 @@ use dbv_core::{
         Canceller, DbResult, Demand, ExecutionId, Request, Session, SessionState, StreamEvent,
         Transaction,
     },
-    edit::{ChangeSql, Documents, FieldKind, Insert, Table, literal},
+    edit::{Change, ChangeSql, Changer, Documents, FieldKind, Insert, NewValue, Table, literal},
     error::{DbError, ErrorKind},
 };
 use tokio::{
@@ -97,7 +97,10 @@ pub(crate) async fn import(
                             .documents(&open, &sheet, &path, kinds, documents)
                             .await
                     }
-                    (Destination::Table { .. }, _) => unreachable!("sin SQL no hay tablas"),
+                    (Destination::Table { table, places }, importer) => {
+                        let changer = importer.changer;
+                        runner.changes(&open, &sheet, &table, places, changer).await
+                    }
                 },
                 Work::Script(script) => runner.script(&script).await,
             }
@@ -146,15 +149,23 @@ struct Runner<'a> {
 impl Runner<'_> {
     /// Ejecuta una sentencia y descarta lo que devuelva.
     async fn execute(&mut self, text: &str) -> DbResult<()> {
+        self.count(text).await.map(|_| ())
+    }
+
+    /// Ejecuta una sentencia y dice cuántas filas cambia, si se sabe.
+    async fn count(&mut self, text: &str) -> DbResult<Option<u64>> {
         let execution = self.execution.fetch_add(1, Ordering::Relaxed) + 1;
         let request = Request {
             execution: ExecutionId(execution),
             text: text.to_owned(),
         };
         let mut stream = self.session.execute(request).await?;
+        let mut count = None;
         loop {
-            if let StreamEvent::Finished(_) = stream.next(Demand::default()).await? {
-                return Ok(());
+            match stream.next(Demand::default()).await? {
+                StreamEvent::Done { affected, .. } => count = affected,
+                StreamEvent::Finished(_) => return Ok(count),
+                _ => {}
             }
         }
     }
@@ -316,6 +327,80 @@ impl Runner<'_> {
                  {kept} documentos."
             ),
         })
+    }
+
+    /// Añade filas con una orden para cada una. Cada lote entra entero o nada, pero los
+    /// anteriores se quedan.
+    async fn changes(
+        &mut self,
+        open: &Open,
+        sheet: &Sheet,
+        table: &Arc<Table>,
+        places: Vec<Option<usize>>,
+        changer: &'static dyn Changer,
+    ) -> End {
+        // Cortar una orden dejaría sin saber qué se añadió: se espera a que termine.
+        self.committing.store(true, Ordering::Relaxed);
+        let layout = sheet.layout;
+        let table = table.clone();
+        let (mut batches, reading) = read_rows(open, sheet, move |fields| {
+            let chosen = places.iter().zip(fields);
+            let values = chosen.filter_map(|(place, field)| {
+                let place = (*place)?;
+                let value = field.value(&table.columns[place]);
+                // Lo que el archivo no trae no se escribe.
+                (value != NewValue::Default).then_some((place, value))
+            });
+            let values = values.collect();
+            let order = changer.statement(&table, &Change::Insert { values })?;
+            Ok((order.len(), order))
+        });
+        let mut added = 0;
+        let mut failure = None;
+        while let Some(Batch { rows, places }) = batches.recv().await {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let sent = match self.count(&rows.join("\n")).await {
+                // Suelta, una orden que no hace nada no es un error.
+                Ok(Some(0)) => {
+                    let message = "No se ha añadido: ya existía.";
+                    let state = self.session.state();
+                    Err(DbError::new(ErrorKind::Conflict, message, state))
+                }
+                sent => sent,
+            };
+            let Err(error) = sent else {
+                added += rows.len() as u64;
+                self.progress.send_modify(|progress| progress.done = added);
+                continue;
+            };
+            let before = |at: usize| {
+                let mut end = 0;
+                let ends = rows.iter().map(|row| {
+                    end += row.len() + 1;
+                    end
+                });
+                ends.take_while(|end| *end <= at).count()
+            };
+            let place = match error.position {
+                Some(at) => layout.place(places[before(at).min(places.len() - 1)]),
+                None => format!("{} a {}", layout.place(places[0]), places[places.len() - 1]),
+            };
+            failure = Some(format!("{place}: {error}"));
+            break;
+        }
+        drop(batches);
+        let problem = problem(reading).await;
+        let cancelled = self.cancel.is_cancelled();
+        match failure.or(problem.filter(|_| !cancelled)) {
+            None if cancelled => End::Cancelled { partial: added > 0 },
+            None => End::Done,
+            Some(failure) if added == 0 => End::Failed(format!("{failure} {NOTHING}")),
+            Some(failure) => End::Failed(format!(
+                "{failure} Las {added} filas anteriores ya se han importado y se quedan."
+            )),
+        }
     }
 
     /// Quita los documentos añadidos. Devuelve cuántos pueden quedar.

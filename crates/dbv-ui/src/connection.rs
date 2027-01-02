@@ -6,6 +6,7 @@ use dbv_core::connector::{Connector, Credentials, Secret, Target};
 use dbv_driver_mongodb::{MongoConnector, uri};
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
+use dbv_driver_redis::{RedisConnector, uri as redis};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
@@ -23,12 +24,18 @@ pub fn parse(address: &str, password: &str) -> Result<Connection, String> {
         password: Secret::new(password),
         tunnel: Secret::default(),
     };
-    if uri::is_uri(address) {
-        let (target, written) = uri::parse(address)?;
+    let whole: Option<(Arc<dyn Connector>, _)> = if uri::is_uri(address) {
+        Some((Arc::new(MongoConnector), uri::parse(address)?))
+    } else if redis::is_uri(address) {
+        Some((Arc::new(RedisConnector), redis::parse(address)?))
+    } else {
+        None
+    };
+    if let Some((connector, (target, written))) = whole {
         return match written {
             Some(_) => Err(EXPOSED.into()),
             None => Ok(Connection {
-                connector: Arc::new(MongoConnector),
+                connector,
                 target,
                 credentials,
             }),
@@ -90,6 +97,7 @@ mod tests {
         assert_eq!(port("postgresql://ana@localhost"), 5432);
         assert_eq!(port("mysql://ana@localhost/tienda"), 3306);
         assert_eq!(port("mongodb://localhost/tienda"), 27017);
+        assert_eq!(port("redis://localhost/2"), 6379);
     }
 
     #[test]
@@ -99,7 +107,7 @@ mod tests {
 
     #[test]
     fn the_password_is_not_accepted_in_the_address() {
-        for engine in ["mysql", "mongodb"] {
+        for engine in ["mysql", "mongodb", "redis"] {
             let address = format!("{engine}://ana:secreta@localhost");
             let error = parse(&address, "").err().unwrap();
             assert!(error.contains("DBV_PASSWORD"));

@@ -40,6 +40,7 @@ pub const CHECK_DELAY: Duration = Duration::from_millis(300);
 fn language(syntax: &Syntax) -> &'static str {
     match syntax.language {
         Language::MongoDb => "mongodb",
+        Language::Redis => "redis",
         Language::Sql if syntax.backticks => "mysql",
         Language::Sql => "sql",
     }

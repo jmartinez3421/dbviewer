@@ -149,7 +149,7 @@ pub fn problem(text: &str) -> Option<Problem> {
         };
         if !fits {
             let whole = first.range.start..last.range.end;
-            let usage = format!("Se escribe {} {}", command.name, command.arguments);
+            let usage = format!("Se escribe {} {}", command.name, command.usage());
             return doubt(whole, usage.trim_end().to_owned());
         }
     }

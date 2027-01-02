@@ -157,6 +157,11 @@ impl Importer {
         self.sql.is_some()
     }
 
+    /// Si algo falla, no queda nada de lo importado.
+    pub fn is_atomic(&self) -> bool {
+        self.sql.is_some() || self.documents().is_some()
+    }
+
     fn documents(&self) -> Option<&'static dyn Documents> {
         self.changer.documents()
     }
@@ -227,7 +232,8 @@ impl Importer {
     }
 
     /// Añade las filas: todas o ninguna. Con documentos no hay una transacción: si algo
-    /// falla, se quitan los que ya se hubieran añadido.
+    /// falla, se quitan los que ya se hubieran añadido. Si no es [`Self::is_atomic`], se
+    /// quedan.
     pub fn load(&self, rows: Rows) -> Import {
         self.start(load::Work::Rows(rows))
     }

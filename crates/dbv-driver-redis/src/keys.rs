@@ -19,8 +19,8 @@ use crate::{edit::shown_type, resp::Reply, session::RedisSession};
 const LIMIT: usize = 200_000;
 const TIME: Duration = Duration::from_secs(5);
 
-/// Cuánto sirve lo que se leyó, comparado con lo que se tardó.
-const FRESH: Duration = Duration::from_secs(3);
+/// Cuánto sirve lo que se leyó.
+const FRESH: Duration = Duration::from_secs(60);
 
 const PAGE: usize = 2_000;
 
@@ -40,7 +40,6 @@ pub(crate) struct Tree {
     keys: Vec<Vec<u8>>,
     complete: bool,
     read: Instant,
-    took: Duration,
 }
 
 /// La clave que forman los nombres de una ruta.
@@ -110,7 +109,6 @@ async fn scan(session: &mut RedisSession, prefix: &str) -> DbResult<Tree> {
         keys,
         complete,
         read: Instant::now(),
-        took: start.elapsed(),
     })
 }
 
@@ -122,7 +120,9 @@ enum Entry {
 }
 
 fn entries(keys: &[Vec<u8>], prefix: &str) -> Vec<Entry> {
-    let inside = keys.iter().filter(|key| key.starts_with(prefix.as_bytes()));
+    let start = keys.partition_point(|key| key.as_slice() < prefix.as_bytes());
+    let inside = keys[start..].iter();
+    let inside = inside.take_while(|key| key.starts_with(prefix.as_bytes()));
     let mut found: Vec<Entry> = Vec::new();
     // La carpeta que se está viendo, con su primera clave y cuántas lleva.
     let mut open: Option<(&str, &str, usize)> = None;
@@ -164,9 +164,8 @@ pub(crate) async fn list(
     let start = cursor.and_then(|cursor| cursor.0.parse::<usize>().ok());
     // Abrir una carpeta detrás de otra no lo lee todo cada vez. Actualizar, sí.
     let usable = session.tree.as_ref().is_some_and(|tree| {
-        let fresh = tree.read.elapsed() < FRESH.max(tree.took * 20);
-        let inside = prefix.starts_with(&tree.prefix) && (tree.complete || tree.prefix == prefix);
-        inside && (start.is_some() || fresh && prefix != tree.prefix)
+        let fresh = tree.read.elapsed() < FRESH && prefix != tree.prefix;
+        prefix.starts_with(&tree.prefix) && (start.is_some() || fresh)
     });
     let tree = match session.tree.take().filter(|_| usable) {
         Some(tree) => tree,

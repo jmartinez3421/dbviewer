@@ -137,7 +137,7 @@ pub fn danger(text: &str) -> Option<Danger> {
 fn signature(command: &Command) -> Function {
     Function {
         name: command.name,
-        arguments: Some(command.arguments),
+        arguments: Some(command.usage()),
     }
 }
 

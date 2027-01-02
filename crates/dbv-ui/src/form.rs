@@ -8,6 +8,7 @@ use dbv_core::{
     profile::{Color, PasswordMode, Profile, SecretKind},
 };
 use dbv_driver_mongodb::uri;
+use dbv_driver_redis::uri as redis;
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
@@ -28,6 +29,7 @@ use gpui_kit::{
 use crate::{icons, style};
 
 const MONGODB: &str = "mongodb";
+const REDIS: &str = "redis";
 
 struct Engine {
     id: &'static str,
@@ -35,7 +37,7 @@ struct Engine {
     port: u16,
 }
 
-const ENGINES: [Engine; 3] = [
+const ENGINES: [Engine; 4] = [
     Engine {
         id: "postgres",
         label: "PostgreSQL o Supabase",
@@ -50,6 +52,11 @@ const ENGINES: [Engine; 3] = [
         id: MONGODB,
         label: "MongoDB",
         port: uri::PORT,
+    },
+    Engine {
+        id: REDIS,
+        label: "Redis",
+        port: redis::PORT,
     },
 ];
 
@@ -239,6 +246,10 @@ impl ConnectionForm {
         ENGINES[self.engine].id == MONGODB
     }
 
+    fn is_redis(&self) -> bool {
+        ENGINES[self.engine].id == REDIS
+    }
+
     /// Cada servidor lleva su puerto, o lo dice el DNS.
     fn has_port(&self, cx: &Context<Self>) -> bool {
         !self.is_mongo() || !(self.srv || self.text(&self.host, cx).contains(','))
@@ -247,12 +258,15 @@ impl ConnectionForm {
     /// Si en el servidor hay una cadena de conexión, la reparte por los campos.
     fn read_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let text = self.text(&self.host, cx);
-        if !uri::is_uri(&text) {
+        let (engine, (target, password)) = if uri::is_uri(&text) {
+            (MONGODB, uri::parse(&text)?)
+        } else if redis::is_uri(&text) {
+            (REDIS, redis::parse(&text)?)
+        } else {
             return Ok(());
-        }
-        let (target, password) = uri::parse(&text)?;
+        };
         let option = |name: &str| target.options.get(name).cloned().unwrap_or_default();
-        self.engine = position(&ENGINES, |engine| engine.id == MONGODB);
+        self.engine = position(&ENGINES, |known| known.id == engine);
         self.tls = position(&TLS, |(id, _)| *id == option("tls"));
         self.srv = option("srv") == "true";
         let mut fill = |input: &Entity<InputState>, text: String| {
@@ -299,10 +313,16 @@ impl ConnectionForm {
     fn read(&self, cx: &Context<Self>) -> Result<(Profile, Passwords), String> {
         let host = self.required(&self.host, "Escribe la dirección del servidor.", cx)?;
         // En un MongoDB de pruebas es habitual que no haya usuarios.
-        let user = match self.is_mongo() {
+        let mut user = match self.is_mongo() || self.is_redis() {
             true => self.text(&self.user, cx),
             false => self.required(&self.user, "Escribe el usuario.", cx)?,
         };
+        let secured = !self.password.read(cx).value().is_empty()
+            || self.remember && self.keeps(SecretKind::Database, cx);
+        if self.is_redis() && user.is_empty() && secured {
+            // Muchos servidores de Redis solo tienen una contraseña, que es la de este.
+            user = redis::USER.into();
+        }
         let port = match self.has_port(cx) {
             true => self.port(&self.port, cx)?,
             false => ENGINES[self.engine].port,
@@ -319,6 +339,10 @@ impl ConnectionForm {
         if profile.name.is_empty() {
             profile.name = match database.as_str() {
                 "" => host.clone(),
+                number if self.is_redis() => match redis::number(number) {
+                    Some(0) | None => host.clone(),
+                    Some(number) => format!("db{number} en {host}"),
+                },
                 database => format!("{database} en {host}"),
             };
         }
@@ -340,7 +364,8 @@ impl ConnectionForm {
                 false => options.insert(name.into(), value),
             };
         }
-        let all = self.all_databases && self.is_postgres();
+        // En Redis las bases de datos no tienen nombre: viéndolas se sabe cuáles se usan.
+        let all = self.all_databases && self.is_postgres() || self.is_redis();
         match all {
             true => options.insert(Target::ALL_DATABASES.into(), "true".into()),
             false => options.remove(Target::ALL_DATABASES),
@@ -729,9 +754,10 @@ impl Render for ConnectionForm {
         let theme = cx.theme();
         let (border, danger, warning) = (theme.border, theme.danger, theme.warning);
         let (panel, muted) = (theme.title_bar, theme.muted_foreground);
-        let user = match self.is_mongo() {
-            true => "Usuario (opcional)",
-            false => "Usuario",
+        let (user, database) = match ENGINES[self.engine].id {
+            MONGODB => ("Usuario (opcional)", "Base de datos"),
+            REDIS => ("Usuario (opcional)", "Número de base de datos (vacío: 0)"),
+            _ => ("Usuario", "Base de datos"),
         };
         let working = self.working.is_some();
         let title = if self.is_new {
@@ -788,6 +814,11 @@ impl Render for ConnectionForm {
                                     mongodb+srv:// y se rellena lo demás.";
                         form.child(div().text_sm().text_color(muted).child(hint))
                     })
+                    .when(self.is_redis(), |form| {
+                        let hint = "También puedes pegar aquí una cadena redis:// o rediss:// y \
+                                    se rellena lo demás.";
+                        form.child(div().text_sm().text_color(muted).child(hint))
+                    })
                     .when(self.uses_transaction_pooler(cx), |form| {
                         form.child(div().text_sm().text_color(warning).child(
                             "El puerto 6543 de Supabase no conserva la sesión entre consultas. \
@@ -796,7 +827,7 @@ impl Render for ConnectionForm {
                     })
                     .child(row().child(field("user", user, &self.user)).child(field(
                         "database",
-                        "Base de datos",
+                        database,
                         &self.database,
                     )))
                     .when(self.is_postgres(), |form| {

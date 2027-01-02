@@ -11,7 +11,8 @@ use std::{
 use dbv_app::explorer::{Content, Explorer, Row};
 use dbv_core::capabilities::Syntax;
 use dbv_core::connector::{
-    BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, Stage, Target, TestReport,
+    BoxFuture, Connector, Credentials, DbResult, ObjectKind, ProgramKind, Session, Stage, Target,
+    TestReport,
 };
 use dbv_driver_mock::{MockConnector, Profile};
 use tokio::{runtime::Handle, time::timeout};
@@ -113,6 +114,7 @@ fn draw(rows: &[Row]) -> Vec<String> {
             Content::Program(program) => format!("{} {}", program.name, program.detail),
             Content::Loading => "…".into(),
             Content::Empty => "(vacío)".into(),
+            Content::Note(text) => format!("# {text}"),
             Content::Failed(message) => format!("! {message}"),
         };
         format!("{}{text}", "  ".repeat(row.depth))

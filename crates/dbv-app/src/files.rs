@@ -117,6 +117,7 @@ impl Files {
         match self.language {
             Language::Sql => &[".sql"],
             Language::MongoDb => &[".js", ".mongodb"],
+            Language::Redis => &[".redis"],
         }
     }
 

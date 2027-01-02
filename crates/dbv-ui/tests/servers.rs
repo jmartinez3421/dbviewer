@@ -1,7 +1,8 @@
 //! Exportar, importar y filtrar el árbol contra servidores reales.
 //!
 //! Necesitan los mismos que las pruebas de los conectores: PostgreSQL en `localhost:5432` y
-//! MySQL en `127.0.0.1:3306`, y los dos MongoDB de `127.0.0.1`, en los puertos 27017 y 27018.
+//! MySQL en `127.0.0.1:3306`, los dos MongoDB de `127.0.0.1`, en los puertos 27017 y 27018, y
+//! Redis en `127.0.0.1:6379`.
 //! Se ejecutan con `cargo test -p dbv-ui --test servers -- --ignored`.
 
 use std::{
@@ -28,6 +29,7 @@ use dbv_core::{
 use dbv_driver_mongodb::MongoConnector;
 use dbv_driver_mysql::MySqlConnector;
 use dbv_driver_postgres::PostgresConnector;
+use dbv_driver_redis::RedisConnector;
 use dbv_storage::{export::ExportFile, spill::EncryptedSpills};
 use tokio::{runtime::Handle, time::timeout};
 
@@ -348,6 +350,185 @@ async fn mongodb_documents_are_edited() {
         let count = s.json("db.datos.find({ n: 50 })").await;
         assert_eq!(count.contains("50"), index == 1, "{count}");
     }
+}
+
+fn redis(database: &str) -> Server {
+    let target = target("127.0.0.1", 6379, "", database, "disable");
+    server(Arc::new(RedisConnector), target, "")
+}
+
+const KEYS: &[&str] = &[
+    r#"SET "con espacio" "a, \"b\"\nc""#,
+    "SET vacia ''",
+    "HSET usuario:1 nombre Ana edad 30",
+    "RPUSH cola 3 1 2",
+    "SADD etiquetas roja",
+    "ZADD puntos 1.5 ana 20 luis",
+    "XADD eventos 1-1 tipo alta quien ana",
+    "XADD eventos 1-2 tipo baja",
+    r#"JSON.SET ficha $ '{"a":[1,"x"],"b":null}'"#,
+];
+
+impl Server {
+    /// Las claves, en orden: el servidor no las da en ninguno.
+    async fn keys(&self) -> Vec<String> {
+        let found = self.json("KEYS *").await;
+        let mut lines: Vec<_> = found
+            .lines()
+            .map(|line| line.trim_end_matches(',').to_owned())
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita Redis"]
+async fn redis_keys_survive_every_format() {
+    let s = redis("13");
+    s.run("FLUSHDB").await;
+    for order in KEYS {
+        s.run(order).await;
+    }
+    let before = s.keys().await;
+    for format in [Format::Json, Format::Csv] {
+        let file = s.export("KEYS *", format.clone()).await;
+        s.run("FLUSHDB").await;
+        assert_eq!(s.import(&file, &[]).await, End::Done, "{format:?}");
+        assert_eq!(s.keys().await, before, "{format:?}");
+        // Lo que ya existe no se cambia.
+        let End::Failed(problem) = s.import(&file, &[]).await else {
+            panic!("las claves ya existían");
+        };
+        assert!(problem.contains("No se ha importado nada"), "{problem}");
+        assert_eq!(s.keys().await, before);
+    }
+    // Lo que hay dentro de una clave también.
+    for (query, key) in [
+        ("HGETALL usuario:1", "usuario:1"),
+        ("LRANGE cola 0 -1", "cola"),
+        ("SMEMBERS etiquetas", "etiquetas"),
+        ("ZRANGE puntos 0 -1 WITHSCORES", "puntos"),
+        ("XRANGE eventos - +", "eventos"),
+    ] {
+        let before = s.json(query).await;
+        let file = s.export(query, Format::Json).await;
+        // Hace falta que siga existiendo, para saber de qué tipo es.
+        let (rest, last) = match key {
+            "usuario:1" => ("HDEL usuario:1 nombre edad", "HSET usuario:1 x 1"),
+            "cola" => ("DEL cola", "RPUSH cola x"),
+            "etiquetas" => ("DEL etiquetas", "SADD etiquetas x"),
+            "puntos" => ("DEL puntos", "ZADD puntos 1 x"),
+            _ => ("DEL eventos", "XADD eventos 0-1 x 1"),
+        };
+        s.run(rest).await;
+        s.run(last).await;
+        assert_eq!(s.import(&file, &[key]).await, End::Done, "{query}");
+        let after = s.json(query).await;
+        let rows = |text: &str| text.lines().count();
+        assert_eq!(rows(&after), rows(&before) + 1, "{after}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita Redis"]
+async fn redis_rows_are_edited() {
+    let text = |text: &str| NewValue::Text(text.into());
+    let s = redis("14");
+    s.run("FLUSHDB").await;
+    for order in KEYS {
+        s.run(order).await;
+    }
+    let original = |editable: &Editable, row: u64| {
+        let set = s.tab.snapshot().results[0].clone();
+        let window = set.view(row..row + 1);
+        editable.original(|column| match window.get(row, column)? {
+            Cell::Loaded(value) => Some(value.into()),
+            Cell::Pending => None,
+        })
+    };
+    // Los borrados no mueven lo que se cambia ni lo que se añade.
+    let done = edit(&s, "LRANGE cola 0 -1", None, |editable, changes| {
+        let new = changes.insert();
+        changes.set(new, 1, text("nueva"), None);
+        let rows = [0, 1].map(|row| (RowId::Read(row), original(editable, row)));
+        changes.delete(rows.into());
+        changes.set(RowId::Read(2), 1, text("dos"), original(editable, 2));
+    })
+    .await;
+    let applied = |phase: &Phase, count| matches!(phase, Phase::Finished(Outcome::Applied { changes, .. }) if *changes == count);
+    assert!(applied(&done.phase, 4), "{:?}", done.phase);
+    let found = s.content("LRANGE cola 0 -1").await;
+    assert_eq!(
+        found.lines().skip(1).collect::<Vec<_>>(),
+        ["0,dos", "1,nueva"]
+    );
+
+    let done = edit(&s, "KEYS usuario:1", None, |editable, changes| {
+        changes.set(RowId::Read(0), 0, text("usuario:2"), original(editable, 0));
+        changes.set(RowId::Read(0), 2, text("500"), original(editable, 0));
+        let new = changes.insert();
+        changes.set(new, 0, text("otra"), None);
+        changes.set(new, 4, text("1"), None);
+    })
+    .await;
+    assert!(applied(&done.phase, 2), "{:?}", done.phase);
+    let found = s.content("KEYS usuario:*").await;
+    assert!(found.contains("usuario:2,hash,500,2,"), "{found}");
+
+    let other = redis("14");
+    let meanwhile = Some((&other, "HSET usuario:2 edad 31"));
+    let done = edit(&s, "HGETALL usuario:2", meanwhile, |editable, changes| {
+        changes.set(RowId::Read(1), 1, text("50"), original(editable, 1));
+    })
+    .await;
+    let conflict = Outcome::Conflict { statement: 0 };
+    assert_eq!(done.phase, Phase::Finished(conflict));
+    assert!(s.content("HGETALL usuario:2").await.contains("edad,31"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita Redis"]
+async fn redis_keys_are_found_and_suggested() {
+    let s = redis("15");
+    s.run("FLUSHDB").await;
+    for order in KEYS {
+        s.run(order).await;
+    }
+    s.run("SET sesion:1:a x").await;
+    s.run("SET sesion:1:b x").await;
+    s.run("SET sesion:2:b x").await;
+    let connector: Arc<dyn Connector> = Arc::new(RedisConnector);
+    let mut place = target("127.0.0.1", 6379, "", "15", "disable");
+    let option = (Target::ALL_DATABASES.to_owned(), "true".to_owned());
+    place.options.extend([option]);
+    let found = filtered_by(connector.clone(), place.clone(), "", "b").await;
+    assert!(found.contains(&"db15.sesion:.1:.b".to_owned()), "{found:?}");
+
+    let explorer = Explorer::open(&Handle::current(), connector, place, Credentials::default());
+    let completer = explorer.completer();
+    let suggest = async |text: &str| {
+        let found = completer.suggest(text.into(), text.len()).await.items;
+        found
+            .into_iter()
+            .map(|found| found.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(suggest("hgeta").await, ["hgetall"]);
+    assert_eq!(suggest("HGETALL us").await, ["usuario:1"]);
+    assert_eq!(suggest("GET ses").await, ["sesion:"]);
+    assert_eq!(suggest("GET sesion:1:").await, ["sesion:1:a", "sesion:1:b"]);
+    assert_eq!(suggest("KEYS ses").await, ["sesion:*"]);
+    assert_eq!(suggest("HGET usuario:1 no").await, ["nombre"]);
+    assert_eq!(suggest("GET con").await, ["\"con espacio\""]);
+    assert!(suggest("SET a 1 K").await.contains(&"KEEPTTL".to_owned()));
+    let text = "HGETALL usuario:1";
+    let about = completer.describe(text.into(), 10).await.unwrap();
+    assert_eq!(
+        (about.title.as_str(), about.columns.len()),
+        ("usuario:1", 2)
+    );
+    assert_eq!(completer.check("GET no-existe".into(), None).await, []);
 }
 
 #[tokio::test(flavor = "multi_thread")]

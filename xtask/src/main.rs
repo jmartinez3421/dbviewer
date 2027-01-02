@@ -13,7 +13,8 @@ use std::{collections::BTreeSet, process::ExitCode};
 const ALLOWED: &[(&str, &[&str])] = &[
     ("dbv-core", &[]),
     ("dbv-mql", &[]),
-    ("dbv-sql", &["dbv-core", "dbv-mql"]),
+    ("dbv-rql", &[]),
+    ("dbv-sql", &["dbv-core", "dbv-mql", "dbv-rql"]),
     ("dbv-transport", &["dbv-core"]),
     ("dbv-driver-postgres", &["dbv-core", "dbv-transport"]),
     ("dbv-driver-mysql", &["dbv-core", "dbv-transport"]),
@@ -21,10 +22,14 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "dbv-driver-mongodb",
         &["dbv-core", "dbv-mql", "dbv-transport"],
     ),
+    (
+        "dbv-driver-redis",
+        &["dbv-core", "dbv-rql", "dbv-transport"],
+    ),
     ("dbv-driver-mock", &["dbv-core"]),
     ("dbv-storage", &["dbv-core"]),
     ("dbv-update", &[]),
-    ("dbv-app", &["dbv-core", "dbv-mql", "dbv-sql"]),
+    ("dbv-app", &["dbv-core", "dbv-mql", "dbv-rql", "dbv-sql"]),
     (
         "dbv-ui",
         &[
@@ -34,6 +39,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "dbv-driver-mongodb",
             "dbv-driver-mysql",
             "dbv-driver-postgres",
+            "dbv-driver-redis",
             "dbv-sql",
             "dbv-storage",
             "dbv-transport",

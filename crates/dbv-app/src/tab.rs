@@ -16,7 +16,7 @@ use std::{
 };
 
 use dbv_core::{
-    capabilities::{Syntax, Transactions},
+    capabilities::{Language, Syntax, Transactions},
     connector::{
         BoxFuture, CancelOutcome, Canceller, Connector, Credentials, DbResult, Demand, ExecutionId,
         Request, Session, SessionState, StreamEvent, Target, Transaction,
@@ -365,7 +365,7 @@ impl Tab {
             snapshot.statement = 0;
             snapshot.kept = 0;
         });
-        let source = statements.join(";\n");
+        let source = statements.join(separator(self.syntax()));
         let job = Job {
             run: current.clone(),
             work: Work::Script(Script {
@@ -1142,4 +1142,11 @@ fn failure(error: DbError) -> Outcome {
 fn unexpected(message: &str) -> Outcome {
     let error = DbError::new(ErrorKind::Internal, message, SessionState::Ready);
     Outcome::Failed(error)
+}
+/// Lo que va entre dos sentencias.
+pub fn separator(syntax: &Syntax) -> &'static str {
+    match syntax.language {
+        Language::Redis => "\n",
+        _ => ";\n",
+    }
 }

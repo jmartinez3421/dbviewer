@@ -1997,6 +1997,7 @@ dependencies = [
  "dbv-driver-mongodb",
  "dbv-driver-mysql",
  "dbv-driver-postgres",
+ "dbv-driver-redis",
  "dbv-sql",
  "dbv-storage",
  "dbv-transport",

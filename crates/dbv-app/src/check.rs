@@ -82,6 +82,10 @@ impl Completer {
             }
             yield_now().await;
         }
+        // En Redis, una clave que no existe es lo normal: se crea al usarla.
+        if self.syntax.language == Language::Redis {
+            return found;
+        }
         // Lo que crea el propio script quizá aún no exista.
         let created: HashSet<String> = statements
             .iter()
@@ -253,6 +257,7 @@ impl Completer {
                 let what = match self.syntax.language {
                     Language::Sql => "la tabla",
                     Language::MongoDb => "la colección",
+                    Language::Redis => "la clave",
                 };
                 let what = format!("No se encuentra {what} «{}» en «{place}».", name.text);
                 let problem = Problem::new(name.range.clone(), Severity::Warning, what);

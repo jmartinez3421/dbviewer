@@ -17,8 +17,8 @@ use dbv_app::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Session, SessionState, Stage, Target,
-        TestReport,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Session, SessionState, Stage,
+        Target, TestReport,
     },
     edit::ChangeSql,
     error::ErrorKind,

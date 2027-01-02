@@ -300,7 +300,7 @@ impl RedisSession {
             Reply::Error(message) => {
                 if name == "EXEC" && message.starts_with("EXECABORT") {
                     self.state = SessionState::Ready;
-                } else if queued {
+                } else if queued && !matches!(name, "MULTI" | "WATCH") {
                     // El servidor ya no hará ninguna.
                     self.state = SessionState::FailedTransaction;
                 }

@@ -54,6 +54,15 @@ impl Command {
         self.name.split(' ').count()
     }
 
+    /// El principio de sus argumentos, que en alguna orden ocupan varias pantallas.
+    pub fn usage(&self) -> &'static str {
+        const LONGEST: usize = 200;
+        let Some(start) = self.arguments.get(..LONGEST) else {
+            return self.arguments;
+        };
+        &self.arguments[..start.rfind(' ').unwrap_or(LONGEST)]
+    }
+
     /// Lo que va en cada sitio, mientras siempre sea lo mismo.
     pub(crate) fn places(&self) -> impl Iterator<Item = &'static str> {
         let fixed = self.arguments.split(" [").next().unwrap_or_default();

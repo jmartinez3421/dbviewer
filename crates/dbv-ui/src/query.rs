@@ -1029,6 +1029,10 @@ fn warn_production(script: &Script, syntax: &Syntax) -> Option<String> {
                 "con el filtro vacío borra todos los documentos"
             }
             (Danger::Drops, Language::MongoDb) => "lo que se borra así no se puede recuperar",
+            (Danger::DeletesAll, Language::Redis) => "borra todas las claves",
+            (Danger::UpdatesAll | Danger::Drops, Language::Redis) => {
+                "detiene el servidor o cambia de quién copia los datos"
+            }
             (Danger::Truncates, _) => "un TRUNCATE vacía la tabla",
             (Danger::Replaces, _) => "sustituye la colección de destino si ya existe",
         };
@@ -1051,6 +1055,7 @@ pub fn starter(syntax: &Syntax) -> &'static str {
     match syntax.language {
         Language::Sql => "select 1",
         Language::MongoDb => "show collections",
+        Language::Redis => "KEYS *",
     }
 }
 

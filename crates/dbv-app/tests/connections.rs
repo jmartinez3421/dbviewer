@@ -10,8 +10,8 @@ use dbv_app::{
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
-        TestReport, Tunnel, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Secret, Session, SessionState,
+        Stage, Target, TestReport, Tunnel, TunnelAuth,
     },
     error::{DbError, ErrorKind},
     favorites::{Favorite, Naming},

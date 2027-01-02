@@ -9,8 +9,8 @@ use dbv_app::connections::Connections;
 use dbv_core::{
     capabilities::Syntax,
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, ProgramKind, Session, SessionState, Stage,
-        Target, TestReport, TunnelAuth,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, ProgramKind, Session,
+        SessionState, Stage, Target, TestReport, TunnelAuth,
     },
     edit::ChangeSql,
     error::{DbError, ErrorKind},

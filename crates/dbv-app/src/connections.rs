@@ -7,8 +7,8 @@ use std::{future::pending, panic::resume_unwind, sync::Arc, time::Duration};
 
 use dbv_core::{
     connector::{
-        BoxFuture, Connector, Credentials, DbResult, Secret, Session, SessionState, Stage, Target,
-        TestReport,
+        BoxFuture, Connector, Credentials, DbResult, ObjectKind, Secret, Session, SessionState,
+        Stage, Target, TestReport,
     },
     error::{DbError, ErrorKind},
     files::Disk,
