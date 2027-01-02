@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use dbv_app::connections::{Connections, Passwords};
 use dbv_core::{
     connector::{Secret, Stage, Target, TestReport, Tunnel, TunnelAuth},
-    profile::{PasswordMode, Profile, SecretKind},
+    profile::{Color, PasswordMode, Profile, SecretKind},
 };
 use dbv_driver_mongodb::uri;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    App, AppContext as _, Axis, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window,
-    base::TestSupportExt as _,
+    base::{self, TestSupportExt as _},
     component::{
         ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
@@ -25,7 +25,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::style;
+use crate::{icons, style};
 
 const MONGODB: &str = "mongodb";
 
@@ -111,6 +111,8 @@ pub struct ConnectionForm {
     remember: bool,
     history: bool,
     production: bool,
+    /// Sin elegir ninguno, el del motor.
+    color: Option<Color>,
     messages: Vec<Message>,
     /// Prueba o guardado en curso. Al descartarla se ignora su resultado.
     working: Option<Task<()>>,
@@ -140,6 +142,7 @@ impl ConnectionForm {
             password: PasswordMode::Saved,
             history: true,
             production: false,
+            color: None,
         });
         let target = &profile.target;
         let option = |name: &str| target.options.get(name).cloned().unwrap_or_default();
@@ -185,6 +188,7 @@ impl ConnectionForm {
             remember: profile.password == PasswordMode::Saved,
             history: profile.history,
             production: profile.production,
+            color: profile.color,
             messages: Vec::new(),
             working: None,
             _host: pasted,
@@ -353,6 +357,7 @@ impl ConnectionForm {
 
         profile.history = self.history;
         profile.production = self.production;
+        profile.color = self.color;
 
         let typed = |input: &Entity<InputState>, kind| {
             // Se toma tal cual: los espacios cuentan.
@@ -455,6 +460,116 @@ impl ConnectionForm {
     /// transacciones ni cancelación fiables.
     fn uses_transaction_pooler(&self, cx: &Context<Self>) -> bool {
         self.is_postgres() && self.text(&self.port, cx) == "6543"
+    }
+
+    fn color(&self) -> Color {
+        style::connection_color(ENGINES[self.engine].id, self.color)
+    }
+
+    /// Botones unidos, con el elegido sombreado.
+    fn render_engines(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (border, radius, ring) = (theme.border, theme.radius, theme.ring);
+        let (text, muted) = (theme.foreground, theme.muted_foreground);
+        let (shade, hover) = (theme.secondary_active, theme.list_hover);
+        let last = ENGINES.len() - 1;
+        let buttons = ENGINES.iter().enumerate().map(|(index, engine)| {
+            let chosen = index == self.engine;
+            let color = match chosen {
+                true => self.color(),
+                false => style::connection_color(engine.id, None),
+            };
+            let form = cx.weak_entity();
+            let icon = icons::engine(engine.id).size(px(18.));
+            base::Radio::new(engine.id)
+                .accessibility_label(engine.label)
+                .set_position(index + 1, ENGINES.len())
+                .checked(chosen)
+                .on_change(move |_, _, window, cx| {
+                    let _ = form.update(cx, |form, cx| form.choose_engine(index, window, cx));
+                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(34.))
+                .px_3()
+                .border_1()
+                .border_color(border)
+                // Entre dos botones hay una sola raya, y el elegido tiene las suyas enteras:
+                // así se ve completo su borde cuando tiene el foco.
+                .when(index > self.engine, |button| button.border_l_0())
+                .when(index > 0 && index <= self.engine, |button| {
+                    button.ml(px(-1.))
+                })
+                .when(index == 0, |button| button.rounded_l(radius))
+                .when(index == last, |button| button.rounded_r(radius))
+                .text_sm()
+                .text_color(if chosen { text } else { muted })
+                .map(|button| match chosen {
+                    true => button.bg(shade).font_weight(FontWeight::MEDIUM),
+                    false => button.cursor_pointer().hover(|button| button.bg(hover)),
+                })
+                .focus_visible(|button| button.border_color(ring))
+                .child(icon.text_color(style::paint(color, cx)))
+                .child(engine.label)
+        });
+        base::RadioGroup::new("engine")
+            .axis(Axis::Horizontal)
+            .flex()
+            .children(buttons)
+    }
+
+    fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (muted, ring) = (cx.theme().muted_foreground, cx.theme().ring);
+        let current = self.color();
+        let colors = Color::ALL.into_iter().enumerate().map(|(index, color)| {
+            let form = cx.weak_entity();
+            let paint = style::paint(color, cx);
+            base::Radio::new(("color", index))
+                .accessibility_label(style::color_name(color))
+                .set_position(index + 1, Color::ALL.len())
+                .checked(color == current)
+                .on_change(move |_, _, _, cx| {
+                    let _ = form.update(cx, |form, cx| {
+                        form.color = Some(color);
+                        cx.notify();
+                    });
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded_full()
+                .border_2()
+                .border_color(paint.opacity(if color == current { 1. } else { 0. }))
+                .cursor_pointer()
+                .focus_visible(|swatch| swatch.border_color(ring))
+                .child(div().size(px(14.)).rounded_full().bg(paint))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_sm().child("Color"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        base::RadioGroup::new("color")
+                            .axis(Axis::Horizontal)
+                            .flex()
+                            .gap_1()
+                            .children(colors),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(style::color_name(current)),
+                    ),
+            )
     }
 
     /// Lo que solo tiene MongoDB.
@@ -646,18 +761,11 @@ impl Render for ConnectionForm {
                     .mx_auto()
                     .child(style::heading(title))
                     .child(
-                        RadioGroup::horizontal("engine")
-                            .children(
-                                ENGINES
-                                    .iter()
-                                    .map(|engine| Radio::new(engine.id).label(engine.label)),
-                            )
-                            .selected_index(Some(self.engine))
-                            .on_change(cx.listener(|form, index, window, cx| {
-                                form.choose_engine(*index, window, cx);
-                            })),
+                        // Solo ocupa lo que necesita.
+                        div().flex().child(self.render_engines(cx)),
                     )
                     .child(row().child(field("name", "Nombre (opcional)", &self.name)))
+                    .child(self.render_colors(cx))
                     .child(
                         Checkbox::new("production")
                             .label("Es de producción: avisar antes de borrar o cambiar todo")

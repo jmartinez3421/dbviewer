@@ -16,6 +16,10 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 - macOS puede pedir la contraseña del Mac la primera vez que una versión nueva lee cada contraseña guardada en el llavero. Con «Permitir siempre» no vuelve a pedirla hasta la siguiente versión.
 - También puede pedir permiso para acceder a la red local si el servidor está en ella.
 
+## Distinguir las conexiones
+
+Cada conexión lleva el logotipo de su tecnología en el color que elijas al crearla o editarla. Una vez abierta, ese color está en el punto que hay a la izquierda de su nombre. Mientras no elijas ninguno se usa el de la tecnología: azul en PostgreSQL, naranja en MySQL y verde en MongoDB.
+
 ## Ver todas las bases de datos
 
 - En MySQL y MongoDB, el árbol siempre enseña todas las bases de datos a las que llega el usuario.

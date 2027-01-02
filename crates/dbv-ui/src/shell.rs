@@ -206,7 +206,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match opened {
-            Ok(Opened::Ready(source)) => self.show_workbench(profile.name, *source, window, cx),
+            Ok(Opened::Ready(source)) => self.show_workbench(profile, *source, window, cx),
             Ok(Opened::NeedsPassword(reason)) => self.ask_password(profile, reason, window, cx),
             Err(error) => self.notice = Some(error.0),
         }
@@ -215,12 +215,13 @@ impl Shell {
 
     fn show_workbench(
         &mut self,
-        name: String,
+        profile: Profile,
         source: Source,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let workbench = cx.new(|cx| Workbench::new(name, source, window, cx));
+        let color = style::connection_color(&profile.engine, profile.color);
+        let workbench = cx.new(|cx| Workbench::new(profile.name, color, source, window, cx));
         let events = cx.subscribe_in(
             &workbench,
             window,
@@ -332,6 +333,7 @@ impl Shell {
                             Some(tunnel) => format!("{address} por {}", tunnel.host),
                             None => address,
                         };
+                        let color = style::connection_color(&profile.engine, profile.color);
                         let mark = profile.production;
                         let mark = mark.then(|| production(("production", index), cx));
                         let name = SharedString::from(profile.name.clone());
@@ -351,7 +353,7 @@ impl Shell {
                             .rounded(radius)
                             .bg(panel)
                             .hover(|row| row.border_color(accent))
-                            .child(style::engine(&profile.engine, cx))
+                            .child(style::engine(&profile.engine, color, cx))
                             .child(
                                 div()
                                     .flex_1()

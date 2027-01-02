@@ -729,6 +729,7 @@ mod tests {
             password: PasswordMode::Saved,
             history: true,
             production: false,
+            color: None,
         }
     }
 
@@ -749,6 +750,14 @@ mod tests {
         let path = directory.path().join("nueva/datos.sqlite");
         open(&path).save(&profile("1", "uno")).unwrap();
         (directory, path)
+    }
+
+    #[test]
+    fn profiles_saved_before_there_were_colors_are_read() {
+        let mut old = serde_json::to_value(profile("1", "uno")).unwrap();
+        old.as_object_mut().unwrap().remove("color").unwrap();
+        let old: Profile = serde_json::from_value(old).unwrap();
+        assert_eq!(old, profile("1", "uno"));
     }
 
     #[test]

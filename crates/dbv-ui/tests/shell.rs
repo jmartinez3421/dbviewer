@@ -16,7 +16,7 @@ use dbv_core::{
     error::{DbError, ErrorKind},
     favorites::{Favorite, FavoriteStore as _},
     panes::PaneStore as _,
-    profile::{ProfileStore as _, SecretKind, SecretStore as _},
+    profile::{Color, ProfileStore as _, SecretKind, SecretStore as _},
     results::Limits,
     tabs::TabStore as _,
 };
@@ -816,6 +816,42 @@ fn production_asks_before_destroying(cx: &mut TestAppContext) {
     f.click("run-all");
     f.click("run-anyway");
     f.wait_status("Línea 2: Orden desconocida.");
+}
+
+#[gpui_kit::test]
+fn a_connection_has_the_color_of_its_engine_until_one_is_chosen(cx: &mut TestAppContext) {
+    let (mut f, stores) = open(cx);
+    let chosen = |f: &mut Fixture<'_>| {
+        let index = (0..Color::ALL.len()).find(|index| f.checked(("color", *index)));
+        Color::ALL[index.unwrap()]
+    };
+    create(&mut f, true);
+    assert_eq!(stores.workspace.list().unwrap()[0].color, None);
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    assert_eq!(f.label("connection-color"), "Color: Azul");
+    f.click("back");
+    f.wait("la lista", |f| f.exists(("profile", 0_usize)));
+
+    f.click(("edit", 0_usize));
+    assert!(f.checked("postgres") && !f.checked("mysql"));
+    assert_eq!(chosen(&mut f), Color::Blue);
+    f.click("mysql");
+    assert!(f.checked("mysql") && !f.checked("postgres"));
+    assert_eq!(chosen(&mut f), Color::Orange);
+    let pink = Color::ALL.iter().position(|color| *color == Color::Pink);
+    f.click(("color", pink.unwrap()));
+    // El elegido ya no depende del motor. Con las flechas también se cambia.
+    f.click("mysql");
+    f.press("left");
+    assert!(f.checked("postgres"));
+    assert_eq!(chosen(&mut f), Color::Pink);
+    f.click("save");
+    f.wait("la lista", |f| f.exists(("open", 0_usize)));
+    assert_eq!(stores.workspace.list().unwrap()[0].color, Some(Color::Pink));
+    f.click(("open", 0_usize));
+    f.wait("la consulta", |f| f.exists("run"));
+    assert_eq!(f.label("connection-color"), "Color: Rosa");
 }
 
 #[gpui_kit::test]

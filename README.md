@@ -55,10 +55,11 @@ Versión 0.4.0 · Apple Silicon e Intel · [Novedades](#novedades) · [Cómo abr
 
 ### Tener todas tus conexiones a mano
 
-<img src="docs/imagenes/conexiones.png" alt="Lista de conexiones guardadas, una de ellas marcada como producción">
+<img src="docs/imagenes/conexiones.png" alt="Lista de conexiones guardadas, cada una con el logotipo de su tecnología, y una de ellas en rojo y marcada como producción">
 
 - **Contraseñas en el llavero de macOS**, nunca en el archivo de conexiones.
 - **TLS y túneles SSH**, con agente, clave privada o contraseña.
+- **Un color para cada una**, el que elijas, también a la vista mientras trabajas en ella.
 - **Conexiones de producción** bien marcadas, que piden confirmación antes de un `drop` o un `delete` sin `where`.
 
 ### Elegir cómo se ve

@@ -1,5 +1,6 @@
 //! Piezas comunes a todas las pantallas. Lo que se parece se dibuja igual.
 
+use dbv_core::profile::Color;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -9,8 +10,10 @@ use gpui_kit::{
     component::{ActiveTheme as _, Icon, Sizable as _, TitleBar},
     div, point,
     prelude::FluentBuilder as _,
-    px, size,
+    px, rgb, size,
 };
+
+use crate::icons;
 
 /// Alto de la barra de título, que también lleva el nombre de la conexión.
 const TITLE_HEIGHT: f32 = 40.;
@@ -158,27 +161,59 @@ pub(crate) fn dot(tone: Tone, cx: &App) -> Div {
         .bg(tone.color(cx))
 }
 
-/// Cuadro con el color y las iniciales de un motor.
-pub(crate) fn engine(id: &str, cx: &App) -> Div {
-    let theme = cx.theme();
-    let (letters, color) = match id {
-        "postgres" => ("Pg", theme.blue),
-        "mysql" => ("My", theme.yellow),
-        "mongodb" => ("Mg", theme.green),
-        _ => ("DB", theme.muted_foreground),
+/// El color elegido para una conexión o, sin él, el de su motor.
+pub(crate) fn connection_color(engine: &str, chosen: Option<Color>) -> Color {
+    chosen.unwrap_or(match engine {
+        "postgres" => Color::Blue,
+        "mysql" => Color::Orange,
+        "mongodb" => Color::Green,
+        "redis" => Color::Red,
+        _ => Color::Gray,
+    })
+}
+
+pub(crate) fn color_name(color: Color) -> &'static str {
+    match color {
+        Color::Red => "Rojo",
+        Color::Orange => "Naranja",
+        Color::Yellow => "Amarillo",
+        Color::Green => "Verde",
+        Color::Teal => "Turquesa",
+        Color::Blue => "Azul",
+        Color::Purple => "Morado",
+        Color::Pink => "Rosa",
+        Color::Gray => "Gris",
+    }
+}
+
+/// No sale del tema: en algunos hay colores que casi no se distinguen entre sí.
+pub(crate) fn paint(color: Color, cx: &App) -> Hsla {
+    let (light, dark) = match color {
+        Color::Red => (0xd93036, 0xff6b6f),
+        Color::Orange => (0xd96b00, 0xff9d42),
+        Color::Yellow => (0xb08900, 0xf0cc4a),
+        Color::Green => (0x2b8a3e, 0x5fd07a),
+        Color::Teal => (0x0b8793, 0x4fd0db),
+        Color::Blue => (0x2468c9, 0x6caaff),
+        Color::Purple => (0x7c4ddb, 0xb794f6),
+        Color::Pink => (0xcb3690, 0xf582c4),
+        Color::Gray => (0x69727d, 0x9ca6b1),
     };
+    rgb(if cx.theme().is_dark() { dark } else { light }).into()
+}
+
+/// Cuadro con el logotipo de un motor.
+pub(crate) fn engine(id: &str, color: Color, cx: &App) -> Div {
+    let color = paint(color, cx);
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .size(px(34.))
-        .rounded(theme.radius)
+        .rounded(cx.theme().radius)
         .bg(color.opacity(0.15))
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(letters)
+        .child(icons::engine(id).size(px(22.)).text_color(color))
 }
 
 /// Lo que se ve en un panel que aún no tiene nada.
