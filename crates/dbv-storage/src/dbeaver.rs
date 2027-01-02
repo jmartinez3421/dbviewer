@@ -20,6 +20,7 @@ use dbv_core::{
     migrate::{Found, FoundConnection, OtherApp, Script},
     profile::{Color, StorageError},
 };
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value};
 
 /// La de `BaseProjectImpl`, en el código de DBeaver.
@@ -138,6 +139,7 @@ fn read_project(project: &Path, found: &mut Found) {
             let engine = match text(source, "provider").as_str() {
                 "postgresql" => "postgres",
                 "mysql" => "mysql",
+                "redis" => "redis",
                 other => {
                     let name = text(source, "name");
                     found.unsupported.push((name, engine_name(other)));
@@ -182,13 +184,18 @@ fn read_project(project: &Path, found: &mut Found) {
             .ok()
             .and_then(|path| places.get(&path));
         let (source, database) = place.cloned().unwrap_or_default();
+        let source = ids.get(&source).copied();
+        let database = match source.map(|index| found.connections[index].engine.as_str()) {
+            Some("redis") => redis_database(&database),
+            _ => database,
+        };
         let script = Script {
             path: whole.strip_prefix("Scripts/").unwrap_or(&whole).to_owned(),
             text,
             database: Some(database).filter(|name| !name.is_empty()),
         };
-        match ids.get(&source) {
-            Some(index) => found.connections[*index].scripts.push(script),
+        match source {
+            Some(index) => found.connections[index].scripts.push(script),
             None => found.loose.push(script),
         }
     }
@@ -287,30 +294,43 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn read(mut self, source: &Value) -> FoundConnection {
         let config = self.config;
+        let url = Address::read(&text(config, "url"));
         let (mut host, mut port) = (text(config, "host"), text(config, "port"));
         let mut database = text(config, "database");
         if host.is_empty() {
             // Se escribió la dirección en vez de los campos.
-            (host, port, database) = split_url(&text(config, "url"));
+            (host, port, database) = (url.host, url.port, url.database);
         }
-        let usual = if self.engine == "mysql" { 3306 } else { 5432 };
+        let usual = match self.engine {
+            "mysql" => 3306,
+            "redis" => 6379,
+            _ => 5432,
+        };
+        let pick = |saved: String, plain: String, url: String| {
+            let all = [saved, plain, url].into_iter();
+            all.into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or_default()
+        };
+        let saved = |name| self.credential(self.id, "#connection", name);
+        let mut user = pick(saved("user"), text(config, "user"), url.user);
+        let password = pick(saved("password"), text(config, "password"), url.password);
+        if self.is_redis() {
+            if user.is_empty() && !password.is_empty() {
+                // Con solo una contraseña, es la de este usuario.
+                user = "default".into();
+            }
+            self.check_servers(&host);
+        } else if user.is_empty() {
+            self.warn("No tiene usuario: edítala para escribirlo.");
+        }
         let mut target = Target {
             port: port.parse().unwrap_or(usual),
-            user: self.credential(self.id, "#connection", "user"),
+            user,
             host,
             database,
             ..Target::default()
         };
-        if target.user.is_empty() {
-            target.user = text(config, "user");
-        }
-        if target.user.is_empty() {
-            self.warn("No tiene usuario: edítala para escribirlo.");
-        }
-        let mut password = self.credential(self.id, "#connection", "password");
-        if password.is_empty() {
-            password = text(config, "password");
-        }
 
         let (tls, authority) = self.tls();
         target.options.insert("tls".into(), tls.into());
@@ -322,7 +342,7 @@ impl Reader<'_> {
             "provider-properties",
             "@dbeaver-show-non-default-db@",
         );
-        if self.engine == "postgres" && others == "true" {
+        if self.is_redis() || self.engine == "postgres" && others == "true" {
             let option = Target::ALL_DATABASES.into();
             target.options.insert(option, "true".into());
         }
@@ -345,6 +365,25 @@ impl Reader<'_> {
             target,
             scripts: Vec::new(),
             warnings: self.warnings,
+        }
+    }
+
+    fn is_redis(&self) -> bool {
+        self.engine == "redis"
+    }
+
+    /// Redis puede estar repartido entre varios servidores. Cómo lo guarda DBeaver no está
+    /// documentado, así que solo se avisa.
+    fn check_servers(&mut self, host: &str) {
+        let groups = ["properties", "provider-properties"];
+        let values = groups.iter().filter_map(|group| object(self.config, group));
+        let mut values = values.flatten().filter_map(|(_, value)| value.as_str());
+        let several = values.any(|value| {
+            let value = value.to_lowercase();
+            value.contains("sentinel") || value.contains("cluster")
+        });
+        if several || host.contains(',') {
+            self.warn("Usa Sentinel o Cluster: revisa los servidores al editarla.");
         }
     }
 
@@ -377,20 +416,21 @@ impl Reader<'_> {
     }
 
     fn check_handlers(&mut self) {
-        let known = [SSH, "postgre_ssl", "mysql_ssl"];
-        if self.handlers().keys().any(|id| !known.contains(id)) {
+        let known = |id: &str| id == SSH || id.ends_with("_ssl");
+        if self.handlers().keys().any(|id| !known(id)) {
             self.warn("Usa un proxy, que Ferroquery todavía no admite.");
         }
     }
 
     /// El modo de cifrado y el archivo de la autoridad.
     fn tls(&mut self) -> (&'static str, Option<String>) {
-        let id = if self.engine == "mysql" {
-            "mysql_ssl"
-        } else {
-            "postgre_ssl"
-        };
-        let handler = self.handler(id);
+        // Cada motor tiene el suyo, como `mysql_ssl`.
+        let found = self.handlers().into_iter();
+        let (id, handler) = found
+            .filter(|(id, _)| id.ends_with("_ssl"))
+            .map(|(id, handler)| (id.to_owned(), Some(handler)))
+            .next()
+            .unwrap_or_default();
         let property = |name: &str| {
             handler.map_or_else(String::new, |handler| value(handler, "properties", name))
         };
@@ -404,8 +444,10 @@ impl Reader<'_> {
             && !self
                 .credential(self.id, &format!("network/{id}"), "ssl.ca.cert.value")
                 .is_empty();
-        let mode = if self.engine == "mysql" {
+        let secure = self.is_redis() && Address::read(&text(self.config, "url")).secure;
+        let mode = if self.engine != "postgres" {
             match (handler, property("ssl.verify.server").as_str()) {
+                (None, _) if secure => "verify-full",
                 (None, _) => "disable",
                 (Some(_), "false") => "require",
                 (Some(_), _) => "verify-full",
@@ -502,24 +544,57 @@ fn value(owner: &Value, group: &str, name: &str) -> String {
         .map_or_else(String::new, |group| text(group, name))
 }
 
-/// Servidor, puerto y base de datos de `jdbc:motor://servidor:puerto/base?opciones`.
-fn split_url(url: &str) -> (String, String, String) {
-    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
-    let rest = rest.split(['?', ';']).next().unwrap_or_default();
-    let (server, database) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match server.rsplit_once(':') {
-        // En una dirección IPv6 los dos puntos van entre corchetes.
-        Some((host, port)) if !port.ends_with(']') => (host, port),
-        _ => (server, ""),
-    };
-    let host = host.trim_matches(['[', ']']);
-    (host.into(), port.into(), database.into())
+/// Lo que dice `jdbc:motor://usuario:contraseña@servidor:puerto/base?opciones`.
+#[derive(Default)]
+struct Address {
+    /// Cifrada: el motor es `rediss`.
+    secure: bool,
+    user: String,
+    password: String,
+    host: String,
+    port: String,
+    database: String,
+}
+
+impl Address {
+    fn read(url: &str) -> Self {
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return Self::default();
+        };
+        let rest = rest.split(['?', ';']).next().unwrap_or_default();
+        let (server, database) = rest.split_once('/').unwrap_or((rest, ""));
+        let (login, server) = server.rsplit_once('@').unwrap_or(("", server));
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        let (host, port) = match server.rsplit_once(':') {
+            // En una dirección IPv6 los dos puntos van entre corchetes.
+            Some((host, port)) if !port.ends_with(']') => (host, port),
+            _ => (server, ""),
+        };
+        let decode = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
+        Self {
+            secure: scheme.ends_with("rediss"),
+            user: decode(user),
+            password: decode(password),
+            host: host.trim_matches(['[', ']']).into(),
+            port: port.into(),
+            database: database.into(),
+        }
+    }
+}
+
+/// En Redis las bases de datos son números, y se enseñan como `db3`.
+fn redis_database(name: &str) -> String {
+    match name.strip_prefix("db").unwrap_or(name).parse::<u32>() {
+        Ok(number) => format!("db{number}"),
+        Err(_) => String::new(),
+    }
 }
 
 fn engine_name(provider: &str) -> String {
     let name = match provider {
         "sqlserver" | "mssql" => "SQL Server",
         "sqlite" => "SQLite",
+        "mongodb" => "MongoDB",
         "oracle" => "Oracle",
         "generic" | "" => "otro motor",
         other => other,
@@ -798,10 +873,64 @@ mod tests {
     }
 
     #[test]
+    fn redis_connections_come_too() {
+        let source =
+            |config: Value| json!({"provider": "redis", "name": "", "configuration": config});
+        let secured = json!({"enabled": true, "properties": {"ssl.verify.server": "false"}});
+        let sources = json!({"connections": {
+            "a": source(json!({"host": "h", "database": "2", "handlers": {"redis_ssl": secured}})),
+            "b": source(json!({"configurationType": "URL", "url": "jdbc:rediss://:cl%40ve@h:6380/3"})),
+            "c": source(json!({"host": "h", "properties": {"deployment": "SENTINEL"}})),
+        }});
+        let credentials = json!({"a": {"#connection": {"password": "clave"}}});
+        let folder = Folder::new(&sources, &credentials);
+        let place = json!({"default-datasource": "a", "default-catalog": "5"});
+        let metadata = json!({"resources": {"Scripts/a.sql": place}});
+        folder.write(".dbeaver/project-metadata.json", metadata.to_string());
+        folder.write("Scripts/a.sql", "KEYS *");
+
+        let found = folder.read();
+        let [a, b, c] = &found.connections[..] else {
+            panic!("{found:?}");
+        };
+        let shown = |found: &FoundConnection| {
+            let target = found.target.clone();
+            let password = found
+                .password
+                .as_ref()
+                .map(|secret| secret.expose().to_owned());
+            let tls = target.options["tls"].clone();
+            (
+                target.user,
+                password.unwrap_or_default(),
+                target.port,
+                target.database,
+                tls,
+            )
+        };
+        let row = |user: &str, password: &str, port, database: &str, tls: &str| {
+            (
+                user.into(),
+                password.into(),
+                port,
+                database.into(),
+                tls.into(),
+            )
+        };
+        assert_eq!(shown(a), row("default", "clave", 6379, "2", "require"));
+        assert_eq!(shown(b), row("default", "cl@ve", 6380, "3", "verify-full"));
+        assert_eq!(shown(c), row("", "", 6379, "", "disable"));
+        assert!(a.warnings.is_empty() && b.warnings.is_empty());
+        assert!(c.warnings[0].contains("Sentinel"));
+        assert!(a.target.shows_all_databases());
+        assert_eq!(a.scripts[0].database.as_deref(), Some("db5"));
+    }
+
+    #[test]
     fn addresses_and_colors_are_understood() {
         let split = |url| {
-            let (host, port, database) = split_url(url);
-            [host, port, database]
+            let address = Address::read(url);
+            [address.host, address.port, address.database]
         };
         assert_eq!(split("jdbc:postgresql://h:5433/b?x=1"), ["h", "5433", "b"]);
         assert_eq!(split("jdbc:mysql://[::1]/b"), ["::1", "", "b"]);

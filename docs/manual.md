@@ -20,10 +20,10 @@ El detalle de cada función y sus límites. Para una vista rápida, el [README](
 
 «Importar de DBeaver», encima de la lista de conexiones, busca sus datos en este Mac y enseña lo que hay para elegir qué se importa. DBeaver no cambia, y se puede repetir: las conexiones que ya tienes salen sin marcar.
 
-- **Conexiones** de PostgreSQL, MySQL y MariaDB, con su usuario, el cifrado, el túnel SSH, el color y la marca de producción. Las de otros motores se nombran, pero no se importan.
+- **Conexiones** de PostgreSQL, MySQL, MariaDB y Redis, con su usuario, el cifrado, el túnel SSH, el color y la marca de producción. Las de otros motores se nombran, pero no se importan.
 - **Contraseñas**: las que DBeaver tenía guardadas pasan al llavero de macOS. Las demás se piden al abrir la conexión. Si el proyecto de DBeaver tiene su propia contraseña, no se pueden leer.
-- **Scripts**: quedan en «Archivos», dentro de su conexión y con sus carpetas. En PostgreSQL, cada uno se abre en la base de datos en la que se usaba. Los que no son de ninguna conexión importada se guardan en `~/Ferroquery/Scripts de DBeaver`. Si ya hay otro archivo con ese nombre, no se sustituye: el nuevo lleva un número.
-- **Lo que hay que revisar** se dice junto a cada conexión: certificados de cliente, proxys y varios saltos de SSH, que Ferroquery no admite.
+- **Scripts**: quedan en «Archivos», dentro de su conexión y con sus carpetas. Los de Redis pasan a terminar en `.redis`. En PostgreSQL y Redis, cada uno se abre en la base de datos en la que se usaba. Los que no son de ninguna conexión importada se guardan en `~/Ferroquery/Scripts de DBeaver`. Si ya hay otro archivo con ese nombre, no se sustituye: el nuevo lleva un número.
+- **Lo que hay que revisar** se dice junto a cada conexión: certificados de cliente, proxys y varios saltos de SSH, que Ferroquery no admite, y los servidores de Redis con Sentinel o Cluster.
 - No se importan el historial de consultas, los marcadores, los diagramas ni las carpetas en las que DBeaver agrupa las conexiones.
 - Si no encuentra los datos, «Buscar en otra carpeta» admite la carpeta `DBeaverData`, un espacio de trabajo o un proyecto.
 

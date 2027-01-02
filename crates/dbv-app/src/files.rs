@@ -313,8 +313,13 @@ impl Files {
     pub(crate) fn add_all(&self, scripts: Vec<Script>) -> Reply<(usize, Vec<String>)> {
         let added = self.change(move |files, folder| {
             let (mut count, mut failures) = (0, Vec::new());
-            for script in &scripts {
-                match add(&*files.disk, &folder.root, script) {
+            for mut script in scripts {
+                // DBeaver guarda como `.sql` los de todos los motores.
+                if !files.has_extension(&script.path) {
+                    let stem = script.path.trim_end_matches(".sql");
+                    script.path = format!("{stem}{}", files.extensions()[0]);
+                }
+                match add(&*files.disk, &folder.root, &script) {
                     Ok(path) => {
                         count += 1;
                         if let Some(database) = &script.database {

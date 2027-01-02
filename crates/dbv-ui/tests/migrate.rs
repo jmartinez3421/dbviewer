@@ -11,6 +11,7 @@ use std::{
 use common::Fixture;
 use dbv_app::connections::Connections;
 use dbv_core::{
+    capabilities::{Language, Syntax},
     connector::{Secret, Target},
     files::FolderStore as _,
     migrate::{Found, FoundConnection, OtherApp, Script},
@@ -105,7 +106,16 @@ impl Place {
     }
 
     fn open<'a>(&self, cx: &'a mut TestAppContext, other: Option<&str>) -> Fixture<'a> {
-        let engine = MockConnector::new(Engine::Relational);
+        self.open_with(cx, other, Syntax::default())
+    }
+
+    fn open_with<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+        other: Option<&str>,
+        syntax: Syntax,
+    ) -> Fixture<'a> {
+        let engine = MockConnector::new(Engine::Relational).with_syntax(syntax);
         let engine = engine.with_tables(0).with_databases(&["archivo", "tienda"]);
         common::open(cx, |runtime, window, cx| {
             let connections = Connections::new(
@@ -206,4 +216,23 @@ fn what_is_not_chosen_is_left_out(cx: &mut TestAppContext) {
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].name, "Sin clave");
     assert!(!place.path("").exists());
+}
+
+#[gpui_kit::test]
+fn scripts_end_as_their_engine_expects(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let syntax = Syntax {
+        language: Language::Redis,
+        ..Syntax::default()
+    };
+    let mut f = place.open_with(cx, Some("/otra"), syntax);
+    f.wait("la lista", |f| f.exists("migrate"));
+    f.click("migrate");
+    f.wait("lo encontrado", |f| f.exists(("found", 1_usize)));
+    f.click("import");
+    f.wait("el resultado", |f| f.exists("imported"));
+    assert_eq!(place.read("Ventas/uno.redis"), "rows 1");
+    let saved = place.workspace.list().unwrap();
+    let databases = place.workspace.folder(&saved[1].id).unwrap().databases;
+    assert_eq!(databases["informes/año.redis"], "archivo");
 }
