@@ -1967,6 +1967,7 @@ dependencies = [
  "getrandom 0.4.4",
  "keyring-core",
  "objc2-foundation 0.3.2",
+ "percent-encoding",
  "postcard",
  "rusqlite",
  "serde_json",
